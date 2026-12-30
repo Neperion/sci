@@ -23,7 +23,7 @@
 // `debug` and `safe` builds. Shapes that don't fit each other are an error
 // that the operation returns, in every build.
 
-export { Array, Matrix, Span, Vector, checked, item_count }
+export { Array, Matrix, Span, Vector, checked, item_count, row_of }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -388,6 +388,13 @@ with T: type {
     Array(T, 2).diagonal := proc(self: Self) -> Array(T, 1) {
         n := self.shape[0] if self.shape[0] < self.shape[1] else self.shape[1];
         return .{ .data = self.data, .shape = [n], .strides = [self.strides[0] + self.strides[1]] };
+    };
+}
+
+with T: type {
+    // Row `i` of a matrix whose rows are runs in memory, for sci's own loops.
+    row_of := proc(m: Array(T, 2), i: usize) -> *mut []T {
+        return (m.data + isize.from(i) * m.strides[0])[0..m.shape[1]];
     };
 }
 

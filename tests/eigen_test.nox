@@ -1,0 +1,382 @@
+// Eigenvalues and singular values: held against the matrix they came from, for
+// matrices of many kinds and in every layout, and a few answers of NumPy's.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+testing := std.testing;
+expect := testing.expect;
+Allocator := std.mem.Allocator;
+Random := std.random.Random;
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+Error := union { std: std.Error, sci: sci.Error };
+
+// What the items of a matrix are.
+Kind := union {
+    noise:,
+    identity:,
+    ones:,                       // all values but one are 0
+    zeros:,
+    steps:,                      // 1, 2, 3... on the diagonal, 1 beside it
+    hilbert:,                    // values of every size
+    strings:,                    // 2 on the diagonal, -1 beside it: all known
+    shrinking:,                  // the diagonal halves with each row
+    growing:,                    // or doubles
+    twice:,                      // each value twice
+};
+
+kinds: [10]Kind = [.noise, .identity, .ones, .zeros, .steps, .hilbert, .strings, .shrinking, .growing, .twice];
+
+make := proc(T: type, a: Allocator, g: Random, rows: usize, columns: usize, kind: Kind) -> Result(sci.Error, Matrix(T)) {
+    return Matrix(T).build(a, [rows, columns], proc(at:) -> {
+        (i:, j:) = (at[0], at[1]);
+        beside := i == j + 1 or j == i + 1;
+        switch kind {
+            .noise do { return g.float(T) * 2.0 - 1.0 }
+            .identity do { return 1.0 if i == j else 0.0 }
+            .ones do { return 1.0 }
+            .zeros do { return 0.0 }
+            .steps do { return T.from(i + 1) if i == j else (1.0 if beside else 0.0) }
+            .hilbert do { return 1.0 / T.from(i + j + 1) }
+            .strings do { return 2.0 if i == j else (-1.0 if beside else 0.0) }
+            .shrinking do { return math.exp2(-T.from(math.min(i, j))) if i == j or beside else 0.0 }
+            .growing do { return math.exp2(T.from(math.min(i, j)) - T.from(math.min(rows, columns))) if i == j or beside else 0.0 }
+            .twice do { return T.from(i / 2 + 1) if i == j else (0.5 if i / 2 == j / 2 else 0.0) }
+        }
+    });
+};
+
+epsilon := proc(T: type) -> T { return 0x1p-52 if T == f64 else 0x1p-23 };
+
+with T: type {
+    // The largest item of a matrix whatever its sign, 0 when it has none.
+    size_of := proc(m: Matrix(T)) -> T {
+        largest: T = 0.0;
+        for i: in 0..m.shape[0] {
+            for j: in 0..m.shape[1] {
+                x := math.abs(m.at([i, j]));
+                largest = x if x > largest or x != x else largest;
+            }
+        }
+        return largest;
+    };
+
+    // Whether the columns have the length 1 and are at right angles, in units
+    // of the last digit times the number of rows.
+    expect_square_corners := proc(a: Allocator, m: Matrix(T)) -> Result(Error) {
+        made := try m.transpose().mul(a, m);
+        defer made mut&.drop(a);
+        for i: in 0..made.shape[0] { made.item([i, i])* -= 1.0 }
+        try expect(size_of(made) <= epsilon(T) * T.from(10 + 2 * m.shape[0]));
+        return .ok;
+    };
+
+    // Whether the first item of each column that isn't small is above 0.
+    expect_up := proc(m: Matrix(T)) -> Result(Error) {
+        for j: in 0..m.shape[1] {
+            largest := size_of(m.part(1, j, j + 1));
+            for i: in 0..m.shape[0] {
+                if math.abs(m.at([i, j])) >= 0.7 * largest {
+                    try expect(m.at([i, j]) > 0.0);
+                    break;
+                }
+            }
+        }
+        return .ok;
+    };
+
+    // Whether `m` is `left` with its columns times `values`, times `right` transposed.
+    expect_product := proc(a: Allocator, m: Matrix(T), left: Matrix(T), values: Vector(T), right: Matrix(T)) -> Result(Error) {
+        some := try left.copy(a);
+        defer some mut&.drop(a);
+        largest: T = 0.0;
+        for j: in 0..values.len() {
+            x := values.at([j]);
+            largest = math.max(largest, math.abs(x));
+            some.column(j).update(proc(y:) -> { return x * y });
+        }
+        made := try some.mul(a, right.transpose());
+        defer made mut&.drop(a);
+        try made.sub_into(made, m);
+        try expect(size_of(made) <= largest * epsilon(T) * T.from(10 + m.shape[0]));
+        return .ok;
+    };
+}
+
+// The same numbers behind other strides.
+sparse := proc(T: type, a: Allocator, m: Matrix(T)) -> Result(sci.Error, Matrix(T)) {
+    owner := try Matrix(T).new(a, [2 * m.shape[0], 3 * m.shape[1]]);
+    out := owner.slice([.{ .step = -2 }, .{ .step = 3 }]);
+    out.memory = owner.memory;
+    try out.assign(m);
+    return out;
+};
+
+symmetric := proc(T: type) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(21);
+    g := r mut&.random();
+    for n: usize in [0, 1, 2, 3, 7, 31, 32, 33, 64, 65, 97, 150] {
+        for kind: in kinds {
+            half := try make(T, a, g, n, n, kind);
+            defer half mut&.drop(a);
+            m := try half.add(a, half.transpose());
+            defer m mut&.drop(a);
+            e := try m.eigen_symmetric(a);
+            defer e mut&.drop(a);
+            try expect(e.values.shape == [n] and e.vectors.shape == [n, n]);
+            for k: in 1..n { try expect(e.values.at([k]) >= e.values.at([k - 1])) }
+            try expect_square_corners(a, e.vectors);
+            try expect_up(e.vectors);
+            try expect_product(a, m, e.vectors, e.values, e.vectors);
+
+            alone := try m.eigenvalues_symmetric(a);
+            defer alone mut&.drop(a);
+            limit := math.max(math.abs(e.values.at([0])), math.abs(e.values.at([n - 1]))) if n > 0 else 0.0;
+            for k: in 0..n { try expect(math.abs(alone.at([k]) - e.values.at([k])) <= limit * epsilon(T) * T.from(10 + n)) }
+
+            spread := try sparse(T, a, m);
+            defer spread mut&.drop(a);
+            same := try spread.eigen_symmetric(a);
+            defer same mut&.drop(a);
+            try expect(same.values.eq(e.values) and same.vectors.eq(e.vectors));
+        }
+    }
+    return .ok;
+};
+
+test_symmetric := proc() -> Result(Error) { return symmetric(f64) };
+test_symmetric_f32 := proc() -> Result(Error) { return symmetric(f32) };
+
+singular := proc(T: type) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(22);
+    g := r mut&.random();
+    shapes: [16][2]usize = [[0, 0], [3, 0], [0, 3], [1, 1], [1, 6], [2, 2], [5, 3], [24, 24], [25, 25], [26, 24], [49, 49], [50, 50], [90, 70], [70, 90], [150, 40], [130, 130]];
+    for shape: in shapes {
+        (rows:, columns:) = (shape[0], shape[1]);
+        n := math.min(rows, columns);
+        for kind: in kinds {
+            m := try make(T, a, g, rows, columns, kind);
+            defer m mut&.drop(a);
+            s := try m.svd(a);
+            defer s mut&.drop(a);
+            try expect(s.left.shape == [rows, n] and s.values.shape == [n] and s.right.shape == [columns, n]);
+            for k: in 0..n { try expect(s.values.at([k]) >= 0.0 and (k == 0 or s.values.at([k]) <= s.values.at([k - 1]))) }
+            try expect_square_corners(a, s.left);
+            try expect_square_corners(a, s.right);
+            if rows >= columns { try expect_up(s.right) } else { try expect_up(s.left) }
+            try expect_product(a, m, s.left, s.values, s.right);
+
+            alone := try m.singular_values(a);
+            defer alone mut&.drop(a);
+            for k: in 0..n { try expect(math.abs(alone.at([k]) - s.values.at([k])) <= s.values.at([0]) * epsilon(T) * T.from(10 + n)) }
+
+            spread := try sparse(T, a, m);
+            defer spread mut&.drop(a);
+            same := try spread.svd(a);
+            defer same mut&.drop(a);
+            try expect(same.values.eq(s.values) and same.left.eq(s.left) and same.right.eq(s.right));
+        }
+    }
+    return .ok;
+};
+
+test_singular := proc() -> Result(Error) { return singular(f64) };
+test_singular_f32 := proc() -> Result(Error) { return singular(f32) };
+
+// Larger ones, in more than one part, with threads and without: the same bits.
+test_with_threads := proc() -> Result(Error) {
+    a := testing.allocator;
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    shared: sci.Options = .{ .pool = pool };
+    r := std.random.Xoshiro256.new(23);
+    g := r mut&.random();
+    m := try make(f64, a, g, 330, 330, .noise);
+    defer m mut&.drop(a);
+    both := try m.add(a, m.transpose());
+    defer both mut&.drop(a);
+
+    e := try both.eigen_symmetric(a);
+    defer e mut&.drop(a);
+    try expect_square_corners(a, e.vectors);
+    try expect_product(a, both, e.vectors, e.values, e.vectors);
+    e_shared := try both.eigen_symmetric(a, shared);
+    defer e_shared mut&.drop(a);
+    try expect(e.values.eq(e_shared.values) and e.vectors.eq(e_shared.vectors));
+
+    s := try m.svd(a);
+    defer s mut&.drop(a);
+    try expect_square_corners(a, s.left);
+    try expect_square_corners(a, s.right);
+    try expect_product(a, m, s.left, s.values, s.right);
+    s_shared := try m.svd(a, shared);
+    defer s_shared mut&.drop(a);
+    try expect(s.values.eq(s_shared.values) and s.left.eq(s_shared.left) and s.right.eq(s_shared.right));
+    return .ok;
+};
+
+test_known := proc() -> Result(Error) {
+    a := testing.allocator;
+    // NumPy's answers
+    m := try Matrix(f64).from_rows(a, [[4.0, 1.0, -2.0, 2.0], [1.0, 2.0, 0.0, 1.0], [-2.0, 0.0, 3.0, -2.0], [2.0, 1.0, -2.0, -1.0]]&);
+    defer m mut&.drop(a);
+    e := try m.eigen_symmetric(a);
+    defer e mut&.drop(a);
+    values := try Vector(f64).from(a, [4], [-2.19751698, 1.08436446, 2.26853141, 6.84462111]&);
+    defer values mut&.drop(a);
+    try expect(e.values.near(values, 1e-8));
+
+    b := try Matrix(f64).from_rows(a, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 10.0], [2.0, 0.0, 1.0]]&);
+    defer b mut&.drop(a);
+    s := try b.svd(a);
+    defer s mut&.drop(a);
+    three := try Vector(f64).from(a, [3], [17.48831889, 1.68128829, 0.57617007]&);
+    defer three mut&.drop(a);
+    try expect(s.values.near(three, 1e-8));
+
+    // a string of n weights: 2 - 2·cos(k·π / (n + 1))
+    g := std.random.Xoshiro256.new(1);
+    strings := try make(f64, a, g mut&.random(), 200, 200, .strings);
+    defer strings mut&.drop(a);
+    found := try strings.eigenvalues_symmetric(a);
+    defer found mut&.drop(a);
+    for k: in 0..200 {
+        try expect(math.abs(found.at([k]) - (2.0 - 2.0 * math.cos(f64.from(k + 1) * math.pi / 201.0))) < 1e-14);
+    }
+    return .ok;
+};
+
+// Numbers whose squares are too large or too small for the type.
+test_scales := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(24);
+    g := r mut&.random();
+    half := try make(f64, a, g, 40, 40, .noise);
+    defer half mut&.drop(a);
+    m := try half.add(a, half.transpose());
+    defer m mut&.drop(a);
+    e := try m.eigen_symmetric(a);
+    defer e mut&.drop(a);
+    s := try half.svd(a);
+    defer s mut&.drop(a);
+    for power: in [-1040.0, -1000.0, -500.0, 500.0, 1015.0] {
+        k := math.exp2(power);
+        scaled := try m.scale(a, k);
+        defer scaled mut&.drop(a);
+        there := try scaled.eigen_symmetric(a);
+        defer there mut&.drop(a);
+        scaled_half := try half.scale(a, k);
+        defer scaled_half mut&.drop(a);
+        s_there := try scaled_half.svd(a);
+        defer s_there mut&.drop(a);
+        alone := try scaled_half.singular_values(a);
+        defer alone mut&.drop(a);
+        // (what is below 2⁻¹⁰²² has fewer digits)
+        limit := 1e-13 if power > -1022.0 else 1e-9;
+        for i: in 0..40 {
+            try expect(math.abs(there.values.at([i]) / k - e.values.at([i])) < limit * 20.0);
+            try expect(math.abs(s_there.values.at([i]) / k - s.values.at([i])) < limit * 20.0);
+            try expect(math.abs(alone.at([i]) / k - s.values.at([i])) < limit * 20.0);
+        }
+        // one that is made square first
+        tall := scaled_half.part(1, 0, 9);
+        t := try tall.svd(a);
+        defer t mut&.drop(a);
+        try expect_square_corners(a, t.left);
+        try expect_square_corners(a, t.right);
+    }
+    return .ok;
+};
+
+// What the singular values are for: columns that say the same.
+test_rank := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(25);
+    g := r mut&.random();
+    left := try make(f64, a, g, 60, 7, .noise);
+    defer left mut&.drop(a);
+    right := try make(f64, a, g, 7, 30, .noise);
+    defer right mut&.drop(a);
+    m := try left.mul(a, right);
+    defer m mut&.drop(a);
+    b := try make(f64, a, g, 60, 2, .noise);
+    defer b mut&.drop(a);
+    try expect(m.least_squares(a, b).err == .singular);
+
+    s := try m.svd(a);
+    defer s mut&.drop(a);
+    try expect(s.rank() == 7 and s.rank(0.9999) == 1 and s.condition() > 1e14);
+    // Moore and Penrose's four conditions, and `solve` does the same
+    p := try s.inverse(a);
+    defer p mut&.drop(a);
+    mp := try m.mul(a, p);
+    defer mp mut&.drop(a);
+    pm := try p.mul(a, m);
+    defer pm mut&.drop(a);
+    m_again := try mp.mul(a, m);
+    defer m_again mut&.drop(a);
+    p_again := try pm.mul(a, p);
+    defer p_again mut&.drop(a);
+    try expect(m_again.near(m, 1e-12) and p_again.near(p, 1e-12));
+    try expect(mp.near(mp.transpose(), 1e-12) and pm.near(pm.transpose(), 1e-12));
+    x := try s.solve(a, b);
+    defer x mut&.drop(a);
+    y := try p.mul(a, b);
+    defer y mut&.drop(a);
+    try expect(x.near(y, 1e-12));
+    one := try s.solve(a, b.column(1));
+    defer one mut&.drop(a);
+    try expect(one.near(x.column(1), 1e-12));
+
+    // where there is one answer, it is that of `least_squares`
+    full := try make(f64, a, g, 50, 20, .noise);
+    defer full mut&.drop(a);
+    t := try full.svd(a);
+    defer t mut&.drop(a);
+    c := b.part(0, 0, 50);
+    u := try t.solve(a, c);
+    defer u mut&.drop(a);
+    v := try full.least_squares(a, c);
+    defer v mut&.drop(a);
+    try expect(t.rank() == 20 and u.near(v, 1e-12));
+    return .ok;
+};
+
+test_mistakes := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Matrix(f64).full(a, [2, 3], 1.0);
+    defer m mut&.drop(a);
+    try expect(m.eigen_symmetric(a).err == .not_square);
+    try expect(m.eigenvalues_symmetric(a).err == .not_square);
+    s := try m.svd(a);
+    defer s mut&.drop(a);
+    b := try Vector(f64).full(a, [3], 1.0);
+    defer b mut&.drop(a);
+    try expect(s.solve(a, b).err == .shape_mismatch);
+
+    // half a matrix isn't one, and a last digit doesn't matter
+    n := try Matrix(f64).from_rows(a, [[2.0, 1.0, 0.5], [1.0, 3.0, 0.1], [0.5, 0.1, 4.0]]&);
+    defer n mut&.drop(a);
+    n.set([0, 2], 0.5000000000000001);
+    e := try n.eigenvalues_symmetric(a);
+    e mut&.drop(a);
+    f := try n.cholesky(a);
+    f mut&.drop(a);
+    n.set([0, 2], 0.0);
+    try expect(n.eigen_symmetric(a).err == .not_symmetric);
+    try expect(n.eigenvalues_symmetric(a).err == .not_symmetric);
+    try expect(n.cholesky(a).err == .not_symmetric);
+    for bad: in [f64.nan, f64.inf, -f64.inf] {
+        n.set([0, 2], bad);
+        n.set([2, 0], bad);
+        try expect(n.eigen_symmetric(a).err == .not_finite);
+        try expect(n.eigenvalues_symmetric(a).err == .not_finite);
+        try expect(n.svd(a).err == .not_finite);
+        try expect(n.singular_values(a).err == .not_finite);
+        try expect(n.transpose().part(0, 0, 2).svd(a).err == .not_finite);
+    }
+    return .ok;
+};

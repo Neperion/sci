@@ -1,0 +1,27 @@
+// How three weights between four springs swing: the eigenvectors of a symmetric
+// matrix are the ways in which all swing together, the eigenvalues how fast.
+//
+//   nox run examples/springs.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+
+    // the force on weight i when weight j moves by 1
+    m := try Matrix(f64).from_rows(a, [[2.0, -1.0, 0.0], [-1.0, 2.0, -1.0], [0.0, -1.0, 2.0]]&);
+    defer m mut&.drop(a);
+    e := try m.eigen_symmetric(a);
+    defer e mut&.drop(a);
+    for k: in 0..3 {
+        println(f"speed {std.math.sqrt(e.values.at([k]))#.3}: {e.vectors.column(k)&.fmt()}");
+    }
+
+    // where only the speeds matter, they alone take half the time
+    values := try m.eigenvalues_symmetric(a);
+    defer values mut&.drop(a);
+    println(f"{values&.fmt()}");
+    return .ok;
+};

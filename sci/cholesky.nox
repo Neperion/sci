@@ -9,6 +9,7 @@ array := import("array.nox");
 errors := import("errors.nox");
 measuring := import("condition.nox");
 multiply := import("multiply.nox");
+is_symmetric := import("symmetric.nox").is_symmetric;
 triangular := import("triangular.nox");
 math := std.math;
 require := builtin.require;
@@ -37,13 +38,16 @@ NARROW := 16;
 with T: type {
     require(T == f64 or T == f32, "factorizations are for f32 and f64");
 
-    // The Cholesky factorization of a symmetric matrix. Only the items on and
-    // below the diagonal are read: that the others mirror them is taken for
-    // granted. `.not_positive_definite` when there is none.
+    // The Cholesky factorization of a symmetric matrix. `.not_symmetric` when an
+    // item differs from its mirror image by more than rounding makes,
+    // `.not_positive_definite` when there is none.
     Array(T, 2).cholesky := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Cholesky(T)) {
         n := self.shape[0];
         if n != self.shape[1] {
             return .not_square;
+        }
+        if !is_symmetric(self) {
+            return .not_symmetric;
         }
         lower := try Matrix(T).new(a, [n, n]);
         @undo defer lower mut&.drop(a);

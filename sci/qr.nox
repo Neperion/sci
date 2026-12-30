@@ -4,7 +4,7 @@
 //
 //   line := try points.least_squares(a, heights);
 
-export { Qr }
+export { Qr, turn_all }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -19,6 +19,7 @@ Vec := builtin.Vec;
 Allocator := std.mem.Allocator;
 Array := array.Array;
 Matrix := array.Matrix;
+row_of := array.row_of;
 Result := std.Result;
 Error := errors.Error;
 Options := multiply.Options;
@@ -130,6 +131,15 @@ with T: type {
         if length == 0.0 {
             return;                              // nothing there already: t = 0
         }
+        // (the smallest numbers there are have hardly any digits: larger ones give
+        // the same reflection)
+        up: T = 1.0;
+        if length < (0x1p-900 if T == f64 else 0x1p-90) {
+            up = 0x1p100 if T == f64 else 0x1p60;
+            m.column(j).part(0, j, rows).update(proc(x:) -> { return x * up });
+            first *= up;
+            length = m.column(j).part(0, j + 1, rows).norm();
+        }
         length = math.hypot(first, length);
         r := length if first < 0.0 else -length;
         t := (r - first) / r;
@@ -151,7 +161,7 @@ with T: type {
             right[k] = t * sums[k];
             top[k]* -= right[k];
         }
-        top[j]* = r;
+        top[j]* = r / up;
         beside := V.from(right);
         for i: in j + 1..rows {
             row := row_of(m, i);
@@ -169,11 +179,6 @@ with T: type {
             block.set([i, j], -t * sum);
         }
         block.set([j, j], t);
-    };
-
-    // A row of a matrix whose rows lie side by side.
-    row_of := proc(m: Matrix(T), i: usize) -> *mut []T {
-        return (m.data + isize.from(i) * m.strides[0])[0..m.shape[1]];
     };
 
     // The vectors below the diagonal of `v`, with the ones and zeros that aren't

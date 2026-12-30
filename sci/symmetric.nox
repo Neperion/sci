@@ -1,0 +1,42 @@
+// Whether a matrix is its own mirror image, which the procedures for symmetric
+// matrices take only half of it for. (Used inside sci only.)
+
+export { is_symmetric }
+
+std := import("std.nox");
+array := import("array.nox");
+epsilon := import("condition.nox").epsilon;
+math := std.math;
+Matrix := array.Matrix;
+
+// Rows and columns gone over at once, so that both halves are read along their
+// memory.
+BLOCK := 32;
+
+with T: type {
+    // Whether each item of a square matrix is the one that mirrors it, but for what
+    // rounding makes: mᵀ·m, computed, isn't quite symmetric. (A NaN is
+    // left to the caller.)
+    is_symmetric := proc(m: Matrix(T)) -> bool {
+        n := m.shape[0];
+        largest: T = 0.0;
+        apart: T = 0.0;
+        for top: in 0..n by BLOCK {
+            bottom := math.min(top + BLOCK, n);
+            for left: in 0..top + 1 by BLOCK {
+                for i: in top..bottom {
+                    row := m.data + isize.from(i) * m.strides[0];
+                    column := m.data + isize.from(i) * m.strides[1];
+                    for j: in left..math.min(left + BLOCK, i + 1) {
+                        at := isize.from(j);
+                        x := (row + at * m.strides[1])[0]*;
+                        y := (column + at * m.strides[0])[0]*;
+                        apart = math.max(apart, math.abs(x - y));
+                        largest = math.max(largest, math.abs(x));
+                    }
+                }
+            }
+        }
+        return !(apart > largest * epsilon(T) * 1000.0);
+    };
+}

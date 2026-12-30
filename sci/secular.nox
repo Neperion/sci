@@ -1,0 +1,318 @@
+// The step that eigenvalues and singular values share when a problem was cut in
+// two and the halves are solved (Cuppen 1981): what is left between them is a
+// diagonal matrix plus one product of a vector with itself, whose eigenvalues
+// are the roots of
+//
+//   1 + weight · Σ zᵢ² / (pᵢ − x) = 0,    one between each two neighbours pᵢ,
+//
+// and whose vectors follow from them. (Used inside sci only.)
+
+export { Kind, Roots, combine, group, make_room }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+epsilon := import("condition.nox").epsilon;
+math := std.math;
+Vec := builtin.Vec;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+row_of := array.row_of;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+
+// The matrix diag(p) + weight · z·zᵀ, for a `weight` above 0. Every item of `z`
+// is far from 0 and the `p` go up and are far from each other: the caller
+// has taken the others out.
+Roots := proc(T: type) -> type {
+    return struct {
+        // Each p as a pair that says it more exactly than one number can: for
+        // eigenvalues p = d. For singular values p = d², and the difference of
+        // two is (d − e)·(d + e).
+        d: *[]T,
+        squares: bool,
+        z: *[]T,
+        weight: T,
+    };
+};
+
+// The equation at one x.
+Sums := proc(T: type) -> type {
+    return struct {
+        // the left side of the equation, over `weight`
+        value: T,
+        // the most that rounding can have made of it, in units of the last digit
+        noise: T,
+        // how fast its terms up to p[k] and those after it grow
+        slope_before: T,
+        slope_after: T,
+    };
+};
+
+// Numbers worked on at once.
+LANES := 8;
+// Steps towards a root at most. It takes three or four; the interval that the
+// root lies in halves with each one that doesn't help.
+STEPS := 100;
+
+with T: type {
+    // Finds root `k`. `away` becomes each pᵢ − x, to the last digits, which x
+    // itself couldn't give. The answer is the root less `d[from]`, and `from`.
+    Roots(T).find := proc(self: Self, k: usize, away: *mut []T) -> (T, usize) {
+        n := self.d.len;
+        z := self.z;
+        // p less p[from], in `away` until the root is known
+        rest := 1.0 / self.weight;
+        if n == 1 {
+            step := self.weight * z[0]* * z[0]*;
+            away[0]* = -step;
+            return (self.root_less(step, 0), 0);
+        }
+        last := k + 1 == n;
+        self.gaps(k, away);
+        // the root lies between this one and the next, or behind the last
+        width: T = undefined;
+        if last {
+            sum: T = 0.0;
+            for x: in z { sum += x* * x* }
+            width = self.weight * sum;
+        } else {
+            width = away[k + 1]*;
+        }
+        // which of its two neighbours it is closer to: that one is where it is
+        // counted from, so that no digit is lost
+        middle := width / 2.0;
+        here := self.sums(k, away, middle, rest);
+        from := k;
+        low: T = 0.0;
+        high := middle;
+        if !last and here.value < 0.0 {
+            from = k + 1;
+            self.gaps(from, away);
+            low = -middle;
+            high = 0.0;
+        } else if last and here.value < 0.0 {
+            low = middle;
+            high = width;
+        }
+        // The first guess: the two neighbours as they are, all others as they
+        // are in the middle.
+        (left:, right:) = (k - 1 if last else k, k if last else k + 1);
+        near := middle if from == k else -middle;
+        (dl:, dr:) = (away[left]*, away[right]*);
+        (zl:, zr:) = (z[left]* * z[left]*, z[right]* * z[right]*);
+        others := here.value - zl / (dl - near) - zr / (dr - near);
+        x := crossing(others, zl, zr, dl, dr, last);
+        if !(x > low and x < high) { x = between(low, high) }
+
+        before := T.inf;
+        for _ in 0..STEPS {
+            here = self.sums(k, away, x, rest);
+            if math.abs(here.value) <= here.noise * epsilon(T) {
+                break;
+            }
+            if here.value < 0.0 { low = x } else { high = x }
+            // the sums over the ones before and the ones after, each as one
+            // pole that has its size and its slope here (Li 1994, "the middle
+            // way")
+            (al:, ar:) = (dl - x, dr - x);
+            (sl:, sr:) = (here.slope_before, here.slope_after);
+            if last {
+                // (the one on the right is the last p itself)
+                own := z[k]* / ar;
+                sl = here.slope_before + here.slope_after - own * own;
+                sr = own * own;
+            }
+            c := here.value - al * sl - ar * sr;
+            next := x + crossing(c, sl * al * al, sr * ar * ar, al, ar, last);
+            slow := math.abs(here.value) > before / 4.0;
+            before = math.abs(here.value);
+            if !(next > low and next < high) or slow { next = between(low, high) }
+            if next == x or next == low or next == high {
+                break;
+            }
+            x = next;
+        }
+        for gap: in away { gap* -= x }
+        return (self.root_less(x, from), from);
+    };
+
+    // From p[from] + step to its root less d[from], for squares the difference
+    // of the two square roots.
+    Roots(T).root_less := proc(self: Self, step: T, from: usize) -> T {
+        if !self.squares {
+            return step;
+        }
+        d := self.d[from]*;
+        return step / (d + math.sqrt(math.max(d * d + step, 0.0)));
+    };
+
+    // Each p less p[from].
+    Roots(T).gaps := proc(self: Self, from: usize, out: *mut []T) {
+        base := self.d[from]*;
+        if self.squares {
+            for d: in self.d, to: in out { to* = (d* - base) * (d* + base) }
+        } else {
+            for d: in self.d, to: in out { to* = d* - base }
+        }
+    };
+
+    // The equation at x.
+    Roots(T).sums := proc(self: Self, k: usize, gaps: *[]T, x: T, rest: T) -> Sums(T) {
+        (below:, slope_before:) = terms(gaps[..k + 1], self.z[..k + 1], x);
+        (above:, slope_after:) = terms(gaps[k + 1..], self.z[k + 1..], x);
+        return .{
+            .value = rest + below + above,
+            .noise = 8.0 * (above - below) + 4.0 * rest + math.abs(x) * (slope_before + slope_after),
+            .slope_before = slope_before,
+            .slope_after = slope_after,
+        };
+    };
+
+    // Σ z² / (gap − x) and Σ z² / (gap − x)².
+    terms := proc(gaps: *[]T, z: *[]T, x: T) -> (T, T) {
+        V := Vec(LANES, T);
+        (sums:, slopes:) = (V.splat(0.0), V.splat(0.0));
+        whole := gaps.len / LANES * LANES;
+        for at: in 0..whole by LANES {
+            w := V.from(z[at..at + LANES]);
+            t := w / (V.from(gaps[at..at + LANES]) - x);
+            sums += w * t;
+            slopes += t * t;
+        }
+        sum := sums.sum();
+        slope := slopes.sum();
+        for gap: in gaps[whole..], w: in z[whole..] {
+            t := w* / (gap* - x);
+            sum += w* * t;
+            slope += t * t;
+        }
+        return (sum, slope);
+    };
+
+    // Where c + a/(p − x) + b/(q − x) is 0: between p and q, or with `behind`
+    // after q.
+    crossing := proc(c: T, a: T, b: T, p: T, q: T, behind: bool) -> T {
+        // c·x² − (c·(p + q) + a + b)·x + (c·p·q + a·q + b·p) = 0, counted from
+        // the pole that is at 0 or closer to it, where there is one
+        s := c * (p + q) + a + b;
+        t := c * p * q + a * q + b * p;
+        root := math.sqrt(math.max(s * s - 4.0 * c * t, 0.0));
+        if behind {
+            return (s + root) / (2.0 * c) if s >= 0.0 else 2.0 * t / (s - root);
+        }
+        return (s - root) / (2.0 * c) if s <= 0.0 else 2.0 * t / (s + root);
+    };
+
+    // A number between two of the same sign (one may be 0): halfway, or where
+    // one is many times the other halfway of their digits.
+    between := proc(low: T, high: T) -> T {
+        (small:, large:) = (math.min(math.abs(low), math.abs(high)), math.max(math.abs(low), math.abs(high)));
+        sign: T = -1.0 if low < 0.0 else 1.0;
+        if small == 0.0 {
+            return sign * large / 1024.0;
+        }
+        if large > 8.0 * small {
+            return sign * math.sqrt(small) * math.sqrt(large);
+        }
+        return (low + high) / 2.0;
+    };
+
+    // The `z` for which the roots that were found are exact, rather than nearly
+    // so: only with it are the vectors at right angles to each other (Gu and
+    // Eisenstat 1994). `products` holds, for each i, the product over all
+    // roots k of (pᵢ − xₖ) / (pᵢ − pₖ), with 1 for pᵢ − pᵢ (see `include`).
+    Roots(T).exact := proc(self: Self, products: *mut []T) {
+        for x: in products, z: in self.z {
+            x* = math.copysign(math.sqrt(math.max(-x*, 0.0)), z*);
+        }
+    };
+
+    // Takes the root `k`, whose `find` gave `away`, into those products.
+    Roots(T).include := proc(self: Self, k: usize, away: *[]T, products: *mut []T) {
+        base := self.d[k]*;
+        own := products[k]* * away[k]*;
+        if self.squares {
+            for x: in products, gap: in away, d: in self.d { x* *= gap* / ((d* - base) * (d* + base)) }
+        } else {
+            for x: in products, gap: in away, d: in self.d { x* *= gap* / (d* - base) }
+        }
+        products[k]* = own;
+    };
+}
+
+// Which of the two halves' columns a vector has numbers in; the others are 0.
+Kind := union { first:, both:, second: };
+
+Kind.number := proc(self: Self) -> usize {
+    switch self {
+        .first do { return 0 }
+        .both do { return 1 }
+        .second do { return 2 }
+    }
+};
+
+// The new vectors take the first `kept.len` rows. Those that stay as they were,
+// `done`, and are in one of those rows go where one of `kept` was; `done`
+// says where they are now, and `moved_from` where they were.
+make_room := proc(kept: *[]usize, done: *mut []usize, moved_from: *mut []usize) {
+    moved_from[..] = done;
+    k: usize = 0;
+    for row: in done {
+        if row* < kept.len {
+            while kept[k]* < kept.len { k += 1 }
+            row* = kept[k]*;
+            k += 1;
+        }
+    }
+};
+
+with T: type {
+    // Makes the first rows of `rows` the vectors that `turned` says: its row j has
+    // how much of each row of `kept` there is in the new row j. The first half's
+    // columns end at `split`. `packed` is room for as many items as `rows` has.
+    combine := proc(a: Allocator, rows: Matrix(T), split: usize, kept: *[]usize, kinds: *[]Kind, turned: Matrix(T), done: *[]usize, moved_from: *[]usize, packed: *mut []T, options: Options) -> Result(Error) {
+        k := kept.len;
+        columns := rows.shape[1];
+        // the rows with zeros in the same places side by side, so that only what
+        // isn't 0 is multiplied
+        counts: [3]usize = [0].repeat(3);
+        for row: in kept { counts[kinds[row*]*.number()] += 1 }
+        (before:, after:) = (counts[0] + counts[1], counts[1] + counts[2]);
+        first := Matrix(T).over(packed[..before * split], [before, split]);
+        second := Matrix(T).over(packed[before * split..], [after, columns - split]);
+        next: [3]usize = [0, counts[0], counts[0] + counts[1]];
+        for row: in kept {
+            kind := kinds[row*]*;
+            to := next[kind.number()];
+            next[kind.number()] += 1;
+            from := row_of(rows, row*);
+            if kind != .second { row_of(first, to)[..] = from[..split] }
+            if kind != .first { row_of(second, to - counts[0])[..] = from[split..] }
+        }
+        for from: in moved_from, to: in done {
+            if from* != to* { row_of(rows, to*)[..] = row_of(rows, from*) }
+        }
+        out := rows.part(0, 0, k);
+        out.fill(0.0);
+        try multiply.add_product(a, out.part(1, 0, split), 1.0, turned.part(1, 0, before), first, options);
+        return multiply.add_product(a, out.part(1, split, columns), 1.0, turned.part(1, counts[0], k), second, options);
+    };
+
+    // Puts the items of `row`, one for each of `kept`, in the order in which
+    // `combine` has them.
+    group := proc(row: *mut []T, kept: *[]usize, kinds: *[]Kind, room: *mut []T) {
+        room[..row.len] = row;
+        next: [3]usize = [0].repeat(3);
+        for at: in kept { next[kinds[at*]*.number()] += 1 }
+        next = [0, next[0], next[0] + next[1]];
+        for at: in kept, x: in room[..row.len] {
+            kind := kinds[at*]*.number();
+            row[next[kind]]* = x*;
+            next[kind] += 1;
+        }
+    };
+}

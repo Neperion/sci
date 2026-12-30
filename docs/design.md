@@ -16,6 +16,8 @@ mistakes. This is what came out:
 |---|---|---|---|---|
 | solve with a singular matrix (0.1 to 0.9) | error | -4.5e15 | -4.5e15 | nothing to solve with |
 | solve with a Hilbert matrix of 15, right answer all 1 | error | -922 to 702 | -1739 to 1321 | |
+| symmetric eigenvalues of (1 2, 3 4) | error | those of (1 3, 3 4) | right, the slow way | |
+| the same with a NaN above the diagonal | error | -0.85, 5.85 | error | |
 | a column plus a row | error | 3 by 3 | 3 by 3 with `.+` | |
 | 8 numbers plus 5 | error | error | error | reads past the end |
 | 0.1 added ten million times (f32), by row | 1000000.0 | 1000000.0 | 1088000 | 1087937 |
@@ -80,6 +82,40 @@ first, so that equations in other units aren't taken for singular ones.
 each `solve` starts from nothing, which leads people to compute the inverse, and
 that is slower and less exact.
 
+### Which solution is the caller's word
+
+Asking for the singular values answers what `solve` and `least_squares` refuse: a
+matrix whose columns say the same twice. `m.svd(a)` has the `rank`, and its `solve`
+gives the shortest of the best answers. MATLAB's and Julia's `\` choose a way by
+looking at the numbers of the matrix, so that a last digit can change which
+procedure runs and what an answer that isn't the only one looks like. Here the
+name says the way.
+
+### Symmetric is said, and checked
+
+`eigen_symmetric` is for symmetric matrices, and gives real values in order and
+vectors at right angles. NumPy's `eigh` and SciPy's take the lower half of whatever
+they get, so that a mistake in the other half is never seen, not even
+[a NaN](https://github.com/numpy/numpy/issues/20280). Julia's `eigen` looks whether
+the matrix is symmetric to the last bit, and goes the general way when a sum was
+rounded another way: four times slower, to vectors that aren't quite at right angles.
+Here a matrix whose two halves differ by more than rounding is `.not_symmetric`, for
+`cholesky` too, a last digit is forgiven, and an infinity or a NaN is
+`.not_finite` (`test_mistakes`).
+
+### Vectors point one way
+
+An eigenvector turned round is one too, and which of the two comes out depends
+on the library, its version and the processor. A plot is mirrored after an update,
+and a test fails. scikit-learn turns them
+[after the fact](https://scikit-learn.org/stable/modules/generated/sklearn.utils.extmath.svd_flip.html)
+for that reason. Here the first large item of each is above 0, whatever was
+computed on the way.
+
+The singular vectors are in columns on both sides, `left` and `right`. NumPy
+returns the right ones in rows, as `Vh`, which isn't what a formula from a book means
+by V.
+
 ### Sums are exact enough in every direction
 
 Adding ten million equal numbers one by one loses a tenth of an f32's sum.
@@ -138,6 +174,26 @@ way to ask. What a
 file claims about its size is held against its real size before any memory is
 taken, and a type that would lose digits is an error.
 
+### Eigenvalues by halves
+
+The matrix becomes one with three diagonals (or two, for singular values), 32
+columns at a time, as in LAPACK. That one is cut in two, both halves are solved,
+and joined (Cuppen 1981). Joining is where this went wrong at first: computed
+roots that are right to the last digit gave vectors that weren't at right
+angles. The way out (Gu and Eisenstat 1994, 1995) is to take the roots as they are
+and to look for the matrix that has exactly these. Most of the work is then
+products of matrices, and the rest shrinks as roots that are close together are done
+at once.
+
+LAPACK falls back to a slower way when its iterations don't end. Here each root
+lies in an interval that is halved when a step doesn't help, so that it always
+ends (`secular.nox`).
+
+`tests/eigen_test.nox` holds the results against the matrix they came from, for
+ten kinds of matrices: noise, all equal, numbers that double with each row until f32
+ends, values that come twice. The vectors are at right angles to within a few last
+digits times the number of rows in every one.
+
 ## Speed
 
 The machine is a cloud server (Xeon at 2.1 GHz with AVX-512, 4 processors), the
@@ -167,6 +223,11 @@ One thread:
 | Cholesky | 15.7 | 14.4 | 12.7 | |
 | QR | 39.0 | 39.4 | 35.9 | |
 | least squares, 1000 by 100 | 2.1 | 3.7 | 2.2 | |
+| eigenvalues and vectors, symmetric | 183 | 181 | 231 | |
+| eigenvalues alone, symmetric | 99 | 93 | 88 | |
+| singular values and vectors | 439 | 479 | 467 | |
+| singular values alone | 291 | 285 | 287 | |
+| singular values and vectors, 1000 by 100 | 5.2 | 5.7 | 5.4 | |
 
 Four threads:
 
@@ -179,6 +240,11 @@ Four threads:
 | Cholesky | 10.7 | 7.9 | 4.8 |
 | QR | 27 | 27 | 16 |
 | least squares, 1000 by 100 | 2.1 | 6.4 | 4.6 |
+| eigenvalues and vectors, symmetric | 122 | 87 | 162 |
+| eigenvalues alone, symmetric | 79 | 50 | 44 |
+| singular values and vectors | 298 | 300 | 270 |
+| singular values alone | 222 | 191 | 185 |
+| singular values and vectors, 1000 by 100 | 5.1 | 12.7 | 11.3 |
 
 sci's times to solve, for the inverse and for Cholesky include the condition,
 which the others don't compute.
@@ -189,6 +255,8 @@ What is slower than it should be:
 
 - **Solving with threads** gains little below 2000 equations: the columns that
   are being worked on are done by one thread.
+- **Symmetric eigenvalues with threads**: half of the way to three diagonals goes
+  over the whole matrix once for each column, and waits for the memory.
 - **A matrix by a vector, sums and dots** take up to twice as long as the best:
   they do the same operations in the same order on every processor.
 - **Small products** (24 to 100 rows) take up to 1.6 times as long.
@@ -197,8 +265,9 @@ What is slower than it should be:
 
 ## What isn't there
 
-- eigenvalues, singular values, Fourier transforms and statistics: next
-- complex numbers
+- Fourier transforms and statistics: next
+- eigenvalues of matrices that aren't symmetric, and complex numbers
+- only some of the eigenvalues, or of the singular values
 - sparse and banded matrices, and systems solved step by step
 - graphics cards: a package of its own later, on top of `gpu`
 - `.npz`, several arrays in one file

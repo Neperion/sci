@@ -12,6 +12,8 @@ export {
     Options,
     Qr,
     Span,
+    Svd,
+    SymmetricEigen,
     Vector,
     npy,
 }
@@ -24,6 +26,8 @@ Span := array.Span;
 Lu := import("sci/lu.nox").Lu;
 Cholesky := import("sci/cholesky.nox").Cholesky;
 Qr := import("sci/qr.nox").Qr;
+Svd := import("sci/singular.nox").Svd;
+SymmetricEigen := import("sci/eigen.nox").SymmetricEigen;
 Options := import("sci/multiply.nox").Options;
 Error := import("sci/errors.nox").Error;
 npy := import("sci/npy.nox");
