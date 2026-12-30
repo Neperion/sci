@@ -96,7 +96,8 @@ with T: type, N: usize {
         if T.size > 0 and n > usize.from(isize.max) / T.size {
             return .too_large;
         }
-        items := try a.alloc(T, n);
+        items := mem.empty(T);
+        if n > 0 { items = try a.alloc(T, n) }
         out := Self.over(items, shape);
         out.memory = items;
         return out;

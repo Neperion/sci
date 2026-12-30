@@ -1,0 +1,20 @@
+std := import("std.nox");
+using std.prelude;
+sci := import("sci.nox");
+npy := sci.npy;
+main := proc() -> Result(Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    println(f"{npy.load(f64, 2, s, a, "/tmp/w/npy/f8.npy"&).ok&.fmt()}");
+    println(f"{npy.load(f64, 2, s, a, "/tmp/w/npy/f4F.npy"&).ok&.fmt()}");
+    println(f"{npy.load(i64, 1, s, a, "/tmp/w/npy/be.npy"&).ok&.fmt()}");
+    println(f"{npy.load(bool, 1, s, a, "/tmp/w/npy/b.npy"&).ok&.fmt()}");
+    println(f"{npy.load(f32, 2, s, a, "/tmp/w/npy/e.npy"&)} {npy.load(f64, 2, s, a, "/tmp/w/npy/e.npy"&).ok.shape}");
+    println(f"{npy.load(f32, 1, s, a, "/tmp/w/npy/f2.npy"&).ok&.fmt()} {npy.load(f64, 1, s, a, "/tmp/w/npy/s.npy"&)}");
+    println(f"{npy.load(f32, 1, s, a, "/tmp/w/npy/c.npy"&)} {npy.load(f64, 1, s, a, "/tmp/w/npy/u.npy"&)} {npy.load(f64, 1, s, a, "/tmp/w/npy/r.npy"&)} {npy.load(f64, 1, s, a, "/tmp/w/npy/none.npy"&)}");
+    m := npy.load(f64, 2, s, a, "/tmp/w/npy/f8.npy"&).ok;
+    println(f"{npy.save(s, "/tmp/w/npy/o1.npy"&, m)} {npy.save(s, "/tmp/w/npy/o2.npy"&, m.transpose())} {npy.save(s, "/tmp/w/npy/o3.npy"&, m.column(1))}");
+    println(f"{npy.save(s, "/tmp/w/npy/o4.npy"&, sci.Array(u8, 3).full(a, [2, 3, 4], 7).ok)} {npy.save(s, "/tmp/w/npy/o5.npy"&, m.map_to(a, bool, proc(x:) -> { return x > 2.0 }).ok)}");
+    println(f"{npy.save(s, "/dev/full"&, m)}");
+    return .ok;
+};

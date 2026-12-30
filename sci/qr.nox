@@ -184,7 +184,7 @@ with T: type {
             columns.set([j], length);
             sum: T = 0.0;
             column.each(proc(x:) -> { sum += math.abs(x* / length) });
-            if !(sum <= norm) { norm = sum }                  // (a NaN stays)
+            norm = measuring.worse(norm, sum);
         }
         return measuring.condition_of(a, f, norm, sizes.row(0), columns, options);
     };

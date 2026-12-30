@@ -1,0 +1,577 @@
+// NumPy's files of one array, `.npy`: `np.save("m.npy", m)` in Python, then
+//
+//   m := try npy.load(f64, 2, s, a, "m.npy"&);      // a Matrix(f64)
+//   defer m mut&.drop(a);
+//
+// and back with `npy.save(s, "m.npy"&, m)` and `np.load("m.npy")`. `read` and
+// `write` do the same with bytes in memory and a `Writer`.
+//
+// The type and the number of dimensions are said by the program, and checked.
+// Items are converted only where nothing can be lost (an f32 to f64, a u8 to
+// i64 or f32): anything else is `.wrong_type`, as `info` tells which type the
+// file has. Files made on machines of either byte order are read, in either
+// order of rows and columns.
+//
+// The format can also hold Python objects, which NumPy unpickles, and so runs
+// what they say. That is never done here (`.unsupported_type`).
+
+export { Error, Info, Kind, info, load, read, save, write }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+fs := std.fs;
+io := std.io;
+mem := std.mem;
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Stream := std.Stream;
+Walk := import("walk.nox").Walk;
+
+// Why a file could not be read or written.
+Error := union {
+    out_of_memory:,
+    os: std.os.Error,            // opening, reading or writing it
+    not_npy:,                    // it doesn't start as such a file does
+    unsupported_version:,        // of the format: 1 to 3 are known
+    bad_header:,                 // what it says of the array makes no sense
+    unsupported_type:,           // items that aren't numbers or bools: text, records, objects, complex numbers
+    wrong_type:,                 // items that the type asked for can't hold
+    wrong_dimensions:,           // more dimensions than asked for, or fewer
+    cut_short:,                  // it ends before the last item
+};
+
+// What the error means, in a few words: `e.describe()`.
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .os => e: do { return e.describe() }
+        .not_npy do { return "not an .npy file"& }
+        .unsupported_version do { return "a version of the .npy format that isn't known"& }
+        .bad_header do { return "the file's header makes no sense"& }
+        .unsupported_type do { return "the file's items aren't plain numbers or bools"& }
+        .wrong_type do { return "the file's items don't all fit the type asked for"& }
+        .wrong_dimensions do { return "the file's array has another number of dimensions"& }
+        .cut_short do { return "the file ends before its last item"& }
+    }
+};
+
+// What the items of a file are.
+Kind := union { bool:, int:, uint:, float: };
+
+// The most dimensions NumPy makes arrays with.
+MOST := 64;
+
+// What a file says of its array.
+Info := struct {
+    kind: Kind,
+    // of one item: 8, 16, 32 or 64
+    bits: u32,
+    big_endian: bool,
+    // whether the items are column by column, as in Fortran
+    by_columns: bool,
+    dimensions: usize,
+    // how many items along each axis: the first `dimensions` count
+    sizes: [MOST]usize,
+    // where the items start, and how many there are
+    start: usize,
+    count: usize,
+};
+
+// How many items there are along each axis.
+Info.shape := proc(this: *Self) -> *[]usize { return this*.sizes[..this*.dimensions]& };
+
+// The longest header that is read. (NumPy stops at 10,000 bytes.)
+LONGEST := 1 << 16;
+
+// What the file that starts with `bytes` holds, from its header alone.
+info := proc(bytes: *[]u8) -> Result(Error, Info) {
+    if bytes.len < 8 or !bytes.starts_with("\x93NUMPY"&) {
+        return .not_npy;
+    }
+    // (the version is the byte 6; 7 is a minor one, always 0)
+    wide: usize = 2;
+    switch bytes[6]* {
+        1 do { }
+        2, 3 do { wide = 4 }
+        else { return .unsupported_version }
+    }
+    if bytes.len < 8 + wide {
+        return .cut_short;
+    }
+    size := usize.from(u16.read(bytes[8..10], .little)) if wide == 2 else usize.from(u32.read(bytes[8..12], .little));
+    if size > LONGEST {
+        return .bad_header;
+    }
+    start := 8 + wide + size;
+    if bytes.len < start {
+        return .cut_short;
+    }
+    p := Header{ .text = bytes[8 + wide..start] };
+    out := try p mut&.read();
+    out.start = start;
+    return out;
+};
+
+// The header is a Python dict as Python prints it:
+// {'descr': '<f8', 'fortran_order': False, 'shape': (2, 3), }
+Header := struct { text: *[]u8, at: usize = 0 };
+
+Header.read := proc(this: *mut Self) -> Result(Error, Info) {
+    out: Info = .{
+        .kind = .float,
+        .bits = 0,
+        .big_endian = false,
+        .by_columns = false,
+        .dimensions = 0,
+        .sizes = [0].repeat(MOST),
+        .start = 0,
+        .count = 1,
+    };
+    seen := [false, false, false];
+    if !this.next('{') {
+        return .bad_header;
+    }
+    while !this.next('}') {
+        key := try this.string();
+        if !this.next(':') {
+            return .bad_header;
+        }
+        which: usize = 0;
+        if key.eq("descr"&) {
+            try this.item_type(out mut&);
+        } else if key.eq("fortran_order"&) {
+            which = 1;
+            out.by_columns = try this.truth();
+        } else if key.eq("shape"&) {
+            which = 2;
+            try this.sizes(out mut&);
+        } else {
+            return .bad_header;
+        }
+        if seen[which] {
+            return .bad_header;
+        }
+        seen[which] = true;
+        if !this.next(',') and this.peek() != '}' {
+            return .bad_header;
+        }
+    }
+    if this.peek() != 0 or seen != [true, true, true] {
+        return .bad_header;
+    }
+    // how many items, if memory can hold them at all
+    empty := false;
+    for n: in out&.shape() {
+        if n* == 0 {
+            empty = true;
+        } else {
+            out.count = usize.checked.mul(out.count, n*)? orelse return .bad_header;
+        }
+    }
+    if out.count > usize.from(isize.max) / 8 {
+        return .bad_header;
+    }
+    if empty { out.count = 0 }
+    return out;
+};
+
+// The next byte that isn't a space, 0 at the end.
+Header.peek := proc(this: *mut Self) -> u8 {
+    while this*.at < this*.text.len {
+        c := this*.text[this*.at]*;
+        if c != ' ' and c != '\n' {
+            return c;
+        }
+        this*.at += 1;
+    }
+    return 0;
+};
+
+// Whether the next byte is `c`, which is then behind.
+Header.next := proc(this: *mut Self, c: u8) -> bool {
+    if this.peek() != c {
+        return false;
+    }
+    this*.at += 1;
+    return true;
+};
+
+Header.string := proc(this: *mut Self) -> Result(Error, *[]u8) {
+    quote := this.peek();
+    if quote != '\'' and quote != '"' {
+        return .bad_header;
+    }
+    this*.at += 1;
+    from := this*.at;
+    while this*.at < this*.text.len {
+        c := this*.text[this*.at]*;
+        this*.at += 1;
+        if c == quote {
+            return this*.text[from..this*.at - 1];
+        }
+    }
+    return .bad_header;
+};
+
+Header.truth := proc(this: *mut Self) -> Result(Error, bool) {
+    _ = this.peek();
+    rest := this*.text[this*.at..];
+    if rest.starts_with("True"&) {
+        this*.at += 4;
+        return true;
+    }
+    if rest.starts_with("False"&) {
+        this*.at += 5;
+        return false;
+    }
+    return .bad_header;
+};
+
+// '<f8': the byte order, the kind, the bytes of an item.
+Header.item_type := proc(this: *mut Self, out: *mut Info) -> Result(Error) {
+    if this.peek() == '[' {
+        return .unsupported_type;                // a list of named fields
+    }
+    text := try this.string();
+    if text.len < 3 {
+        return .unsupported_type;
+    }
+    switch text[0]* {
+        '<', '|' do { }
+        '>' do { out*.big_endian = true }
+        '=' do { }                               // the order of the machine: every one here is little-endian
+        else { return .unsupported_type }
+    }
+    switch text[1]* {
+        'b' do { out*.kind = .bool }
+        'i' do { out*.kind = .int }
+        'u' do { out*.kind = .uint }
+        'f' do { out*.kind = .float }
+        else { return .unsupported_type }
+    }
+    if text.len != 3 {
+        return .unsupported_type;                // 'f16' is 16 bytes
+    }
+    switch text[2]* {
+        '1' do { out*.bits = 8 }
+        '2' do { out*.bits = 16 }
+        '4' do { out*.bits = 32 }
+        '8' do { out*.bits = 64 }
+        else { return .unsupported_type }
+    }
+    if (out*.kind == .bool and out*.bits != 8) or (out*.kind == .float and out*.bits == 8) {
+        return .unsupported_type;
+    }
+    return .ok;
+};
+
+// (2, 3), (4,) or ()
+Header.sizes := proc(this: *mut Self, out: *mut Info) -> Result(Error) {
+    if !this.next('(') {
+        return .bad_header;
+    }
+    while !this.next(')') {
+        if out*.dimensions == MOST {
+            return .bad_header;
+        }
+        n: usize = 0;
+        _ = this.peek();
+        from := this*.at;
+        while this*.at < this*.text.len {
+            c := this*.text[this*.at]*;
+            if c < '0' or c > '9' {
+                break;
+            }
+            n = usize.checked.add(usize.checked.mul(n, 10)? orelse return .bad_header, usize.from(c - '0'))? orelse return .bad_header;
+            this*.at += 1;
+        }
+        if this*.at == from {
+            return .bad_header;
+        }
+        _ = this.next('L');                      // (a long number of Python 2)
+        out*.sizes[out*.dimensions] = n;
+        out*.dimensions += 1;
+        if !this.next(',') and this.peek() != ')' {
+            return .bad_header;
+        }
+    }
+    return .ok;
+};
+
+// The array in the bytes of a file: `npy.read(f64, 2, a, bytes)` is a
+// `Matrix(f64)` to drop. It never takes memory for more items than the file
+// really has.
+read := proc(T: type, N: compl usize, a: Allocator, bytes: *[]u8) -> Result(Error, Array(T, N)) {
+    about := try info(bytes);
+    if about.dimensions != N {
+        return .wrong_dimensions;
+    }
+    items := bytes[about.start..];
+    if items.len / usize.from(about.bits / 8) < about.count {
+        return .cut_short;
+    }
+    out := try make(T, N, a, about&);
+    @undo defer out mut&.drop(a);
+    try decode(out, about, items);
+    break @undo;
+    return out;
+};
+
+// The array of a file, read straight into its memory when the items are of
+// the type asked for.
+load := proc(T: type, N: compl usize, s: Stream, a: Allocator, path: *[]u8) -> Result(Error, Array(T, N)) {
+    file := try fs.File.open(s, path, .{ });
+    defer file.close(s);
+    // the start of it, with most headers
+    room: [4096]u8 = undefined;
+    got := try fill(s, file, room mut&[..]);
+    about: ?Info = null;
+    if info(room&[..got]).ok => found: { about = found }
+    size: u64 = 0;
+    if file.@"size"(s).ok => n: { size = n }
+    if about? => found: and same_items(T, found) and found.dimensions == N and !found.by_columns and size >= u64.from(found.start) and (size - u64.from(found.start)) / T.size >= found.count {
+        out := try make(T, N, a, found&);
+        @undo defer out mut&.drop(a);
+        to := bytes_of(out.memory);
+        have := math.min(got - found.start, to.len);
+        mem.copy(to[..have], room&[found.start..found.start + have]);
+        if have + (try fill(s, file, to[have..])) < to.len {
+            return .cut_short;
+        }
+        break @undo;
+        return out;
+    }
+    switch fs.read_file(s, a, path) {
+        .ok => bytes: do {
+            defer a.free(bytes);
+            return read(T, N, a, bytes);
+        }
+        .err => e: do {
+            switch e {
+                .os => why: do { return .{ .os = why } }
+                .alloc do { return .out_of_memory }
+            }
+        }
+    }
+};
+
+// Reads until `to` is full or the file ends, and says how much that was.
+fill := proc(s: Stream, file: fs.File, to: *mut []u8) -> Result(std.os.Error, usize) {
+    got: usize = 0;
+    while got < to.len {
+        n := try file.read(s, to[got..]);
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    return got;
+};
+
+// An array of the shape that the file says.
+make := proc(T: type, N: compl usize, a: Allocator, about: *Info) -> Result(Error, Array(T, N)) {
+    shape: [N]usize = [0].repeat(N);
+    for axis: in 0..N { shape[axis] = about*.sizes[axis] }
+    switch Array(T, N).new(a, shape) {
+        .ok => out: do { return out }
+        .err do { return .out_of_memory }         // (or more than there can be)
+    }
+};
+
+with T: type, N: usize {
+    // Reads the items of a file into an array of its shape.
+    decode := proc(out: Array(T, N), about: Info, items: *[]u8) -> Result(Error) {
+        switch about.kind {
+            .bool do {
+                if T == bool {
+                    each(bool, u8, out, about, items);
+                    return .ok;
+                }
+            }
+            .int do {
+                switch about.bits {
+                    8 do { return convert(i8, u8, out, about, items) }
+                    16 do { return convert(i16, u16, out, about, items) }
+                    32 do { return convert(i32, u32, out, about, items) }
+                    else { return convert(i64, u64, out, about, items) }
+                }
+            }
+            .uint do {
+                switch about.bits {
+                    8 do { return convert(u8, u8, out, about, items) }
+                    16 do { return convert(u16, u16, out, about, items) }
+                    32 do { return convert(u32, u32, out, about, items) }
+                    else { return convert(u64, u64, out, about, items) }
+                }
+            }
+            .float do {
+                switch about.bits {
+                    16 do { return convert(f16, u16, out, about, items) }
+                    32 do { return convert(f32, u32, out, about, items) }
+                    else { return convert(f64, u64, out, about, items) }
+                }
+            }
+        }
+        return .wrong_type;
+    };
+
+    // From items of the type `F`, of which `U` has the bits.
+    convert := proc(F: type, U: type, out: Array(T, N), about: Info, items: *[]u8) -> Result(Error) {
+        if holds(T, F) {
+            each(F, U, out, about, items);
+            return .ok;
+        } else {
+            return .wrong_type;
+        }
+    };
+
+    each := proc(F: type, U: type, out: Array(T, N), about: Info, items: *[]u8) {
+        if T == F and T != bool and !about.by_columns and !about.big_endian {
+            bytes := bytes_of(out.memory);
+            mem.copy(bytes, items[..bytes.len]);
+            return;
+        }
+        // in the order of the file: the last axis fastest, or the first
+        shape := out.shape;
+        strides := out.strides;
+        if about.by_columns {
+            for axis: in 0..N {
+                shape[axis] = out.shape[N - 1 - axis];
+                strides[axis] = out.strides[N - 1 - axis];
+            }
+        }
+        k: usize = 0;
+        w := Walk(1, N).in_order(shape, [strides]);
+        while w mut&.next() {
+            to := out.data + w.at[0];
+            for i: in 0..w.n {
+                from := items[k..k + U.size];
+                k += U.size;
+                bits := U.read(from, .big) if about.big_endian else U.read(from, .little);
+                x := (to + isize.from(i) * w.step[0])[0];
+                if F == bool {
+                    x* = bits != 0;
+                } else {
+                    x* = T.from(F.bitcast(bits));
+                }
+            }
+        }
+    };
+}
+
+// Whether every number of the type `F` is one of the type `T`.
+holds := proc(T: type, F: type) -> compl bool {
+    if T == F {
+        return true;
+    }
+    if T == bool or F == bool {
+        return false;
+    }
+    // how many bits a whole number can have
+    most := digits(F);
+    if T.is.float() {
+        return digits(T) >= most and (!F.is.float() or T.bits >= F.bits);
+    }
+    return !F.is.float() and digits(T) >= most and (T.is.signed() or !F.is.signed());
+};
+
+digits := proc(T: type) -> compl u32 {
+    if T == bool {
+        return 1;
+    } else if T.is.float() {
+        return 53 if T.bits == 64 else 24 if T.bits == 32 else 11;
+    } else {
+        return T.bits - 1 if T.is.signed() else T.bits;
+    }
+};
+
+// Whether the bytes of the file are those of items of type `T` in memory.
+same_items := proc(T: type, about: Info) -> bool {
+    if T == bool {
+        return false;
+    } else {
+        kind: Kind = .float if T.is.float() else .int if T.is.signed() else .uint;
+        return about.kind == kind and about.bits == T.bits and (T.size == 1 or !about.big_endian);
+    }
+};
+
+with T: type, N: usize {
+    require(T == bool or (T.is.integer() or T.is.float()) and T.bits <= 64 and T.bits == 8 * T.size, ".npy files hold bools, integers and floats of up to 64 bits");
+
+    // Writes an array as the bytes of an `.npy` file.
+    write := proc(w: *mut io.Writer, x: Array(T, N)) -> Result(io.WriteError) {
+        // (what lies in memory column by column is written that way)
+        back: Array(T, N) = x;
+        for axis: in 0..N {
+            back.shape[axis] = x.shape[N - 1 - axis];
+            back.strides[axis] = x.strides[N - 1 - axis];
+        }
+        by_columns := x.run() == null and back.run() != null;
+        if by_columns { x = back }
+
+        header: [HEADER]u8 = undefined;
+        h := io.Writer.fixed(header mut&[..]);
+        letter: u8 = 'b' if T == bool else 'f' if T.is.float() else 'i' if T.is.signed() else 'u';
+        order: u8 = '|' if T.size == 1 else '<';
+        try h mut&.write_format(f"\{'descr': '{order#c}{letter#c}{T.size}', 'fortran_order': {"True"& if by_columns else "False"&}, 'shape': (");
+        for axis: in 0..N {
+            try h mut&.write_format(f"{x.shape[N - 1 - axis if by_columns else axis]}{", "& if axis + 1 < N else ","& if N == 1 else ""&}");
+        }
+        try h mut&.write_all("), }"&);
+        text := h mut&.buffered();
+        // the items start at a multiple of 64
+        whole := (10 + text.len + 1 + 63) / 64 * 64;
+        try w.write_all("\x93NUMPY\x01\x00"&);
+        size: [2]u8 = undefined;
+        u16.from(whole - 10).write(size mut&[..], .little);
+        try w.write_all(size&[..]);
+        try w.write_all(text);
+        try w.write_byte_n(' ', whole - 11 - text.len);
+        try w.write_byte('\n');
+
+        if x.run()? => items: {
+            return w.write_all(bytes_of(items));
+        }
+        walk := Walk(1, N).in_order(x.shape, [x.strides]);
+        while walk mut&.next() {
+            for i: in 0..walk.n {
+                item := (x.data + walk.at[0] + isize.from(i) * walk.step[0])[0];
+                try w.write_all(mem.as_bytes(item));
+            }
+        }
+        return .ok;
+    };
+
+    // Writes an array to an `.npy` file, replacing what the file held.
+    save := proc(s: Stream, path: *[]u8, x: Array(T, N)) -> Result(Error) {
+        file := try fs.File.create(s, path);
+        defer file.close(s);
+        buffer: [4096]u8 = undefined;
+        to := file.writer(s, buffer mut&[..]);
+        done := write(to.writer mut&, x);
+        if done == .ok { done = to.writer mut&.flush() }
+        switch done {
+            .ok do { return .ok }
+            .err => e: do {
+                switch e {
+                    .failed => why: do { return .{ .os = why } }
+                    .no_space do { std.unreachable() }           // (a file has no end)
+                }
+            }
+        }
+    };
+}
+
+with T: type {
+    // The bytes that items are made of.
+    bytes_of := proc(items: *mut []T) -> *mut []u8 {
+        return ([*mut]u8).from(items.ptr)[0..items.len * T.size];
+    };
+}
+
+// Room for the header of an array of 16 dimensions.
+HEADER := 512;

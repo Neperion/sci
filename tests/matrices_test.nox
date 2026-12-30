@@ -1,0 +1,384 @@
+// Linear algebra: products against a plain loop, factorizations against the
+// matrix they came from, and a few answers of NumPy's.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+testing := std.testing;
+expect := testing.expect;
+expect_equal := testing.expect_equal;
+Allocator := std.mem.Allocator;
+Random := std.random.Random;
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+Error := union { std: std.Error, sci: sci.Error };
+
+with T: type {
+    // The product as its definition says it.
+    plain_product := proc(a: Allocator, x: Matrix(T), y: Matrix(T)) -> Result(sci.Error, Matrix(T)) {
+        out := try Matrix(T).full(a, [x.shape[0], y.shape[1]], 0.0);
+        for i: in 0..x.shape[0] {
+            for k: in 0..y.shape[0] {
+                for j: in 0..y.shape[1] { out.item([i, j])* += x.at([i, k]) * y.at([k, j]) }
+            }
+        }
+        return out;
+    };
+}
+
+// Numbers from -1 to 1.
+noise := proc(T: type, a: Allocator, g: Random, rows: usize, columns: usize) -> Result(sci.Error, Matrix(T)) {
+    return Matrix(T).build(a, [rows, columns], proc(at:) -> { return g.float(T) * 2.0 - 1.0 });
+};
+
+// The same numbers behind other strides.
+Layout := union { rows:, columns:, sparse:, backwards: };
+laid_out := proc(T: type, a: Allocator, m: Matrix(T), how: Layout) -> Result(sci.Error, Matrix(T)) {
+    (rows:, columns:) = (m.shape[0], m.shape[1]);
+    out: Matrix(T) = undefined;
+    switch how {
+        .rows do { return m.copy(a) }
+        .columns do {
+            owner := try Matrix(T).new(a, [columns, rows]);
+            out = owner.transpose();
+            out.memory = owner.memory;
+        }
+        .sparse do {
+            owner := try Matrix(T).new(a, [2 * rows, 3 * columns]);
+            out = owner.slice([.{ .step = 2 }, .{ .step = 3 }]);
+            out.memory = owner.memory;
+        }
+        .backwards do {
+            owner := try Matrix(T).new(a, [rows, columns]);
+            out = owner.slice([.{ .step = -1 }, .{ .step = -1 }]);
+            out.memory = owner.memory;
+        }
+    }
+    try out.assign(m);
+    return out;
+};
+
+layouts: [4]Layout = [.rows, .columns, .sparse, .backwards];
+
+products := proc(T: type, tolerance: T) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(3);
+    g := r mut&.random();
+    sizes: [9][3]usize = [[1, 1, 1], [1, 7, 5], [6, 1, 9], [3, 5, 1], [4, 4, 4], [5, 13, 9], [17, 40, 23], [70, 30, 41], [9, 300, 11]];
+    for size: in sizes {
+        x := try noise(T, a, g, size[0], size[1]);
+        defer x mut&.drop(a);
+        y := try noise(T, a, g, size[1], size[2]);
+        defer y mut&.drop(a);
+        right := try plain_product(a, x, y);
+        defer right mut&.drop(a);
+        for how: in layouts {
+            p := try laid_out(T, a, x, how);
+            defer p mut&.drop(a);
+            for other: in layouts {
+                q := try laid_out(T, a, y, other);
+                defer q mut&.drop(a);
+                out := try p.mul(a, q);
+                defer out mut&.drop(a);
+                try expect(out.near(right, tolerance));
+                into := try laid_out(T, a, right, how);
+                defer into mut&.drop(a);
+                into.fill(7.0);
+                try p.mul_into(a, into, q);
+                try expect(into.near(right, tolerance));
+                v := try p.mul(a, q.column(0));
+                defer v mut&.drop(a);
+                try expect(v.near(right.column(0), tolerance));
+            }
+        }
+    }
+    return .ok;
+};
+
+test_products := proc() -> Result(Error) { return products(f64, 1e-13) };
+
+test_products_f32 := proc() -> Result(Error) { return products(f32, 1e-4) };
+
+test_products_with_threads := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(4);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    x := try noise(f64, a, g, 211, 300);
+    defer x mut&.drop(a);
+    y := try noise(f64, a, g, 300, 150);
+    defer y mut&.drop(a);
+    alone := try x.mul(a, y);
+    defer alone mut&.drop(a);
+    together := try x.mul(a, y, .{ .pool = pool });
+    defer together mut&.drop(a);
+    // the same, to the last bit
+    try expect(alone.eq(together));
+    right := try plain_product(a, x, y);
+    defer right mut&.drop(a);
+    try expect(alone.near(right, 1e-13));
+    return .ok;
+};
+
+test_product_mistakes := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := try Matrix(f64).full(a, [2, 3], 1.0);
+    defer x mut&.drop(a);
+    try expect(x.mul(a, x).err == .shape_mismatch);
+    square := try Matrix(f64).full(a, [3, 3], 1.0);
+    defer square mut&.drop(a);
+    try expect(square.mul_into(a, square, square).err == .overlap);
+    try expect(x.mul_into(a, square, square).err == .shape_mismatch);
+    // no terms at all
+    none := try Matrix(f64).new(a, [2, 0]);
+    defer none mut&.drop(a);
+    zero := try none.mul(a, none.transpose());
+    defer zero mut&.drop(a);
+    try expect(zero.memory.eq([0.0, 0.0, 0.0, 0.0]&));
+    return .ok;
+};
+
+test_solutions := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(6);
+    g := r mut&.random();
+    for n: usize in [1, 2, 3, 7, 8, 9, 17, 33, 50, 64, 97, 130] {
+        m := try noise(f64, a, g, n, n);
+        defer m mut&.drop(a);
+        for i: in 0..n { m.item([i, i])* += 2.0 }
+        truth := try noise(f64, a, g, n, 6);
+        defer truth mut&.drop(a);
+        for how: in layouts {
+            l := try laid_out(f64, a, m, how);
+            defer l mut&.drop(a);
+            b := try l.mul(a, truth);
+            defer b mut&.drop(a);
+            f := try l.lu(a);
+            defer f mut&.drop(a);
+            limit := 1e-14 * f.condition * f64.from(n);
+            x := try f.solve(a, b);
+            defer x mut&.drop(a);
+            try expect(x.near(truth, limit));
+            v := try l.solve(a, b.column(3));
+            defer v mut&.drop(a);
+            try expect(v.near(truth.column(3), limit));
+            // in place, whatever the layout
+            c := try laid_out(f64, a, b, how);
+            defer c mut&.drop(a);
+            try f.solve_in_place(a, c);
+            try expect(c.near(truth, limit));
+            back := try f.inverse(a);
+            defer back mut&.drop(a);
+            one := try l.mul(a, back);
+            defer one mut&.drop(a);
+            e := try Matrix(f64).identity(a, n);
+            defer e mut&.drop(a);
+            try expect(one.near(e, limit));
+        }
+    }
+    return .ok;
+};
+
+test_cholesky := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(7);
+    g := r mut&.random();
+    for n: usize in [1, 2, 5, 16, 17, 40, 65, 130, 200] {
+        half := try noise(f64, a, g, n, n + 3);
+        defer half mut&.drop(a);
+        m := try half.mul(a, half.transpose());
+        defer m mut&.drop(a);
+        for i: in 0..n { m.item([i, i])* += 1.0 }
+        f := try m.cholesky(a);
+        defer f mut&.drop(a);
+        again := try f.lower.mul(a, f.lower.transpose());
+        defer again mut&.drop(a);
+        try expect(again.near(m, 1e-13 * f64.from(n)));
+        truth := try noise(f64, a, g, n, 5);
+        defer truth mut&.drop(a);
+        b := try m.mul(a, truth);
+        defer b mut&.drop(a);
+        x := try f.solve(a, b);
+        defer x mut&.drop(a);
+        try expect(x.near(truth, 1e-14 * f.condition * f64.from(n)));
+        other := try m.lu(a);
+        defer other mut&.drop(a);
+        try expect(std.math.abs(f.log_determinant() - other.log_determinant().log) < 1e-9);
+        // what is above the diagonal isn't looked at
+        for i: in 0..n { m.row(i).part(0, i + 1, n).fill(f64.nan) }
+        same := try m.cholesky(a);
+        defer same mut&.drop(a);
+        try expect(same.lower.eq(f.lower));
+        if n > 1 {
+            m.set([n - 1, n - 1], -1.0);
+            try expect(m.cholesky(a).err == .not_positive_definite);
+        }
+    }
+    return .ok;
+};
+
+test_qr := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(8);
+    g := r mut&.random();
+    sizes: [9][2]usize = [[1, 1], [5, 1], [2, 2], [9, 4], [32, 32], [40, 33], [100, 70], [65, 64], [300, 10]];
+    for size: in sizes {
+        m := try noise(f64, a, g, size[0], size[1]);
+        defer m mut&.drop(a);
+        f := try m.qr(a);
+        defer f mut&.drop(a);
+        q := try f.q(a);
+        defer q mut&.drop(a);
+        u := try f.r(a);
+        defer u mut&.drop(a);
+        again := try q.mul(a, u);
+        defer again mut&.drop(a);
+        try expect(again.near(m, 1e-13));
+        one := try q.transpose().mul(a, q);
+        defer one mut&.drop(a);
+        e := try Matrix(f64).identity(a, size[1]);
+        defer e mut&.drop(a);
+        try expect(one.near(e, 1e-13));
+        for i: in 0..size[1] { for j: in 0..i { try expect_equal(0.0, u.at([i, j])) } }
+
+        // what least squares leaves over is at a right angle to every column
+        b := try noise(f64, a, g, size[0], 3);
+        defer b mut&.drop(a);
+        x := try m.least_squares(a, b);
+        defer x mut&.drop(a);
+        left := try m.mul(a, x);
+        defer left mut&.drop(a);
+        try left.sub_into(left, b);
+        angles := try m.transpose().mul(a, left);
+        defer angles mut&.drop(a);
+        try expect(angles.max_abs() < 1e-13 * f.condition);
+        // fewer equations than unknowns: the shortest solution is made of rows
+        c := try noise(f64, a, g, size[1], 1);
+        defer c mut&.drop(a);
+        y := try m.transpose().least_squares(a, c.column(0));
+        defer y mut&.drop(a);
+        there := try m.transpose().mul(a, y);
+        defer there mut&.drop(a);
+        try expect(there.near(c.column(0), 1e-13 * f.condition));
+        parts := try m.least_squares(a, y);
+        defer parts mut&.drop(a);
+        made := try m.mul(a, parts);
+        defer made mut&.drop(a);
+        try expect(made.near(y, 1e-13 * f.condition));
+    }
+    return .ok;
+};
+
+test_like_numpy := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Matrix(f64).from_rows(a, [[4.0, -5.0, 1.0, -1.0], [-1.0, -0.5, -4.0, -0.5], [-1.5, 6.5, 0.5, -0.5], [-0.5, -1.5, -2.0, -1.0]]&);
+    defer m mut&.drop(a);
+    b := try Vector(f64).from(a, [4], [1.0, -0.5, 2.0, -0.5]&);
+    defer b mut&.drop(a);
+    x := try m.solve(a, b);
+    defer x mut&.drop(a);
+    room := [0.72067039, 0.44692737, -0.05959032, -0.41154562];
+    try expect(x.near(Vector(f64).over(room mut&[..], [4]), 1e-8));
+    try expect(std.math.abs((try m.determinant(a)) + 67.125) < 1e-12);
+
+    // a parabola through six points
+    curve := try Matrix(f64).build(a, [6, 3], proc(at:) -> {
+        t := f64.from(at[0]);
+        return 1.0 if at[1] == 0 else t if at[1] == 1 else t * t;
+    });
+    defer curve mut&.drop(a);
+    heights := try Vector(f64).from(a, [6], [1.0, 3.0, 2.0, 5.0, 7.0, 8.0]&);
+    defer heights mut&.drop(a);
+    p := try curve.least_squares(a, heights);
+    defer p mut&.drop(a);
+    fit := [1.17857143, 0.80357143, 0.125];
+    try expect(p.near(Vector(f64).over(fit mut&[..], [3]), 1e-8));
+    // through two of them, the shortest
+    p mut&.drop(a);
+    p = try curve.part(0, 0, 2).least_squares(a, heights.part(0, 0, 2));
+    short := [1.0, 1.0, 1.0];
+    try expect(p.near(Vector(f64).over(short mut&[..], [3]), 1e-12));
+    return .ok;
+};
+
+test_singular := proc() -> Result(Error) {
+    a := testing.allocator;
+    // the last row is twice the second one minus the first: rounding hides it,
+    // and NumPy answers with numbers like 1e16
+    m := try Matrix(f64).from_rows(a, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]&);
+    defer m mut&.drop(a);
+    b := try Vector(f64).full(a, [3], 15.0);
+    defer b mut&.drop(a);
+    try expect(m.solve(a, b).err == .singular);
+    try expect(m.inverse(a).err == .singular);
+    try expect(m.least_squares(a, b).err == .singular);
+    y := try m.part(0, 0, 2).least_squares(a, b.part(0, 0, 2));
+    defer y mut&.drop(a);
+    zero := try Matrix(f64).full(a, [3, 3], 0.0);
+    defer zero mut&.drop(a);
+    try expect(zero.solve(a, b).err == .singular);
+    try expect_equal(0.0, try zero.determinant(a));
+    try expect(zero.least_squares(a, b).err == .singular);
+
+    // numbers of very different sizes are no reason to refuse
+    d := try Matrix(f64).from_rows(a, [[1.0, 0.0, 0.0], [0.0, 1e-30, 1e-30], [0.0, 0.0, 1e25]]&);
+    defer d mut&.drop(a);
+    x := try d.solve(a, b);
+    defer x mut&.drop(a);
+    try expect_equal(1.5e31, x.at([1]));
+
+    f := try d.lu(a);
+    defer f mut&.drop(a);
+    try expect(f.condition < 10.0);
+    try expect(std.math.abs(f.determinant() - 1e-5) < 1e-18);
+
+    // how bad it is: Hilbert's matrix
+    h := try Matrix(f64).build(a, [8, 8], proc(at:) -> { return 1.0 / f64.from(at[0] + at[1] + 1) });
+    defer h mut&.drop(a);
+    k := try h.cholesky(a);
+    defer k mut&.drop(a);
+    try expect(k.condition > 1e9 and k.condition < 1e11);
+    return .ok;
+};
+
+test_mistakes := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Matrix(f64).full(a, [2, 3], 1.0);
+    defer m mut&.drop(a);
+    b := try Vector(f64).full(a, [3], 1.0);
+    defer b mut&.drop(a);
+    try expect(m.solve(a, b).err == .not_square);
+    try expect(m.determinant(a).err == .not_square);
+    try expect(m.cholesky(a).err == .not_square);
+    try expect(m.qr(a).err == .shape_mismatch);
+    try expect(m.least_squares(a, b).err == .shape_mismatch);
+    e := try Matrix(f64).identity(a, 2);
+    defer e mut&.drop(a);
+    try expect(e.solve(a, b).err == .shape_mismatch);
+    // of nothing
+    none := try Matrix(f64).new(a, [0, 0]);
+    defer none mut&.drop(a);
+    try expect_equal(1.0, try none.determinant(a));
+    return .ok;
+};
+
+test_nan := proc() -> Result(Error) {
+    // a NaN goes in, a NaN comes out; from an infinity, something does
+    a := testing.allocator;
+    for bad: in [f64.nan, f64.inf] {
+        m := try Matrix(f64).identity(a, 40);
+        defer m mut&.drop(a);
+        m.set([3, 20], bad);
+        m.set([20, 3], bad);
+        b := try Vector(f64).full(a, [40], 1.0);
+        defer b mut&.drop(a);
+        x := try m.solve(a, b);
+        defer x mut&.drop(a);
+        try expect(x.sum() != x.sum() or bad == f64.inf);
+        try expect(m.cholesky(a).err == .not_positive_definite);
+        y := try m.least_squares(a, b);
+        defer y mut&.drop(a);
+        try expect(y.sum() != y.sum() or bad == f64.inf);
+    }
+    return .ok;
+};

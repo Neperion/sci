@@ -13,6 +13,7 @@ export {
     Qr,
     Span,
     Vector,
+    npy,
 }
 
 array := import("sci/array.nox");
@@ -25,6 +26,7 @@ Cholesky := import("sci/cholesky.nox").Cholesky;
 Qr := import("sci/qr.nox").Qr;
 Options := import("sci/multiply.nox").Options;
 Error := import("sci/errors.nox").Error;
+npy := import("sci/npy.nox");
 
 // what these files declare is methods of `Array`
 import("sci/items.nox");

@@ -1,0 +1,53 @@
+// Memory that runs out is an error, and what was taken until then is given
+// back, wherever it happens.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+testing := std.testing;
+Allocator := std.mem.Allocator;
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+Error := union { std: std.Error, sci: sci.Error };
+
+// Runs `work` with memory for one allocation, for two, and so on, until it
+// succeeds.
+run_short := proc(work: proc(a: Allocator) -> Result(sci.Error)) -> Result(Error) {
+    for room: usize in 0..1000 {
+        failing := std.heap.FailingAllocator.new(testing.allocator, room);
+        switch work(failing mut&.allocator()) {
+            .ok do {
+                try testing.expect(room > 0);
+                return .ok;
+            }
+            .err => e: do { try testing.expect(e == .out_of_memory) }
+        }
+    }
+    return .{ .err = .{ .std = testing.fail() } };
+};
+
+test_memory_runs_out := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(9);
+    g := r mut&.random();
+    m := try Matrix(f64).build(a, [90, 90], proc(at:) -> { return g.float(f64) + (9.0 if at[0] == at[1] else 0.0) });
+    defer m mut&.drop(a);
+    square := try m.transpose().mul(a, m);
+    defer square mut&.drop(a);
+    b := m.part(1, 0, 7);
+    tall := m.part(1, 0, 40);
+
+    try run_short(proc(l:) -> { x := try m.mul(l, m); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try m.solve(l, b); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try m.inverse(l); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { _ = try m.determinant(l); return .ok });
+    try run_short(proc(l:) -> { f := try square.cholesky(l); defer f mut&.drop(l); x := try f.solve(l, b); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try tall.least_squares(l, b); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try tall.transpose().least_squares(l, b.part(0, 0, 40)); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { f := try tall.qr(l); defer f mut&.drop(l); x := try f.q(l); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try m.add(l, m); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try m.mean_axis(l, 0); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try m.max_axis(l, 0); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try Matrix(f64).combine(l, [m, m]&, proc(v:) -> { return v[0] + v[1] }); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> { x := try Vector(f64).evenly(l, 0.0, 1.0, 5); x mut&.drop(l); return .ok });
+    return .ok;
+};

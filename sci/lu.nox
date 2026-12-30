@@ -101,7 +101,7 @@ with T: type {
         norm: T = 0.0;
         for j: in 0..n {
             sum := sums.at([j]) / columns.at([j]);
-            if !(sum <= norm) { norm = sum }                  // (a NaN stays)
+            norm = measuring.worse(norm, sum);
         }
         return measuring.condition_of(a, f, norm, rows, columns, options);
     };

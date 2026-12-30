@@ -1,7 +1,9 @@
 // What can go wrong in sci. Every procedure that can fail returns this
-// one union (reading a file has its own, `npy.Error`).
+// one union (files have one of their own, `npy.Error`, which it can hold).
 
 export { Error }
+
+npy := import("npy.nox");
 
 // Why an operation could not be done.
 Error := union {
@@ -14,6 +16,7 @@ Error := union {
     overlap:,                    // the result would be written over what is still read
     singular:,                   // no solution, or more than one
     not_positive_definite:,      // no Cholesky factor
+    npy: npy.Error,              // a file couldn't be read or written
 };
 
 // What the error means, in a few words: `e.describe()`.
@@ -28,5 +31,6 @@ Error.describe := proc(self: Self) -> *str {
         .overlap do { return "the result shares memory with what is read"& }
         .singular do { return "the matrix is singular"& }
         .not_positive_definite do { return "the matrix isn't positive definite"& }
+        .npy => e: do { return e.describe() }
     }
 };

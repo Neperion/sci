@@ -1,0 +1,146 @@
+// Arithmetic and sums, item by item and along axes.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+testing := std.testing;
+expect := testing.expect;
+expect_equal := testing.expect_equal;
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+Error := union { std: std.Error, sci: sci.Error };
+
+test_arithmetic := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := try Matrix(f64).from_rows(a, [[1.0, 2.0], [3.0, 4.0]]&);
+    defer x mut&.drop(a);
+    y := try Matrix(f64).from_rows(a, [[8.0, 4.0], [2.0, 1.0]]&);
+    defer y mut&.drop(a);
+    out := try Matrix(f64).new(a, [2, 2]);
+    defer out mut&.drop(a);
+    try x.add_into(out, y);
+    try expect(out.memory.eq([9.0, 6.0, 5.0, 5.0]&));
+    try x.sub_into(out, y);
+    try expect(out.memory.eq([-7.0, -2.0, 1.0, 3.0]&));
+    try x.mul_each_into(out, y.transpose());
+    try expect(out.memory.eq([8.0, 4.0, 12.0, 4.0]&));
+    try x.div_each_into(out, y);
+    try expect(out.memory.eq([0.125, 0.5, 1.5, 4.0]&));
+    try x.scale_into(out, 3.0);
+    try expect(out.memory.eq([3.0, 6.0, 9.0, 12.0]&));
+    // into one of the operands
+    try x.add_into(x, x);
+    try expect(x.memory.eq([2.0, 4.0, 6.0, 8.0]&));
+    // but not over what is still to be read
+    try expect(x.add_into(x, x.transpose()).err == .overlap);
+    try expect(x.transpose().scale_into(x, 1.0).err == .overlap);
+    x.update(proc(v:) -> { return v / 2.0 });
+    try expect(x.memory.eq([1.0, 2.0, 3.0, 4.0]&));
+    signs := try x.map_to(a, bool, proc(v:) -> { return v > 2.0 });
+    defer signs mut&.drop(a);
+    try expect(signs.memory.eq([false, false, true, true]&));
+    try expect(x.zip_into(out.row(0).reshape(2, [1, 2]).ok, y, proc(p:, q:) -> { return p + q }).err == .shape_mismatch);
+    return .ok;
+};
+
+test_combine := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := try Vector(f64).evenly(a, 0.0, 9.0, 10);
+    defer x mut&.drop(a);
+    y := try Vector(f64).full(a, [10], 2.0);
+    defer y mut&.drop(a);
+    back := x.slice([.{ .step = -1 }]);
+    k := 0.5;
+    out := try Vector(f64).combine(a, [x, y, back]&, proc(v:) -> { return v[0] * v[1] + k * v[2] });
+    defer out mut&.drop(a);
+    for i: in 0..10 { try expect_equal(2.0 * f64.from(i) + 0.5 * f64.from(9 - i), out.at([i])) }
+    try expect(Vector(f64).combine_into(x, [x, back]&, proc(v:) -> { return v[0] }).err == .overlap);
+    try Vector(f64).combine_into(x, [x, y]&, proc(v:) -> { return v[0] * v[1] });
+    try expect_equal(90.0, x.sum());
+    try expect(Vector(f64).combine(a, [x, x.part(0, 0, 9)]&, proc(v:) -> { return v[0] }).err == .shape_mismatch);
+    return .ok;
+};
+
+test_near := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := try Vector(f64).from(a, [3], [1.0, 1e10, f64.inf]&);
+    defer x mut&.drop(a);
+    y := try Vector(f64).from(a, [3], [1.0 + 1e-13, 1e10 + 1e-3, f64.inf]&);
+    defer y mut&.drop(a);
+    try expect(x.near(y, 1e-12) and !x.near(y, 1e-14) and !x.eq(y));
+    y.set([0], f64.nan);
+    try expect(!x.near(y, 1.0) and !y.near(y, 1.0));
+    try expect(!x.near(x.part(0, 0, 2), 1.0));
+    return .ok;
+};
+
+test_sums := proc() -> Result(Error) {
+    a := testing.allocator;
+    // a tenth isn't a number of either type: added up one by one, a million of
+    // them are 100,958 in f32
+    m := try Matrix(f32).full(a, [1_000_000, 3], 0.1);
+    defer m mut&.drop(a);
+    for x: in [m, m.transpose()], axis: usize in 0.. {
+        sums := try x.sum_axis(a, axis);
+        defer sums mut&.drop(a);
+        for s: in sums.memory { try expect(std.math.abs(s* - 100_000.0) < 0.1) }
+    }
+    try expect(std.math.abs(m.sum() - 300_000.0) < 0.1);
+    try expect(std.math.abs(m.mean()? - 0.1) < 1e-7);
+
+    // whole numbers don't overflow their type
+    b := try Matrix(u8).full(a, [300, 200], 255);
+    defer b mut&.drop(a);
+    try expect_equal(15_300_000, b.sum());
+    try expect_equal(3_901_500_000, b.dot(b).ok);
+    columns := try b.sum_axis(a, 0);
+    defer columns mut&.drop(a);
+    try expect_equal(76_500, columns.at([199]));
+
+    inf := try Vector(f64).from(a, [3], [f64.inf, 1.0, f64.inf]&);
+    defer inf mut&.drop(a);
+    try expect_equal(f64.inf, inf.sum());
+    return .ok;
+};
+
+test_smallest_and_largest := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Matrix(f64).from_rows(a, [[3.0, -7.0, 2.0], [5.0, 5.0, -1.0]]&);
+    defer m mut&.drop(a);
+    try expect_equal(-7.0, m.min()?);
+    try expect_equal(5.0, m.max()?);
+    try expect_equal(7.0, m.max_abs());
+    try expect_equal([0, 1], m.index_of_min()?);
+    try expect_equal([1, 0], m.index_of_max()?);
+    try expect_equal([0, 1], m.transpose().index_of_max()?);
+    low := try m.min_axis(a, 0);
+    defer low mut&.drop(a);
+    try expect(low.memory.eq([3.0, -7.0, -1.0]&));
+    high := try m.max_axis(a, 1);
+    defer high mut&.drop(a);
+    try expect(high.memory.eq([3.0, 5.0]&));
+    // a NaN is never passed over
+    m.set([0, 2], f64.nan);
+    try expect(m.min()? != m.min()? and m.max()? != m.max()? and m.max_abs() != m.max_abs());
+    try expect_equal([0, 2], m.index_of_max()?);
+    try expect_equal([0, 2], m.index_of_min()?);
+    return .ok;
+};
+
+test_norm := proc() -> Result(Error) {
+    a := testing.allocator;
+    v := try Vector(f64).from(a, [2], [3.0, -4.0]&);
+    defer v mut&.drop(a);
+    try expect_equal(5.0, v.norm());
+    for k: in [1e200, 1e-200, 1e300, 1e-320] {
+        w := try v.scale(a, k);
+        defer w mut&.drop(a);
+        try expect(std.math.abs(w.norm() / k - 5.0) < 1e-3);
+    }
+    v.fill(0.0);
+    try expect_equal(0.0, v.norm());
+    v.set([1], f64.nan);
+    try expect(v.norm() != v.norm());
+    v.set([1], -f64.inf);
+    try expect_equal(f64.inf, v.norm());
+    return .ok;
+};

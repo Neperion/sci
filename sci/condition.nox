@@ -2,7 +2,7 @@
 // few solutions rather than from its inverse (Hager 1984, Higham 1988: what
 // LAPACK's `lacn2` does). (Used inside sci only.)
 
-export { condition_of, epsilon }
+export { condition_of, epsilon, worse }
 
 std := import("std.nox");
 array := import("array.nox");
@@ -21,6 +21,11 @@ epsilon := proc(T: type) -> T { return 0x1p-52 if T == f64 else 0x1p-23 };
 
 // Solutions it takes at most.
 ROUNDS := 5;
+
+with T: type {
+    // The larger of two numbers, or the NaN among them.
+    worse := proc(x: T, y: T) -> T { return y if y > x or y != y else x };
+}
 
 with T: type, F: type {
     // The condition number of the matrix whose factors are `f`, once its rows
@@ -70,11 +75,10 @@ with T: type, F: type {
             x.fill(0.0);
             x.set([corner], 1.0);
             now := try solve(a, f, x, rows, columns, false, options);
-            if !(now > size) {
-                size = size if now == now else now;
+            if now <= size {
                 break;
             }
-            size = now;
+            size = worse(size, now);
         }
         // where the climb was fooled, this seldom is
         for i: in 0..n {
@@ -82,7 +86,7 @@ with T: type, F: type {
             x.set([i], k if i % 2 == 0 else -k);
         }
         other := (try solve(a, f, x, rows, columns, false, options)) * 2.0 / (3.0 * T.from(n));
-        size = other if !(other <= size) else size;
+        size = worse(size, other);
         out := size * norm;
         return math.max(out, 1.0) if out == out else T.inf;       // (0 times infinity)
     };
