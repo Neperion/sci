@@ -7,13 +7,14 @@
 //   defer f mut&.drop(a);
 //   x := try f.solve(a, b);
 
-export { Lu }
+export { Lu, LogDet }
 
 std := import("std.nox");
 builtin := import("builtin");
 array := import("array.nox");
 errors := import("errors.nox");
 multiply := import("multiply.nox");
+measuring := import("condition.nox");
 triangular := import("triangular.nox");
 math := std.math;
 require := builtin.require;
@@ -24,6 +25,7 @@ Result := std.Result;
 Error := errors.Error;
 Options := multiply.Options;
 add_product := multiply.add_product;
+as_columns := triangular.as_columns;
 
 // A square matrix taken apart: its rows, reordered, are the product of a lower
 // triangular matrix with 1 on its diagonal and an upper triangular one.
@@ -33,8 +35,11 @@ Lu := proc(T: type) -> type {
         factors: Matrix(T),
         // the row that row `i` was exchanged with, for each `i` in turn
         swaps: *mut []usize,
-        // a 0 on the diagonal: some row says nothing the others don't
-        singular: bool = false,
+        // How much a mistake in `b`, or the rounding of its last digit, can grow
+        // on its way into x (an estimate, once the rows and columns are scaled
+        // alike): with 1e6, six of the sixteen digits of an f64 mean nothing.
+        // Infinite for a singular matrix.
+        condition: T,
     };
 };
 
@@ -61,13 +66,62 @@ with T: type {
         swaps := try a.alloc(usize, n);
         @undo_swaps defer a.free(swaps);
         try factor(a, factors, swaps, options);
-        out: Lu(T) = .{ .factors = factors, .swaps = swaps };
-        for i: in 0..n {
-            if factors.at([i, i]) == 0.0 { out.singular = true }
-        }
+        out: Lu(T) = .{ .factors = factors, .swaps = swaps, .condition = 1.0 };
+        out.condition = try measure(a, self, out, options);
         break @undo;
         break @undo_swaps;
         return out;
+    };
+
+    // The condition number of `m`, whose factors are `f`.
+    measure := proc(a: Allocator, m: Matrix(T), f: Lu(T), options: Options) -> Result(Error, T) {
+        n := m.shape[0];
+        for i: in 0..n {
+            if f.factors.at([i, i]) == 0.0 {
+                return T.inf;
+            }
+        }
+        // the largest item of each row, then of each column of the rows
+        // divided by theirs
+        sizes := try Matrix(T).full(a, [3, n], 0.0);
+        defer sizes mut&.drop(a);
+        rows := sizes.row(0);
+        columns := sizes.row(1);
+        sums := sizes.row(2);
+        for i: in 0..n {
+            row := m.row(i);
+            size := row.max_abs();
+            rows.set([i], size);
+            for j: in 0..n {
+                x := math.abs(row.at([j])) / size;
+                if x > columns.at([j]) { columns.set([j], x) }
+                sums.item([j])* += x;
+            }
+        }
+        norm: T = 0.0;
+        for j: in 0..n {
+            sum := sums.at([j]) / columns.at([j]);
+            if !(sum <= norm) { norm = sum }                  // (a NaN stays)
+        }
+        return measuring.condition_of(a, f, norm, rows, columns, options);
+    };
+
+    // Makes x the solution of m · x = x, or of mᵀ · x = x.
+    Lu(T).undo := proc(self: Self, a: Allocator, x: Array(T, 1), turned: bool, options: Options) -> Result(Error) {
+        b := as_columns(x);
+        if turned {
+            // m = pᵀ·l·u, so mᵀ = uᵀ·lᵀ·p
+            try triangular.solve_lower(a, self.factors.transpose(), false, b, options);
+            try triangular.solve_upper(a, self.factors.transpose(), true, b, options);
+            for i: in 0..self.swaps.len by -1 {
+                j := self.swaps[i]*;
+                if j != i { swap_rows(b, i, j) }
+            }
+            return .ok;
+        }
+        exchange(b, self.swaps);
+        try triangular.solve_lower(a, self.factors, true, b, options);
+        return triangular.solve_upper(a, self.factors, false, b, options);
     };
 
     // Factors `m` in place, at least as high as it is wide.
@@ -129,6 +183,13 @@ with T: type {
         }
     };
 
+    // Whether the matrix is singular, as far as numbers of this type can tell:
+    // some row says nothing the others don't, or nothing beyond what rounding
+    // alone would.
+    Lu(T).is_singular := proc(self: Self) -> bool {
+        return self.condition * measuring.epsilon(T) >= 1.0;
+    };
+
     // Frees the factors, which are undefined afterwards.
     Lu(T).drop := proc(this: *mut Self, a: Allocator) {
         this*.factors mut&.drop(a);
@@ -164,7 +225,7 @@ with T: type {
     // The inverse of the matrix. `.singular` when it has none. To solve a
     // system, `solve` is faster and more exact than a product with it.
     Lu(T).inverse := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Matrix(T)) {
-        if self.singular {
+        if self.is_singular() {
             return .singular;
         }
         out := try Matrix(T).identity(a, self.factors.shape[0]);
@@ -179,7 +240,7 @@ with T: type {
         if b.shape[0] != self.factors.shape[0] {
             return .shape_mismatch;
         }
-        if self.singular {
+        if self.is_singular() {
             return .singular;
         }
         exchange(b, self.swaps);
@@ -223,14 +284,5 @@ with T: type, M: usize {
         f := try self.lu(a, options);
         defer f mut&.drop(a);
         return f.solve(a, b, options);
-    };
-
-    // A vector as a matrix of one column, a matrix as it is; a view.
-    as_columns := proc(x: Array(T, M)) -> Matrix(T) {
-        if M == 1 {
-            return .{ .data = x.data, .shape = [x.shape[0], 1], .strides = [x.strides[0], 1] };
-        } else {
-            return x.view();
-        }
     };
 }

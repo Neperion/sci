@@ -1,0 +1,295 @@
+// The QR factorization, and what it is mostly for: the least squares solution
+// of more equations than there are unknowns, or the shortest solution of
+// fewer.
+//
+//   line := try points.least_squares(a, heights);
+
+export { Qr }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+measuring := import("condition.nox");
+multiply := import("multiply.nox");
+triangular := import("triangular.nox");
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+add_product := multiply.add_product;
+add_scaled := multiply.add_scaled;
+
+// A matrix with at least as many rows as columns taken apart: it is the
+// product of Q, whose columns are of length 1 and at right angles to each
+// other, and R, a triangular matrix.
+Qr := proc(T: type) -> type {
+    return struct {
+        // R on and above the diagonal; below it the reflections that make Q:
+        // each is I - t·v·vᵀ, with v in one column (its first item, 1, isn't
+        // written)
+        factors: Matrix(T),
+        // for each WIDTH columns the triangular matrix that does their
+        // reflections at once, side by side (Schreiber and Van Loan 1989)
+        blocks: Matrix(T),
+        // How much a mistake in `b`, or the rounding of its last digit, can grow
+        // on its way into x (an estimate, once the columns are scaled alike).
+        // Infinite where some column is made up of the others.
+        condition: T,
+    };
+};
+
+// How many columns are worked on one by one, before their reflections are
+// done to all the others at once.
+WIDTH := 32;
+
+with T: type {
+    require(T == f64 or T == f32, "factorizations are for f32 and f64");
+
+    // The QR factorization of a matrix with at least as many rows as columns
+    // (`.shape_mismatch`: take that of its transpose).
+    Array(T, 2).qr := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Qr(T)) {
+        (rows:, columns:) = (self.shape[0], self.shape[1]);
+        if rows < columns {
+            return .shape_mismatch;
+        }
+        factors := try self.copy(a);
+        @undo defer factors mut&.drop(a);
+        blocks := try Matrix(T).full(a, [math.min(WIDTH, columns), columns], 0.0);
+        @undo_blocks defer blocks mut&.drop(a);
+        for left: in 0..columns by WIDTH {
+            wide := math.min(WIDTH, columns - left);
+            panel := factors.slice([.{ .from = left }, .{ .from = left, .to = left + wide }]);
+            block := blocks.slice([.{ .to = wide }, .{ .from = left, .to = left + wide }]);
+            reflect(panel, block);
+            try turn(a, panel, block, true, factors.slice([.{ .from = left }, .{ .from = left + wide }]), options);
+        }
+        out: Qr(T) = .{ .factors = factors, .blocks = blocks, .condition = 1.0 };
+        out.condition = try measure(a, out, options);
+        break @undo;
+        break @undo_blocks;
+        return out;
+    };
+
+    // Factors a few columns, one after the other, and makes the block that
+    // does their reflections at once.
+    reflect := proc(m: Matrix(T), block: Matrix(T)) {
+        (rows:, columns:) = (m.shape[0], m.shape[1]);
+        room: [WIDTH]T = undefined;
+        for j: in 0..columns {
+            // the reflection that leaves nothing of the column below row j
+            below := m.column(j).part(0, j + 1, rows);
+            first := m.at([j, j]);
+            length := below.norm();
+            if length == 0.0 {
+                continue;                        // nothing there already: t = 0
+            }
+            length = math.hypot(first, length);
+            r := length if first < 0.0 else -length;
+            t := (r - first) / r;
+            below.update(proc(x:) -> { return x / (first - r) });
+            m.set([j, j], r);
+            // vᵀ times every column: those on the right are reflected with it,
+            // those on the left tell how the reflections go together
+            along := array.Vector(T).over(room mut&[..columns], [columns]);
+            for k: in 0..columns { along.set([k], m.at([j, k])) }
+            for i: in j + 1..rows { add_scaled(along, m.at([i, j]), m.row(i)) }
+            right := along.part(0, j + 1, columns);
+            add_scaled(m.row(j).part(0, j + 1, columns), -t, right);
+            for i: in j + 1..rows { add_scaled(m.row(i).part(0, j + 1, columns), -t * m.at([i, j]), right) }
+            for i: in 0..j {
+                sum: T = 0.0;
+                for k: in i..j { sum += block.at([i, k]) * along.at([k]) }
+                block.set([i, j], -t * sum);
+            }
+            block.set([j, j], t);
+        }
+    };
+
+    // Does the reflections of `block`, whose vectors are below the diagonal of
+    // `v`, to `b`: b -= v · block · vᵀ · b, or the way back.
+    turn := proc(a: Allocator, v: Matrix(T), block: Matrix(T), back: bool, b: Matrix(T), options: Options) -> Result(Error) {
+        n := v.shape[1];
+        if b.shape[1] == 0 or n == 0 {
+            return .ok;
+        }
+        // v is a triangle on top of a rectangle
+        rows := v.shape[0];
+        low := v.part(0, n, rows);
+        w := try b.part(0, 0, n).copy(a);
+        defer w mut&.drop(a);
+        for i: in 0..n {
+            for k: in i + 1..n { add_scaled(w.row(i), v.at([k, i]), w.row(k)) }
+        }
+        try add_product(a, w, 1.0, low.transpose(), b.part(0, n, rows), options);
+        if back {
+            for i: in 0..n by -1 {
+                k := block.at([i, i]);
+                w.row(i).update(proc(x:) -> { return x * k });
+                for j: in 0..i { add_scaled(w.row(i), block.at([j, i]), w.row(j)) }
+            }
+        } else {
+            for i: in 0..n {
+                k := block.at([i, i]);
+                w.row(i).update(proc(x:) -> { return x * k });
+                for j: in i + 1..n { add_scaled(w.row(i), block.at([i, j]), w.row(j)) }
+            }
+        }
+        try add_product(a, b.part(0, n, rows), -1.0, low, w, options);
+        for i: in 0..n {
+            add_scaled(b.row(i), -1.0, w.row(i));
+            for k: in 0..i { add_scaled(b.row(i), -v.at([i, k]), w.row(k)) }
+        }
+        return .ok;
+    };
+
+    // Makes `b` Q · b, or with `back` Qᵀ · b, for the whole square Q.
+    turn_all := proc(a: Allocator, f: Qr(T), back: bool, b: Matrix(T), options: Options) -> Result(Error) {
+        blocks := f.count();
+        for i: in 0..blocks {
+            (v:, block:, left:) = f.some(i if back else blocks - 1 - i);
+            try turn(a, v, block, back, b.part(0, left, b.shape[0]), options);
+        }
+        return .ok;
+    };
+
+    // How many blocks of reflections there are, and one of them: its vectors,
+    // its triangle and its first column.
+    Qr(T).count := proc(self: Self) -> usize { return (self.factors.shape[1] + WIDTH - 1) / WIDTH };
+
+    Qr(T).some := proc(self: Self, at: usize) -> (Matrix(T), Matrix(T), usize) {
+        left := at * WIDTH;
+        right := math.min(left + WIDTH, self.factors.shape[1]);
+        v := self.factors.slice([.{ .from = left }, .{ .from = left, .to = right }]);
+        return (v, self.blocks.slice([.{ .to = right - left }, .{ .from = left, .to = right }]), left);
+    };
+
+    // The condition number of R with columns scaled to the length 1.
+    measure := proc(a: Allocator, f: Qr(T), options: Options) -> Result(Error, T) {
+        n := f.factors.shape[1];
+        sizes := try Matrix(T).full(a, [2, n], 1.0);
+        defer sizes mut&.drop(a);
+        columns := sizes.row(1);
+        norm: T = 0.0;
+        for j: in 0..n {
+            column := f.factors.column(j).part(0, 0, j + 1);
+            if column.at([j]) == 0.0 {
+                return T.inf;
+            }
+            length := column.norm();
+            columns.set([j], length);
+            sum: T = 0.0;
+            column.each(proc(x:) -> { sum += math.abs(x* / length) });
+            if !(sum <= norm) { norm = sum }                  // (a NaN stays)
+        }
+        return measuring.condition_of(a, f, norm, sizes.row(0), columns, options);
+    };
+
+    // Makes x the solution of r · x = x, or of rᵀ · x = x.
+    Qr(T).undo := proc(self: Self, a: Allocator, x: Array(T, 1), turned: bool, options: Options) -> Result(Error) {
+        r := self.factors.part(0, 0, self.factors.shape[1]);
+        b := triangular.as_columns(x);
+        if turned {
+            return triangular.solve_lower(a, r.transpose(), false, b, options);
+        }
+        return triangular.solve_upper(a, r, false, b, options);
+    };
+
+    // Whether some column of the matrix is made up of the others, as far as
+    // numbers of this type can tell.
+    Qr(T).is_singular := proc(self: Self) -> bool {
+        return self.condition * measuring.epsilon(T) >= 1.0;
+    };
+
+    // Frees the factors, which are undefined afterwards.
+    Qr(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.factors mut&.drop(a);
+        this*.blocks mut&.drop(a);
+        this* = undefined;
+    };
+
+    // R: square, with nothing below its diagonal.
+    Qr(T).r := proc(self: Self, a: Allocator) -> Result(Error, Matrix(T)) {
+        n := self.factors.shape[1];
+        out := try self.factors.part(0, 0, n).copy(a);
+        for i: in 0..n { out.row(i).part(0, 0, i).fill(0.0) }
+        return out;
+    };
+
+    // Q: as many rows and columns as the matrix had.
+    Qr(T).q := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Matrix(T)) {
+        out := try Matrix(T).full(a, self.factors.shape, 0.0);
+        @undo defer out mut&.drop(a);
+        out.diagonal().fill(1.0);
+        // (the reflections from `left` on leave the columns before it alone:
+        // those have nothing below row `left` yet)
+        for at: in 0..self.count() by -1 {
+            (v:, block:, left:) = self.some(at);
+            to := out.slice([.{ .from = left }, .{ .from = left }]);
+            try turn(a, v, block, false, to, options);
+        }
+        break @undo;
+        return out;
+    };
+}
+
+with T: type, M: usize {
+    require(M == 1 or M == 2, "the right side is a vector, or a matrix with one in each column");
+
+    // The x for which m · x comes closest to `b`, for the matrix `m` that was
+    // factored: the sum of the squares of what is left is the least there is.
+    // `b` is a vector, or a matrix whose columns are solved for one by one.
+    // `.singular` when more than one x does as well.
+    Qr(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        (rows:, columns:) = (self.factors.shape[0], self.factors.shape[1]);
+        if b.shape[0] != rows {
+            return .shape_mismatch;
+        }
+        if self.is_singular() {
+            return .singular;
+        }
+        room := try b.copy(a);
+        defer room mut&.drop(a);
+        all := triangular.as_columns(room);
+        try turn_all(a, self, true, all, options);
+        x := all.part(0, 0, columns);
+        try triangular.solve_upper(a, self.factors.part(0, 0, columns), false, x, options);
+        return room.part(0, 0, columns).copy(a);
+    };
+
+    // The x for which self · x comes closest to `b` (least squares), where
+    // there are at least as many rows as columns; with fewer, the shortest x
+    // for which it is `b`. `.singular` when some column (or row, with fewer
+    // rows) is made up of the others.
+    Array(T, 2).least_squares := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        (rows:, columns:) = (self.shape[0], self.shape[1]);
+        if rows >= columns {
+            f := try self.qr(a, options);
+            defer f mut&.drop(a);
+            return f.solve(a, b, options);
+        }
+        if b.shape[0] != rows {
+            return .shape_mismatch;
+        }
+        // the transpose is q·r, so self · x = rᵀ·qᵀ·x
+        f := try self.transpose().qr(a, options);
+        defer f mut&.drop(a);
+        if f.is_singular() {
+            return .singular;
+        }
+        shape := b.shape;
+        shape[0] = columns;
+        out := try Array(T, M).full(a, shape, 0.0);
+        @undo defer out mut&.drop(a);
+        x := triangular.as_columns(out);
+        try x.part(0, 0, rows).assign(triangular.as_columns(b));
+        try triangular.solve_lower(a, f.factors.part(0, 0, rows).transpose(), false, x.part(0, 0, rows), options);
+        try turn_all(a, f, false, x, options);
+        break @undo;
+        return out;
+    };
+}

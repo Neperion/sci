@@ -1,11 +1,12 @@
-// Arithmetic and other work item by item, on two arrays of one shape or on
-// shapes that `broadcast` to one: a matrix minus a row, an array times one
-// number.
+// Arithmetic and other work item by item.
 //
 //   c := try a.add(al, b);                  // new memory, to drop
 //   try a.add_into(a, b);                   // into an array that exists: here `a` itself
-//   centred := try m.sub(al, means);        // `means` from every row
+//   try m.sub_into(m, try means.repeat(0, m.shape[0]));     // `means` from every row
 //   m.update(proc(x:) -> { return x * 2.0 });
+//
+// Two arrays must have the same shape: a vector is never stretched to fit a
+// matrix unless the program says so, with `repeat` (`.shape_mismatch`).
 //
 // The `_into` forms take where the result goes first. It must have the
 // result's shape, and share no memory with what is read unless it is the
@@ -44,7 +45,9 @@ with T: type, N: usize {
     // Changes every item to what `f` makes of it:
     // `m.update(proc(x:) -> { return x * x })`. In no particular order.
     Array(T, N).update := proc(self: Self, f: proc(x: T) -> T) {
-        std.assert(!going.repeats(self));        // (an item of `broadcast` would change more than once)
+        if array.checked() and going.repeats(self) {
+            std.panic("sci: an item of a view made by 'repeat' would change more than once");
+        }
         w := Walk(1, N).new(self.shape, [self.strides]);
         while w mut&.next() {
             to := self.data + w.at[0];
@@ -127,41 +130,76 @@ with T: type, R: type, N: usize {
     };
 }
 
-with T: type, N: usize, M: usize {
-    // Copies the items of `from` here, repeated where it has fewer
-    // (`broadcast`).
-    Array(T, N).assign := proc(self: Self, from: Array(T, M)) -> Result(Error) {
-        source := try from.broadcast(N, self.shape);
-        try may_write(self, source);
-        go_map(self, source, proc(x:) -> { return x });
-        return .ok;
-    };
-
-    // The shape two arrays have together: along each axis the same number of
-    // items, or one of them has a single item there, or no such axis.
-    shape_of_both := proc(x: Array(T, N), y: Array(T, M)) -> Result(Error, [N if N > M else M]usize) {
-        R := N if N > M else M;
-        out: [R]usize = [1].repeat(R);
-        for axis: in 0..N { out[axis + R - N] = x.shape[axis] }
-        for axis: in 0..M {
-            at := axis + R - M;
-            if out[at] == 1 {
-                out[at] = y.shape[axis];
-            } else if y.shape[axis] != 1 and y.shape[axis] != out[at] {
-                return .shape_mismatch;
-            }
-        }
-        return out;
+with T: type, N: usize {
+    // Copies the items of another array of the same shape here.
+    Array(T, N).assign := proc(self: Self, from: Self) -> Result(Error) {
+        return from.map_into(self, proc(x:) -> { return x });
     };
 
     // A new array of `f` of each pair of items:
     // `x.zip(a, y, proc(p:, q:) -> { return p * p + q * q })`.
-    Array(T, N).zip := proc(self: Self, a: Allocator, other: Array(T, M), f: proc(x: T, y: T) -> T) -> Result(Error, Array(T, N if N > M else M)) {
-        R := N if N > M else M;
-        out := try Array(T, R).new(a, try shape_of_both(self, other));
-        // (neither fails: the shape was made for both, the memory is new)
-        go_zip(out, self.broadcast(R, out.shape).ok, other.broadcast(R, out.shape).ok, f);
+    Array(T, N).zip := proc(self: Self, a: Allocator, other: Self, f: proc(x: T, y: T) -> T) -> Result(Error, Self) {
+        if self.shape != other.shape {
+            return .shape_mismatch;
+        }
+        out := try Self.new(a, self.shape);
+        go_zip(out, self, other, f);
         return out;
+    };
+
+    // `zip` into an array that exists.
+    Array(T, N).zip_into := proc(self: Self, out: Self, other: Self, f: proc(x: T, y: T) -> T) -> Result(Error) {
+        if self.shape != other.shape or self.shape != out.shape {
+            return .shape_mismatch;
+        }
+        try may_write(out, self);
+        try may_write(out, other);
+        go_zip(out, self, other, f);
+        return .ok;
+    };
+}
+
+with T: type, N: usize, K: usize {
+    // One pass over any number of arrays of one shape: a new array of what `f`
+    // makes of the items at each place. An expression written this way makes no
+    // arrays on the way to its result:
+    // `Vector(f64).combine(a, [x, y, z]&, proc(v:) -> { return v[0] * v[1] + 2.0 * v[2] })`.
+    Array(T, N).combine := proc(a: Allocator, arrays: *[K]Array(T, N), f: proc(v: [K]T) -> T) -> Result(Error, Array(T, N)) {
+        out := try Array(T, N).new(a, arrays*[0].shape);
+        @undo defer out mut&.drop(a);
+        try Array(T, N).combine_into(out, arrays, f);
+        break @undo;
+        return out;
+    };
+
+    // `combine` into an array that exists.
+    Array(T, N).combine_into := proc(out: Array(T, N), arrays: *[K]Array(T, N), f: proc(v: [K]T) -> T) -> Result(Error) {
+        steps: [K + 1][N]isize = [out.strides].repeat(K + 1);
+        for x: in arrays, k: in 1.. {
+            if x*.shape != out.shape {
+                return .shape_mismatch;
+            }
+            try may_write(out, x*);
+            steps[k] = x*.strides;
+        }
+        w := Walk(K + 1, N).new(out.shape, steps);
+        while w mut&.next() {
+            to := out.data + w.at[0];
+            v: [K]T = undefined;
+            if w.step == [1].repeat(K + 1) {
+                for i: in 0..w.n {
+                    for k: in 0..K { v[k] = (arrays*[k].data + w.at[k + 1])[i]* }
+                    to[i]* = f(v);
+                }
+            } else {
+                for i: in 0..w.n {
+                    at := isize.from(i);
+                    for k: in 0..K { v[k] = (arrays*[k].data + w.at[k + 1] + at * w.step[k + 1])[0]* }
+                    (to + at * w.step[0])[0]* = f(v);
+                }
+            }
+        }
+        return .ok;
     };
 }
 
@@ -192,32 +230,48 @@ with T: type, N: usize {
     };
 }
 
-with T: type, N: usize, M: usize {
+with T: type, N: usize {
     require(T.is.number(), "arithmetic is for arrays of numbers");
 
     // The sum of each pair of items.
-    Array(T, N).add := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+    Array(T, N).add := proc(self: Self, a: Allocator, other: Self) -> Result(Error, Self) {
         return self.zip(a, other, proc(x:, y:) -> { return x + y });
     };
 
+    // `add` into an array that exists.
+    Array(T, N).add_into := proc(self: Self, out: Self, other: Self) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x + y });
+    };
+
     // Each item minus the other array's.
-    Array(T, N).sub := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+    Array(T, N).sub := proc(self: Self, a: Allocator, other: Self) -> Result(Error, Self) {
         return self.zip(a, other, proc(x:, y:) -> { return x - y });
     };
 
+    // `sub` into an array that exists.
+    Array(T, N).sub_into := proc(self: Self, out: Self, other: Self) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x - y });
+    };
+
     // The product of each pair of items. (`mul` is the product of matrices.)
-    Array(T, N).mul_each := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+    Array(T, N).mul_each := proc(self: Self, a: Allocator, other: Self) -> Result(Error, Self) {
         return self.zip(a, other, proc(x:, y:) -> { return x * y });
     };
 
+    // `mul_each` into an array that exists.
+    Array(T, N).mul_each_into := proc(self: Self, out: Self, other: Self) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x * y });
+    };
+
     // Each item divided by the other array's.
-    Array(T, N).div_each := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+    Array(T, N).div_each := proc(self: Self, a: Allocator, other: Self) -> Result(Error, Self) {
         return self.zip(a, other, proc(x:, y:) -> { return x / y });
     };
-}
 
-with T: type, N: usize {
-    require(T.is.number(), "arithmetic is for arrays of numbers");
+    // `div_each` into an array that exists.
+    Array(T, N).div_each_into := proc(self: Self, out: Self, other: Self) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x / y });
+    };
 
     // Every item times `k`.
     Array(T, N).scale := proc(self: Self, a: Allocator, k: T) -> Result(Error, Self) {
@@ -227,44 +281,6 @@ with T: type, N: usize {
     // `scale` into an array that exists.
     Array(T, N).scale_into := proc(self: Self, out: Self, k: T) -> Result(Error) {
         return self.map_into(out, proc(x:) -> { return x * k });
-    };
-}
-
-with T: type, N: usize, M: usize, R: usize {
-    require(R == (N if N > M else M), "the result has as many dimensions as the operand with the most");
-
-    // `zip` into an array that exists.
-    Array(T, N).zip_into := proc(self: Self, out: Array(T, R), other: Array(T, M), f: proc(x: T, y: T) -> T) -> Result(Error) {
-        if (try shape_of_both(self, other)) != out.shape {
-            return .shape_mismatch;
-        }
-        x := try self.broadcast(R, out.shape);
-        y := try other.broadcast(R, out.shape);
-        try may_write(out, x);
-        try may_write(out, y);
-        go_zip(out, x, y, f);
-        return .ok;
-    };
-}
-
-with T: type, N: usize, M: usize, R: usize {
-    require(T.is.number(), "arithmetic is for arrays of numbers");
-
-    // `add`, `sub`, `mul_each` and `div_each` into an array that exists.
-    Array(T, N).add_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
-        return self.zip_into(out, other, proc(x:, y:) -> { return x + y });
-    };
-
-    Array(T, N).sub_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
-        return self.zip_into(out, other, proc(x:, y:) -> { return x - y });
-    };
-
-    Array(T, N).mul_each_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
-        return self.zip_into(out, other, proc(x:, y:) -> { return x * y });
-    };
-
-    Array(T, N).div_each_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
-        return self.zip_into(out, other, proc(x:, y:) -> { return x / y });
     };
 }
 

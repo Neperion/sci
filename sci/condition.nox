@@ -1,0 +1,100 @@
+// How far a matrix is from a singular one, estimated from its factors with a
+// few solutions rather than from its inverse (Hager 1984, Higham 1988: what
+// LAPACK's `lacn2` does). (Used inside sci only.)
+
+export { condition_of, epsilon }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+
+// From 1.0 to the next number of the type.
+epsilon := proc(T: type) -> T { return 0x1p-52 if T == f64 else 0x1p-23 };
+
+// Solutions it takes at most.
+ROUNDS := 5;
+
+with T: type, F: type {
+    // The condition number of the matrix whose factors are `f`, once its rows
+    // are divided by `rows` and its columns by `columns`, which makes its 1-norm
+    // `norm`: 1 at best, infinite at worst. `f` has a method `undo`,
+    // which makes x the solution for the right side x, of the matrix or of its
+    // transpose. (A NaN in the matrix is one in the answer.)
+    condition_of := proc(a: Allocator, f: F, norm: T, rows: Array(T, 1), columns: Array(T, 1), options: Options) -> Result(Error, T) {
+        n := rows.shape[0];
+        if n == 0 {
+            return 1.0;
+        }
+        if norm != norm {
+            return norm;
+        }
+        room := try Matrix(T).new(a, [2, n]);
+        defer room mut&.drop(a);
+        x := room.row(0);
+        signs := room.row(1);
+
+        // |S⁻¹·x| is convex in x, so that it is largest at a corner of |x| = 1:
+        // one of the axes. Each round climbs to the axis that the slope points
+        // to, until there is none higher.
+        x.fill(1.0 / T.from(n));
+        size := try solve(a, f, x, rows, columns, false, options);
+        corner: usize = n;
+        for _ in 0..ROUNDS {
+            same := true;
+            for i: in 0..n {
+                s: T = -1.0 if x.at([i]) < 0.0 else 1.0;
+                if corner == n or signs.at([i]) != s { same = false }
+                signs.set([i], s);
+            }
+            if same {
+                break;
+            }
+            try x.assign(signs);
+            _ = try solve(a, f, x, rows, columns, true, options);
+            next: usize = 0;
+            for i: in 1..n {
+                if math.abs(x.at([i])) > math.abs(x.at([next])) { next = i }
+            }
+            if corner < n and math.abs(x.at([next])) <= math.abs(x.at([corner])) {
+                break;
+            }
+            corner = next;
+            x.fill(0.0);
+            x.set([corner], 1.0);
+            now := try solve(a, f, x, rows, columns, false, options);
+            if !(now > size) {
+                size = size if now == now else now;
+                break;
+            }
+            size = now;
+        }
+        // where the climb was fooled, this seldom is
+        for i: in 0..n {
+            k := 1.0 + T.from(i) / T.from(math.max(n - 1, 1));
+            x.set([i], k if i % 2 == 0 else -k);
+        }
+        other := (try solve(a, f, x, rows, columns, false, options)) * 2.0 / (3.0 * T.from(n));
+        size = other if !(other <= size) else size;
+        out := size * norm;
+        return math.max(out, 1.0) if out == out else T.inf;       // (0 times infinity)
+    };
+
+    // Makes x the solution S⁻¹·x, or that for the transpose of S, for S the
+    // scaled matrix. The answer is the sum of the sizes of its items.
+    solve := proc(a: Allocator, f: F, x: Array(T, 1), rows: Array(T, 1), columns: Array(T, 1), turned: bool, options: Options) -> Result(Error, T) {
+        try x.mul_each_into(x, columns if turned else rows);
+        try f.undo(a, x, turned, options);
+        try x.mul_each_into(x, rows if turned else columns);
+        size: T = 0.0;
+        for i: in 0..x.len() { size += math.abs(x.at([i])) }
+        return size;
+    };
+}

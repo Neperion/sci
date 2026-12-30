@@ -1,0 +1,170 @@
+// The Cholesky factorization of a symmetric matrix that is positive definite,
+// such as a covariance or aᵀ·a: half the work of LU, and no rows exchanged.
+
+export { Cholesky }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+measuring := import("condition.nox");
+multiply := import("multiply.nox");
+triangular := import("triangular.nox");
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+add_product := multiply.add_product;
+
+// A symmetric matrix taken apart: it is the product of `lower`, whose items
+// above the diagonal are 0, and `lower` transposed.
+Cholesky := proc(T: type) -> type {
+    return struct {
+        lower: Matrix(T),
+        // How much a mistake in `b`, or the rounding of its last digit, can grow
+        // on its way into x (an estimate, once the diagonal is scaled to 1).
+        condition: T,
+    };
+};
+
+// Up to this many columns are worked on one by one; more are split in halves.
+NARROW := 16;
+
+with T: type {
+    require(T == f64 or T == f32, "factorizations are for f32 and f64");
+
+    // The Cholesky factorization of a symmetric matrix. Only the items on and
+    // below the diagonal are read: that the others mirror them is taken for
+    // granted. `.not_positive_definite` when there is none.
+    Array(T, 2).cholesky := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Cholesky(T)) {
+        n := self.shape[0];
+        if n != self.shape[1] {
+            return .not_square;
+        }
+        lower := try Matrix(T).new(a, [n, n]);
+        @undo defer lower mut&.drop(a);
+        for i: in 0..n { try lower.row(i).part(0, 0, i + 1).assign(self.row(i).part(0, 0, i + 1)) }
+        for i: in 0..n { lower.row(i).part(0, i + 1, n).fill(0.0) }
+        try factor(a, lower, options);
+        // (the squares that `take_square` ends in lie across the diagonal)
+        for i: in 0..n { lower.row(i).part(0, i + 1, n).fill(0.0) }
+        out: Cholesky(T) = .{ .lower = lower, .condition = 1.0 };
+        out.condition = try measure(a, self, out, options);
+        break @undo;
+        return out;
+    };
+
+    // The condition number of `m`, whose factors are `f`.
+    measure := proc(a: Allocator, m: Matrix(T), f: Cholesky(T), options: Options) -> Result(Error, T) {
+        n := m.shape[0];
+        room := try Matrix(T).full(a, [2, n], 0.0);
+        defer room mut&.drop(a);
+        sizes := room.row(0);
+        sums := room.row(1);
+        for i: in 0..n { sizes.set([i], math.sqrt(m.at([i, i]))) }
+        for i: in 0..n {
+            for j: in 0..i + 1 {
+                x := math.abs(m.at([i, j])) / sizes.at([i]) / sizes.at([j]);
+                sums.item([j])* += x;
+                if i != j { sums.item([i])* += x }
+            }
+        }
+        return measuring.condition_of(a, f, sums.max()? orelse 0.0, sizes, sizes, options);
+    };
+
+    // Makes x the solution of m · x = x. (`turned` is for the transpose, which
+    // is the same matrix.)
+    Cholesky(T).undo := proc(self: Self, a: Allocator, x: Array(T, 1), turned: bool, options: Options) -> Result(Error) {
+        _ = turned;
+        b := triangular.as_columns(x);
+        try triangular.solve_lower(a, self.lower, false, b, options);
+        return triangular.solve_upper(a, self.lower.transpose(), false, b, options);
+    };
+
+    // Factors `m` in place, without a look at the items above its diagonal.
+    factor := proc(a: Allocator, m: Matrix(T), options: Options) -> Result(Error) {
+        n := m.shape[0];
+        if n <= NARROW {
+            for i: in 0..n {
+                row := m.row(i);
+                for j: in 0..i + 1 {
+                    left := row.at([j]);
+                    for k: in 0..j { left -= row.at([k]) * m.at([j, k]) }
+                    if j < i {
+                        row.set([j], left / m.at([j, j]));
+                    } else if left > 0.0 and left < T.inf {
+                        row.set([i], math.sqrt(left));
+                    } else {
+                        return .not_positive_definite;            // (or a NaN)
+                    }
+                }
+            }
+            return .ok;
+        }
+        half := n / 2;
+        corner := m.slice([.{ .to = half }, .{ .to = half }]);
+        below := m.slice([.{ .from = half }, .{ .to = half }]);
+        rest := m.slice([.{ .from = half }, .{ .from = half }]);
+        try factor(a, corner, options);
+        try triangular.solve_lower(a, corner, false, below.transpose(), options);
+        try take_square(a, rest, below, options);
+        return factor(a, rest, options);
+    };
+
+    // m -= x · xᵀ, on and below the diagonal (and in small squares above it).
+    take_square := proc(a: Allocator, m: Matrix(T), x: Matrix(T), options: Options) -> Result(Error) {
+        n := m.shape[0];
+        if n <= 4 * NARROW {
+            return add_product(a, m, -1.0, x, x.transpose(), options);
+        }
+        half := n / 2;
+        top := x.part(0, 0, half);
+        rest := x.part(0, half, n);
+        try take_square(a, m.slice([.{ .to = half }, .{ .to = half }]), top, options);
+        try add_product(a, m.slice([.{ .from = half }, .{ .to = half }]), -1.0, rest, top.transpose(), options);
+        return take_square(a, m.slice([.{ .from = half }, .{ .from = half }]), rest, options);
+    };
+
+    // Frees the factor, which is undefined afterwards.
+    Cholesky(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.lower mut&.drop(a);
+        this* = undefined;
+    };
+
+    // The logarithm of the determinant of the matrix.
+    Cholesky(T).log_determinant := proc(self: Self) -> T {
+        out: T = 0.0;
+        for i: in 0..self.lower.shape[0] { out += math.log(self.lower.at([i, i])) }
+        return 2.0 * out;
+    };
+
+    // Makes `b` the X of m · X = b.
+    Cholesky(T).solve_in_place := proc(self: Self, a: Allocator, b: Matrix(T), options: Options = .{ }) -> Result(Error) {
+        if b.shape[0] != self.lower.shape[0] {
+            return .shape_mismatch;
+        }
+        if self.condition * measuring.epsilon(T) >= 1.0 {
+            return .singular;
+        }
+        try triangular.solve_lower(a, self.lower, false, b, options);
+        return triangular.solve_upper(a, self.lower.transpose(), false, b, options);
+    };
+}
+
+with T: type, M: usize {
+    require(M == 1 or M == 2, "the right side is a vector, or a matrix with one in each column");
+
+    // The x of m · x = b, for the matrix `m` that was factored: `b` is a
+    // vector, or a matrix whose columns are solved for one by one.
+    Cholesky(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        out := try b.copy(a);
+        @undo defer out mut&.drop(a);
+        try self.solve_in_place(a, triangular.as_columns(out), options);
+        break @undo;
+        return out;
+    };
+}

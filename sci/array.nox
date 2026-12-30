@@ -23,7 +23,7 @@
 // `debug` and `safe` builds. Shapes that don't fit each other are an error
 // that the operation returns, in every build.
 
-export { Array, Matrix, Span, Vector, item_count }
+export { Array, Matrix, Span, Vector, checked, item_count }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -266,16 +266,6 @@ with T: type, N: usize {
         return .{ .data = self.data, .shape = self.shape, .strides = self.strides };
     };
 
-    // The axes in the opposite order: rows become columns.
-    Array(T, N).transpose := proc(self: Self) -> Self {
-        out := self.view();
-        for axis: in 0..N {
-            out.shape[axis] = self.shape[N - 1 - axis];
-            out.strides[axis] = self.strides[N - 1 - axis];
-        }
-        return out;
-    };
-
     // The axes in the order `axes` gives: `[1, 0]` transposes a matrix.
     // Each must be there once.
     Array(T, N).reorder := proc(self: Self, axes: [N]usize, location: *str = builtin.caller_location()&) -> Self {
@@ -292,20 +282,23 @@ with T: type, N: usize {
         return out;
     };
 
-    // Repeated to fill a larger shape, without a copy: the axes are matched
-    // from the last one, and an axis of one item (or one that isn't there)
-    // stands for any number. Every repeat is the same item in memory, so
-    // the result is only for reading.
-    Array(T, N).broadcast := proc(self: Self, M: compl usize, shape: [M]usize) -> Result(Error, Array(T, M)) {
-        require(M >= N, "'broadcast' never takes dimensions away");
-        out: Array(T, M) = .{ .data = self.data, .shape = shape, .strides = [0].repeat(M) };
-        for axis: in 0..N {
-            to := axis + (M - N);
-            if self.shape[axis] == shape[to] {
-                out.strides[to] = self.strides[axis];
-            } else if self.shape[axis] != 1 {
-                return .shape_mismatch;
-            }
+    // `n` times the same items, side by side along a new axis `axis`, without a
+    // copy: of a vector, `v.repeat(0, n)` is a matrix with `v` in each of its
+    // `n` rows, and `v.repeat(1, n)` one with `v` in each of its `n` columns.
+    // (`pick` with the same axis is the way back.) Every repeat is the same
+    // item in memory, so the result is only for reading.
+    Array(T, N).repeat := proc(self: Self, axis: usize, n: usize, location: *str = builtin.caller_location()&) -> Result(Error, Array(T, N + 1)) {
+        if checked() and axis > N {
+            std.panic("the array has no place for such an axis", location);
+        }
+        out: Array(T, N + 1) = .{ .data = self.data, .shape = [n].repeat(N + 1), .strides = [0].repeat(N + 1) };
+        for d: in 0..N {
+            to := d if d < axis else d + 1;
+            out.shape[to] = self.shape[d];
+            out.strides[to] = self.strides[d];
+        }
+        if item_count(out.shape) == null {
+            return .too_large;
         }
         return out;
     };
@@ -377,6 +370,12 @@ with T: type {
     // Row `i` of a matrix, a view.
     Array(T, 2).row := proc(self: Self, i: usize, location: *str = builtin.caller_location()&) -> Array(T, 1) {
         return self.pick(0, i, location);
+    };
+
+    // Rows as columns and columns as rows, a view. (For arrays of more
+    // dimensions, `reorder` says where each axis goes.)
+    Array(T, 2).transpose := proc(self: Self) -> Self {
+        return .{ .data = self.data, .shape = [self.shape[1], self.shape[0]], .strides = [self.strides[1], self.strides[0]] };
     };
 
     // Column `j` of a matrix, a view.

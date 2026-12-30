@@ -31,9 +31,27 @@ in_vectors := proc(T: type) -> bool {
     return T == f32 or T == f64 or T.is.integer() and (T.bits == 8 or T.bits == 16 or T.bits == 32 or T.bits == 64);
 };
 
+// What a sum of items of type `T` is: for whole numbers one of 64 bits, since
+// a few hundred pixels are more than a u8 can count.
+Sum := proc(T: type) -> type {
+    if T.is.integer() and T.bits <= 64 {
+        return i64 if T.is.signed() else u64;
+    }
+    return T;
+};
+
 with T: type {
     // The sum of `n` items `step` apart.
-    sum_run := proc(p: [*]T, step: isize, n: usize) -> T {
+    sum_run := proc(p: [*]T, step: isize, n: usize) -> Sum(T) {
+        if T.is.integer() {
+            total: Sum(T) = 0;
+            if step == 1 {
+                for x: in p[0..n] { total += x* }
+            } else {
+                for i: in 0..n { total += (p + isize.from(i) * step)[0]* }
+            }
+            return total;
+        }
         if n > BLOCK {
             half := n / 2 / LANES * LANES;
             return sum_run(p, step, half) + sum_run(p + isize.from(half) * step, step, n - half);
@@ -54,11 +72,23 @@ with T: type {
     };
 
     // The sum of the products of `n` pairs of items.
-    dot_run := proc(p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> T {
+    dot_run := proc(p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> Sum(T) {
+        if T.is.integer() {
+            total: Sum(T) = 0;
+            for i: in 0..n {
+                at := isize.from(i);
+                total += Sum(T).from((p + at * p_step)[0]*) * (q + at * q_step)[0]*;
+            }
+            return total;
+        }
         if n > BLOCK {
             half := n / 2 / LANES * LANES;
             far := isize.from(half);
             return dot_run(p, p_step, q, q_step, half) + dot_run(p + far * p_step, p_step, q + far * q_step, q_step, n - half);
+        }
+        if p_step == -1 and q_step == -1 and n > 0 {
+            back := isize.from(n - 1);
+            return dot_run(p - back, 1, q - back, 1, n);
         }
         lanes: [LANES]T = [0].repeat(LANES);
         whole := n / LANES * LANES;
@@ -81,6 +111,35 @@ with T: type {
             lanes[at - whole] += (p + i * p_step)[0]* * (q + i * q_step)[0]*;
         }
         return lanes[0] + lanes[1] + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5] + (lanes[6] + lanes[7]));
+    };
+}
+
+// How many sums `sum_axis` makes at once.
+WIDE := 512;
+// How many rows it adds up one after the other.
+ROWS := 32;
+
+with T: type {
+    // The sums of `sums.len` columns of `n` rows, in halves of halves as
+    // `sum_run` does.
+    add_rows := proc(p: [*]T, step: isize, row_step: isize, n: usize, sums: *mut []Sum(T)) {
+        if n > ROWS and !T.is.integer() {
+            half := n / 2;
+            others: [WIDE]Sum(T) = undefined;
+            add_rows(p, step, row_step, half, sums);
+            add_rows(p + isize.from(half) * row_step, step, row_step, n - half, others mut&[..sums.len]);
+            for sum: in sums, more: in others[..sums.len] { sum* += more }
+            return;
+        }
+        for sum: in sums { sum* = 0 }
+        for j: in 0..n {
+            row := p + isize.from(j) * row_step;
+            if step == 1 {
+                for x: in row[0..sums.len], sum: in sums { sum* += x* }
+            } else {
+                for sum: in sums, i: in 0.. { sum* += (row + isize.from(i) * step)[0]* }
+            }
+        }
     };
 }
 
@@ -114,9 +173,10 @@ with T: type {
 with T: type, N: usize {
     require(T.is.number(), "sums are for arrays of numbers");
 
-    // The sum of every item, 0 when there are none.
-    Array(T, N).sum := proc(self: Self) -> T {
-        total: Total(T) = .{ };
+    // The sum of every item, 0 when there are none. Whole numbers are summed
+    // up as an i64 or u64.
+    Array(T, N).sum := proc(self: Self) -> Sum(T) {
+        total: Total(Sum(T)) = .{ };
         w := Walk(1, N).new(self.shape, [self.strides]);
         while w mut&.next() { total mut&.add(sum_run(self.data + w.at[0], w.step[0], w.n)) }
         return total.value();
@@ -135,11 +195,11 @@ with T: type, N: usize {
     };
 
     // The sum of the products of each pair of items: of two vectors, a · b.
-    Array(T, N).dot := proc(self: Self, other: Self) -> Result(Error, T) {
+    Array(T, N).dot := proc(self: Self, other: Self) -> Result(Error, Sum(T)) {
         if self.shape != other.shape {
             return .shape_mismatch;
         }
-        total: Total(T) = .{ };
+        total: Total(Sum(T)) = .{ };
         w := Walk(2, N).new(self.shape, [self.strides, other.strides]);
         while w mut&.next() {
             total mut&.add(dot_run(self.data + w.at[0], w.step[0], other.data + w.at[1], w.step[1], w.n));
@@ -149,9 +209,9 @@ with T: type, N: usize {
 
     // The sums along `axis`, which goes away: of a matrix, `sum_axis(a, 0)`
     // is the sum of each column and `sum_axis(a, 1)` that of each row.
-    Array(T, N).sum_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(T, N - 1)) {
+    Array(T, N).sum_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(Sum(T), N - 1)) {
         rest := self.pick_none(axis);
-        out := try Array(T, N - 1).full(a, rest.shape, 0);
+        out := try Array(Sum(T), N - 1).full(a, rest.shape, 0);
         n := self.shape[axis];
         if n == 0 or out.memory.len == 0 {
             return out;
@@ -167,17 +227,13 @@ with T: type, N: usize {
                     (to + k * w.step[1])[0]* = sum_run(from + k * w.step[0], self.strides[axis], n);
                 }
             } else {
-                // the sums are: one item of each at a time
-                for j: in 0..n {
-                    row := from + isize.from(j) * self.strides[axis];
-                    if w.step == [1, 1] {
-                        for x: in row[0..w.n], sum: in to[0..w.n] { sum* += x* }
-                    } else {
-                        for i: in 0..w.n {
-                            k := isize.from(i);
-                            (to + k * w.step[1])[0]* += (row + k * w.step[0])[0]*;
-                        }
-                    }
+                // the sums are: a few hundred of them at a time, row by row
+                sums: [WIDE]Sum(T) = undefined;
+                for left: in 0..w.n by WIDE {
+                    count := math.min(WIDE, w.n - left);
+                    at := isize.from(left);
+                    add_rows(from + at * w.step[0], w.step[0], self.strides[axis], n, sums mut&[..count]);
+                    for sum: in sums[..count], i: in 0.. { (to + (at + isize.from(i)) * w.step[1])[0]* = sum }
                 }
             }
         }
@@ -246,6 +302,45 @@ with T: type, N: usize {
 }
 
 with T: type, N: usize {
+    // Where the smallest item is, the first one row by row when there are
+    // several: its index, for `at`. Null when there are no items.
+    Array(T, N).index_of_min := proc(self: Self) -> ?[N]usize {
+        return self.index_of(proc(x:, best:) -> { return x < best or x != x and best == best });
+    };
+
+    // Where the largest item is, as `index_of_min`.
+    Array(T, N).index_of_max := proc(self: Self) -> ?[N]usize {
+        return self.index_of(proc(x:, best:) -> { return x > best or x != x and best == best });
+    };
+
+    Array(T, N).index_of := proc(self: Self, better: proc(x: T, best: T) -> bool) -> ?[N]usize {
+        if self.len() == 0 {
+            return null;
+        }
+        best := self.data[0]*;
+        found: usize = 0;
+        count: usize = 0;
+        w := Walk(1, N).in_order(self.shape, [self.strides]);
+        while w mut&.next() {
+            for i: in 0..w.n {
+                x := (self.data + w.at[0] + isize.from(i) * w.step[0])[0]*;
+                if better(x, best) {
+                    best = x;
+                    found = count + i;
+                }
+            }
+            count += w.n;
+        }
+        out: [N]usize = [0].repeat(N);
+        for axis: in 0..N by -1 {
+            out[axis] = found % self.shape[axis];
+            found /= self.shape[axis];
+        }
+        return out;
+    };
+}
+
+with T: type, N: usize {
     require(T.is.float(), "means and lengths are for arrays of floats");
 
     // The mean of every item, null when there are none.
@@ -266,9 +361,9 @@ with T: type, N: usize {
         return out;
     };
 
-    // The largest item without its sign (a NaN anywhere is the answer), 0 when
+    // The largest item whatever its sign (a NaN anywhere is the answer), 0 when
     // there are none.
-    Array(T, N).largest := proc(self: Self) -> T {
+    Array(T, N).max_abs := proc(self: Self) -> T {
         low := self.min()? orelse return 0.0;
         high := self.max()? orelse return 0.0;
         return -low if -low > high else high;
@@ -281,7 +376,7 @@ with T: type, N: usize {
         if squares > least_square(T) and squares < T.inf {
             return math.sqrt(squares);
         }
-        largest := self.largest();
+        largest := self.max_abs();
         if largest == 0.0 or !(largest < T.inf) {
             return largest;
         }

@@ -43,8 +43,10 @@ DEPTH := 256;
 ROWS := 192;
 COLUMNS := 3072;
 
-// Products of no more multiplications than this are done directly.
+// Products of no more multiplications than this are done directly, and with
+// fewer than `SHARED` waking other threads takes longer than they save.
 SMALL := 512;
+SHARED := 1 << 20;
 
 with T: type, M: usize {
     require(T == f64 or T == f32, "the product of matrices is for f32 and f64");
@@ -80,7 +82,7 @@ with T: type, M: usize {
         }
         out.fill(0.0);
         if M == 1 {
-            add_to_vector(out, self, other);
+            add_to_vector(out, 1.0, self, other);
             return .ok;
         } else {
             return add_product(a, out, 1.0, self, other, options);
@@ -89,15 +91,15 @@ with T: type, M: usize {
 }
 
 with T: type {
-    // out += m · v
-    add_to_vector := proc(out: Array(T, 1), m: Matrix(T), v: Array(T, 1)) {
+    // out += k * (m · v)
+    add_to_vector := proc(out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1)) {
         if math.abs(m.strides[1]) <= math.abs(m.strides[0]) {
             for i: in 0..m.shape[0] {
                 row := m.data + isize.from(i) * m.strides[0];
-                out.item([i])* += dot_run(row, m.strides[1], v.data, v.strides[0], v.shape[0]);
+                out.item([i])* += k * dot_run(row, m.strides[1], v.data, v.strides[0], v.shape[0]);
             }
         } else {
-            for j: in 0..m.shape[1] { add_scaled(out, v.at([j]), m.column(j)) }
+            for j: in 0..m.shape[1] { add_scaled(out, k * v.at([j]), m.column(j)) }
         }
     };
 
@@ -106,6 +108,9 @@ with T: type {
         n := out.shape[0];
         if out.strides[0] == 1 and v.strides[0] == 1 {
             for y: in out.data[0..n], x: in v.data[0..n] { y* += k * x* }
+        } else if out.strides[0] == -1 and v.strides[0] == -1 and n > 0 {
+            back := isize.from(n - 1);
+            for y: in (out.data - back)[0..n], x: in (v.data - back)[0..n] { y* += k * x* }
         } else {
             for i: in 0..n { out.item([i])* += k * v.at([i]) }
         }
@@ -120,7 +125,11 @@ with T: type {
         if rows == 0 or columns == 0 or depth == 0 {
             return .ok;
         }
-        if math.abs(out.strides[1]) > math.abs(out.strides[0]) and rows > 1 {
+        if columns == 1 {
+            add_to_vector(out.column(0), k, x, y.column(0));
+            return .ok;
+        }
+        if rows == 1 or math.abs(out.strides[1]) > math.abs(out.strides[0]) {
             // the kernel writes rows: of a transposed result, (x·y)ᵀ = yᵀ·xᵀ
             return add_product(a, out.transpose(), k, y.transpose(), x.transpose(), options);
         }
@@ -131,18 +140,20 @@ with T: type {
             return .ok;
         }
 
+        // (as numbers: the product may be more than a `usize` can hold)
+        pool := options.pool if f64.from(rows) * f64.from(columns) * f64.from(depth) >= SHARED else null;
         kernel := kernels.best(T);
         high := kernel.rows;
         wide := kernel.columns;
         most_columns := math.min(columns, COLUMNS / wide * wide);
         block := ROWS / high * high;
-        if options.pool? => pool: {
+        if pool? => on: {
             // several blocks for each thread, so that none waits long for another
-            block = math.min(block, round_up(rows / (3 * (pool*&.thread_count() + 1)) + 1, high));
+            block = math.min(block, round_up(rows / (3 * (on*&.thread_count() + 1)) + 1, high));
         }
         // with threads, every block of rows has room of its own
         blocks := parts(rows, block);
-        rooms := 1 if options.pool == null else blocks;
+        rooms := 1 if pool == null else blocks;
         block_room := math.min(DEPTH, depth) * math.min(block, round_up(rows, high));
         buffer := try a.alloc(T, block_room * rooms + math.min(DEPTH, depth) * round_up(most_columns, wide));
         defer a.free(buffer);
@@ -166,11 +177,11 @@ with T: type {
                     .packed_x = buffer[..block_room * rooms],
                     .room = 0 if rooms == 1 else block_room,
                 };
-                if options.pool? => pool: {
+                if pool? => on: {
                     many := parts(n, wide);
-                    share := many / (4 * (pool*&.thread_count() + 1)) + 1;
-                    try pool.each(many, share, proc(from: usize, to: usize, w: Work(T)) { pack_strips(from, to, w) }, work);
-                    try pool.each(blocks, 1, proc(from: usize, to: usize, w: Work(T)) { multiply_blocks(from, to, w) }, work);
+                    share := many / (4 * (on*&.thread_count() + 1)) + 1;
+                    try on.each(many, share, proc(from: usize, to: usize, w: Work(T)) { pack_strips(from, to, w) }, work);
+                    try on.each(blocks, 1, proc(from: usize, to: usize, w: Work(T)) { multiply_blocks(from, to, w) }, work);
                 } else {
                     pack_strips(0, parts(n, wide), work);
                     multiply_blocks(0, blocks, work);

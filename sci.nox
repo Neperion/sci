@@ -5,10 +5,12 @@
 
 export {
     Array,
+    Cholesky,
     Error,
     Lu,
     Matrix,
     Options,
+    Qr,
     Span,
     Vector,
 }
@@ -19,6 +21,8 @@ Matrix := array.Matrix;
 Vector := array.Vector;
 Span := array.Span;
 Lu := import("sci/lu.nox").Lu;
+Cholesky := import("sci/cholesky.nox").Cholesky;
+Qr := import("sci/qr.nox").Qr;
 Options := import("sci/multiply.nox").Options;
 Error := import("sci/errors.nox").Error;
 
