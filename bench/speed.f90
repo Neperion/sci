@@ -6,9 +6,10 @@ program speed
   integer, parameter :: n = 1000
   real(8), allocatable :: a(:,:), b(:,:), c(:,:), out(:,:), small(:,:), small_out(:,:), v(:), w(:)
   real(4), allocatable :: a4(:,:), out4(:,:)
-  real(8) :: t
+  real(8) :: t, u, sum_so_far
+  real(8), allocatable :: x(:), y(:), z(:), near(:,:)
   integer(8) :: started, ended, best, began, rate
-  integer :: runs, k
+  integer :: runs, k, i
   character(28) :: name
   allocate(a(n,n), b(n,n), c(n,n), out(n,n), v(n), w(n))
   call random_number(a)
@@ -19,9 +20,12 @@ program speed
   small = a(1:100, 1:100)
   allocate(small_out(100,100))
   v = a(:, 1)
+  x = reshape(a, [n * n])
+  y = reshape(c, [n * n])
+  allocate(z(n * n), near(n,n))
   t = 0
   call system_clock(count_rate=rate)
-  do k = 1, 13
+  do k = 1, 19
     best = huge(best)
     runs = 0
     call system_clock(began)
@@ -41,6 +45,40 @@ program speed
       case (11); name = "matrix by matrix, 100"; small_out = matmul(small, small)
       case (12); name = "matrix by matrix"; out = matmul(a, a)
       case (13); name = "matrix by matrix, f32"; out4 = matmul(a4, a4)
+      ! by their definitions, which is what a program writes without a library
+      case (14); name = "variance"; t = t + sum((x - sum(x) / size(x))**2) / (size(x) - 1)
+      case (15)
+        name = "variance of each row"
+        do i = 1, n
+          w(i) = sum((a(:, i) - sum(a(:, i)) / n)**2) / (n - 1)
+        end do
+      case (16)
+        name = "variance of each column"
+        v = sum(a, dim=2) / n
+        w = 0
+        do i = 1, n
+          w = w + (a(:, i) - v)**2
+        end do
+        w = w / (n - 1)
+      case (17)
+        name = "correlation of two"
+        t = sum(x) / size(x)
+        u = sum(y) / size(y)
+        t = sum((x - t) * (y - u)) / sqrt(sum((x - t)**2) * sum((y - u)**2))
+      case (18)
+        name = "covariance of 1000"
+        do i = 1, n
+          near(:, i) = a(:, i) - sum(a(:, i)) / n
+        end do
+        out = matmul(transpose(near), near) / (n - 1)
+      case (19)
+        name = "running sum"
+        sum_so_far = 0
+        do i = 1, n * n
+          sum_so_far = sum_so_far + x(i)
+          z(i) = sum_so_far
+        end do
+        t = t + z(n)
       end select
       call system_clock(ended)
       best = min(best, ended - started)

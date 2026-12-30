@@ -8,6 +8,9 @@ passes := import("../sci/passes.nox");
 runs := import("../sci/runs.nox");
 shuffles := import("../sci/shuffles.nox");
 sliding := import("../sci/sliding.nox");
+spread := import("../sci/spread.nox");
+covariance := import("../sci/covariance.nox");
+running := import("../sci/running.nox");
 cpu := std.cpu;
 expect := std.testing.expect;
 
@@ -140,6 +143,64 @@ test_four_rows := proc() -> Result(std.Error) {
     try four_rows(f32, .add, 1e-5);
     try four_rows(f32, .dot, 1e-5);
     return four_rows(f32, .both, 1e-5);
+};
+
+// So does what finds spreads and sums that grow.
+same_statistics := proc(T: type) -> Result(std.Error) {
+    r := std.random.Xoshiro256.new(14);
+    g := r mut&.random();
+    x: [256 * 5]T = undefined;
+    for item: in x mut& { item* = g.float(T) - 0.4 }
+    for n: usize in [1, 7, 8, 9, 33, 250, 256] {
+        (p:, q:) = (x&[..n], x&[256..256 + n]);
+        first := spread.moments_run(p.ptr, 1, n);
+        both: [1]covariance.Pair(T) = undefined;
+        for level: in cpu.all(), which: in 0.. {
+            made: covariance.Pair(T) = undefined;
+            switch level* {
+                .common => on: do {
+                    try expect(spread.moments_on(on, p) == first);
+                    made = covariance.pair_on(on, p, q);
+                }
+                .avx2 => on: do {
+                    try expect(spread.moments_on(on, p) == first);
+                    made = covariance.pair_on(on, p, q);
+                }
+                .avx512 => on: do {
+                    try expect(spread.moments_on(on, p) == first);
+                    made = covariance.pair_on(on, p, q);
+                }
+            }
+            if which == 0 { both[0] = made }
+            try expect(made == both[0]);
+        }
+    }
+    return .ok;
+};
+
+test_same_statistics := proc() -> Result(std.Error) {
+    try same_statistics(f64);
+    try same_statistics(f32);
+    x: [64 * 20]f64 = undefined;
+    for item: in x mut&, i: in 0.. { item* = 1.0 / f64.from(i + 3) }
+    for level: in cpu.all() {
+        out: [64 * 20]f64 = undefined;
+        done := false;
+        switch level* {
+            .common => on: do { done = running.grow_on(on, out mut&[..].ptr, 64, x&[..].ptr, 64, 20) }
+            .avx2 => on: do { done = running.grow_on(on, out mut&[..].ptr, 64, x&[..].ptr, 64, 20) }
+            .avx512 => on: do { done = running.grow_on(on, out mut&[..].ptr, 64, x&[..].ptr, 64, 20) }
+        }
+        try expect(done);
+        for j: in 0..64 {
+            sum := 0.0;
+            for i: in 0..20 {
+                sum += x[64 * i + j];
+                try expect(std.math.abs(out[64 * i + j] - sum) < 1e-15);
+            }
+        }
+    }
+    return .ok;
 };
 
 // What is written for each level of processor gives the same bits on all of them.

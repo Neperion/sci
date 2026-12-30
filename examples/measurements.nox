@@ -1,0 +1,65 @@
+// What a year of measurements says: how far they are spread, what is usual when a few
+// are far off, which of them go together, and how often each value comes.
+//
+//   nox run examples/measurements.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+math := std.math;
+
+DAYS := 365;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    generator := std.random.Xoshiro256.new(3);
+    random := generator mut&.random();
+    // (the sum of a few random numbers is close to a bell curve)
+    noise := proc() -> f64 { return random.float(f64) + random.float(f64) + random.float(f64) - 1.5 };
+    // a day in each row: the temperature, the ice cream that was sold, and rain
+    m := try Matrix(f64).new(a, [DAYS, 3]);
+    defer m mut&.drop(a);
+    for day: in 0..DAYS {
+        warm := 11.0 - 9.0 * math.cos(2.0 * math.pi * f64.from(day) / f64.from(DAYS)) + 6.0 * noise();
+        m.set([day, 0], warm);
+        m.set([day, 1], 20.0 + 6.0 * warm + 30.0 * noise());
+        m.set([day, 2], 4.0 * random.float(f64));
+    }
+    warm := m.column(0);
+    println(f"mean {warm.mean()?#.1}, give or take {warm.standard_deviation()?#.1} degrees");
+
+    // the thermometer fails for two days: the mean moves by 11 degrees, the median doesn't
+    broken := try warm.copy(a);
+    defer broken mut&.drop(a);
+    broken.set([100], 2000.0);
+    broken.set([101], 2000.0);
+    println(f"with two mistakes: mean {broken.mean()?#.1}, median {try broken.median(a)#.1}");
+    usual := try warm.quantiles(a, [0.05, 0.95]&);
+    defer usual mut&.drop(a);
+    println(f"nine days of ten are between {usual.at([0])#.1} and {usual.at([1])#.1} degrees");
+
+    // 1 when two columns go up together, 0 when they have nothing to do with each other
+    together := try m.correlation(a);
+    defer together mut&.drop(a);
+    println(f"with the temperature: ice cream {together.at([0, 1])#.2}, rain {together.at([0, 2])#.2}");
+
+    h := try warm.histogram(a, 8, .{ .from = -10.0, .to = 30.0 });
+    defer h mut&.drop(a);
+    for count: in h.counts.run()?, i: in 0.. {
+        bar := "************************************************************"&;
+        println(f"{h.edges.at([i])#>6} {bar.part(0, count* / 2)} {count*}");
+    }
+
+    // the three warmest days, and what was sold on them
+    order := try warm.order(a);
+    defer order mut&.drop(a);
+    warmest := try m.take(a, 0, order.run()?[DAYS - 3..]);
+    defer warmest mut&.drop(a);
+    println(f"{warmest&.fmt()}");
+
+    // what was sold until the end of each day
+    until := try m.column(1).running_sum(a, 0);
+    defer until mut&.drop(a);
+    println(f"{until.at([DAYS / 2])#.0} by the middle of the year, {until.at([DAYS - 1])#.0} at its end");
+    return .ok;
+};

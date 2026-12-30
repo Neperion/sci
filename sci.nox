@@ -10,6 +10,7 @@ export {
     Convolution,
     Error,
     Fourier,
+    Histogram,
     Lu,
     Matrix,
     Options,
@@ -27,6 +28,7 @@ Array := array.Array;
 Matrix := array.Matrix;
 Vector := array.Vector;
 Span := array.Span;
+Histogram := import("sci/histogram.nox").Histogram;
 Lu := import("sci/lu.nox").Lu;
 Cholesky := import("sci/cholesky.nox").Cholesky;
 Qr := import("sci/qr.nox").Qr;
@@ -42,8 +44,14 @@ Fourier := import("sci/fourier_one.nox").Fourier;
 
 // what these files declare is methods of `Array`
 import("sci/convolve.nox");
+import("sci/covariance.nox");
 import("sci/fourier.nox");
 import("sci/frequencies.nox");
+import("sci/histogram.nox");
 import("sci/items.nox");
+import("sci/ordering.nox");
+import("sci/quantiles.nox");
+import("sci/running.nox");
+import("sci/spread.nox");
 import("sci/sums.nox");
 import("sci/text.nox");

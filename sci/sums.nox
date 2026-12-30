@@ -8,7 +8,7 @@
 // about as many digits as twenty would one by one, and always in the same
 // order for the same strides: the result doesn't depend on the processor.
 
-export { dot_run }
+export { dot_run, sum_run }
 
 std := import("std.nox");
 builtin := import("builtin");

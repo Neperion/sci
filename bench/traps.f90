@@ -25,6 +25,9 @@ program traps
   real(8) :: a(8), b(5), x(6)
   real(4), allocatable :: tall(:,:)
   integer(1) :: bytes(100)
+  real(8) :: few(4)
+  real(4) :: so_far
+  integer :: i
   a = 0; b = 1
   call add(a, b)
   print '(a34, 8es11.2)', 'eight numbers + five', a
@@ -35,4 +38,11 @@ program traps
   x = [1, 2, 3, 4, 5, 6]
   call shift(x, x, 6)
   print '(a34, 6f5.1)', 'reversed onto itself', x
+  few = [4, 7, 13, 16] + 1d9
+  print '(a34, g0)', 'variance, by the squares', sum(few**2) / 4 - (sum(few) / 4)**2
+  so_far = 0
+  do i = 1, 10000000
+    so_far = so_far + tall(1, i)
+  end do
+  print '(a34, f12.1)', 'running sum of 1e7 f32 of 0.1', so_far
 end program

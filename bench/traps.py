@@ -31,3 +31,12 @@ x = np.array([1.0, 2, 3, 4, 5])
 say("irfft of rfft of 5 numbers", lambda: np.fft.irfft(np.fft.rfft(x)))
 say("5 numbers by 8 weights, inside", lambda: np.convolve(x, np.ones(8), "valid"))
 say("the same, as many as before", lambda: f"{len(np.convolve(x, np.ones(8), 'same'))} numbers")
+few = np.array([4, 7, 13, 16]) + 1e9
+say("variance of 4, 7, 13, 16 + 1e9", lambda: few.var())
+say("running sum of 1e7 f32 of 0.1", lambda: np.full(10_000_000, 0.1, np.float32).cumsum()[-1])
+steps = [0.1, 0.2, 0.3, 0.3, 0.6, 0.7, 1.0]
+say(".1 .2 .3 .3 .6 .7 1, by tenths", lambda: np.histogram(steps, 10, (0, 1))[0])
+say("1, 2, NaN, 9 between 0 and 4", lambda: np.histogram([1, 2, np.nan, 9], 4, (0, 4))[0])
+waves = np.sin(np.arange(1000.0))
+say("correlation with 0.1 everywhere", lambda: np.corrcoef(np.full(1000, 0.1), waves)[0, 1])
+say("covariance of 1000 days, 3 sensors", lambda: np.cov(np.outer(waves, [0, 1, 2])).shape)

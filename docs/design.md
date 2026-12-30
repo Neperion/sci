@@ -252,6 +252,66 @@ when the weights are longer; that is an error here.
 
 `correlate` doesn't turn the weights round, as filters for pictures are written.
 
+### A spread is of a sample, or says that it isn't
+
+`variance` divides by n - 1, as in Julia, R, MATLAB and pandas. NumPy divides by n
+unless it is told `ddof=1`, so that the same column of a table has two standard
+deviations in one Python program,
+[depending on who is asked](https://towardsdatascience.com/a-tale-of-two-variances-why-numpy-and-pandas-give-different-answers/).
+Here the other one has a name: `x.variance(.population)`.
+
+The formula that takes the fewest steps, the mean of the squares less the square of the
+mean, has no digits left when the numbers are large next to their spread: for
+4, 7, 13 and 16 with a billion added it gives -128, in Fortran as anywhere. The
+textbook's two passes read the memory twice. Here each run of 256 numbers has its own
+mean, and the runs are joined two by two (Chan, Golub and LeVeque 1983): one pass, and
+the 30 that is right.
+
+### Columns are variables
+
+`m.covariance(a)` of 1000 days and 3 sensors is 3 by 3, as in Julia, R and pandas. NumPy
+takes each row for a variable, and answers with a matrix of 1000 by 1000.
+
+A column that never changes goes together with nothing: there is no number to say.
+Its mean is rounded, though, so that a column of 0.1 leaves a noise of 1e-17, and NumPy
+and Julia divide one noise by another. Here it is the error `.constant`.
+
+### Quantiles without sorting
+
+Which quantile is meant between two numbers has nine definitions in the literature
+(Hyndman and Fan 1996). Here it is the one that NumPy, Julia, R and spreadsheets take
+unless they are told otherwise.
+
+Nothing is sorted for one. A sample of 2048 numbers says between which two the answer
+almost certainly is; one pass counts what is below and keeps the few that are
+between. The median of a million takes a fifth of NumPy's time and half of Julia's.
+`quantiles` finds several, and sorts only when more than eight are asked for. The
+result is the same as from sorted numbers, to the last bit (`test_quantiles`).
+
+A NaN among the numbers gives NaN. It is the caller who knows whether it may be left out.
+
+### Histograms count what they leave out
+
+A bin holds what is from its edge up to the next one, and the edges decide. NumPy
+computes the bin and corrects it, but its edge next to 0.3 is
+0.30000000000000004, so that ten bins from 0 to 1 count 0.3 as one of those between
+0.2 and 0.3. Here that edge is 0.3.
+
+Numbers beyond the ends, and NaNs, vanish in NumPy and in Julia. Here
+`below`, `above` and `nan` have them, so that the counts always sum up to all.
+
+### Sums that grow keep their digits
+
+`running_sum` keeps what each addition rounds away and gives it back
+(Knuth 1969). The last of ten million f32 of 0.1 is a million. In NumPy and Fortran it is
+1087937, in Julia 999999.5.
+
+### Order is stable, NaNs are last
+
+`order` gives the places that would sort the numbers, equal ones in the order they
+came in. NumPy's `argsort` leaves that open unless it is asked for `kind="stable"`,
+and small arrays hide it.
+
 ## Speed
 
 The machine is a cloud server (Xeon at 2.1 GHz with AVX-512, 4 processors), the
@@ -306,6 +366,27 @@ Fortran programs use FFTW too. Each call makes its own plan, in Julia and in sci
 | 100000 numbers convolved with 31 | 0.20 | 1.43 | 1.18 | 0.65 |
 | 100000 numbers convolved with 1000 | 1.14 | 7.91 | 1.65 | 1.17 |
 
+Statistics of a million numbers, or of a matrix of 1000 by 1000, one thread. (Julia uses
+StatsBase.jl for the histogram. Fortran has loops written by the definitions.)
+
+| | sci | NumPy | Julia | Fortran |
+|---|---|---|---|---|
+| variance | 0.52 | 1.55 | 0.56 | 1.41 |
+| variance of each column | 0.88 | 1.80 | 0.52 | 1.15 |
+| variance of each row | 0.51 | 1.88 | 0.55 | 1.37 |
+| median | 2.5 | 11.2 | 5.1 | |
+| three quantiles | 7.3 | 20.3 | 114 | |
+| median of each column | 5.3 | 16.7 | 7.7 | |
+| median of each row | 4.9 | 14.2 | 6.8 | |
+| correlation of two | 1.57 | 5.6 | 1.09 | 3.6 |
+| covariance of 1000 columns | 18.6 | 17.7 | 19.1 | 285 |
+| correlation of 1000 columns | 19.5 | 20.9 | 20.1 | |
+| histogram of 100 bins | 5.8 | 7.8 | 14.6 | |
+| running sum | 1.54 | 3.18 | 0.67 | 0.69 |
+| running sum of each column | 2.28 | 0.55 | 0.70 | |
+| sorted | 32 | 7.5 | 33 | |
+| the order to sort by, stable | 53 | 11.3 | 78 | |
+
 Four threads:
 
 | | sci | NumPy | Julia |
@@ -322,6 +403,7 @@ Four threads:
 | singular values and vectors | 298 | 300 | 270 |
 | singular values alone | 222 | 191 | 185 |
 | singular values and vectors, 1000 by 100 | 5.1 | 12.7 | 11.3 |
+| correlation of 1000 columns | 10.4 | 12.5 | 10.0 |
 | Fourier transform, 1048576 complex numbers | 4.7 | | 10.2 |
 | Fourier transform, 1000 by 1000, complex | 3.8 | | 16.9 |
 
@@ -338,13 +420,19 @@ What is slower than it should be:
   over the whole matrix once for each column, and waits for the memory.
 - **A matrix by a vector, sums and dots** take up to twice as long as the best:
   they do the same operations in the same order on every processor.
+- **Sorting** compares two numbers at a time. NumPy sorts with AVX-512, eight at a
+  time, which belongs in Nox's `std.sort`, for everybody.
+- **Running sums** cost up to four times a plain one: that is the price of their
+  digits.
 - **Small products** (24 to 100 rows) take up to 1.6 times as long.
 - **On Arm** the 16 byte registers are used without FMA, which its processors
   have.
 
 ## What isn't there
 
-- statistics: next, then eigenvalues of matrices that aren't symmetric
+- eigenvalues of matrices that aren't symmetric: next
+- distributions and tests, ranks, weights for each number, histograms of two
+  variables, statistics that leave out NaNs
 - matrices of complex numbers beyond the Fourier transform: products, solving
 - cosine and sine transforms, windows, spectrograms, filters
 - convolution that mirrors or repeats the signal beyond its ends: it counts as 0

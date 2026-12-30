@@ -8,6 +8,7 @@ using std.prelude;
 sci := import("../sci.nox");
 Matrix := sci.Matrix;
 Vector := sci.Vector;
+math := std.math;
 
 say := proc(what: *str, r: Result(sci.Error, Vector(f64))) {
     switch r {
@@ -63,5 +64,22 @@ main := proc() -> Result(sci.Error) {
     eight := try Vector(f64).full(a, [8], 1.0);
     say("5 numbers by 8 weights, inside"&, x.convolve(a, eight, .{ .part = .inside }));
     println(f"{"the same, as many as before"&#<34}{(try x.convolve(a, eight, .{ .part = .same })).len()} numbers");
+
+    // statistics
+    few := try Vector(f64).from(a, [4], [1e9 + 4.0, 1e9 + 7.0, 1e9 + 13.0, 1e9 + 16.0]&);
+    println(f"{"variance of 4, 7, 13, 16 + 1e9"&#<34}{few.variance()?}");
+    println(f"{"running sum of 1e7 f32 of 0.1"&#<34}{(try tall.row(0).running_sum(a, 0)).at([9_999_999])}");
+    steps := try Vector(f64).from(a, [7], [0.1, 0.2, 0.3, 0.3, 0.6, 0.7, 1.0]&);
+    println(f"{".1 .2 .3 .3 .6 .7 1, by tenths"&#<34}{(try steps.histogram(a, 10, .{ .from = 0.0, .to = 1.0 })).counts&.fmt()}");
+    odd := try Vector(f64).from(a, [4], [1.0, 2.0, f64.nan, 9.0]&);
+    h := try odd.histogram(a, 4, .{ .from = 0.0, .to = 4.0 });
+    println(f"{"1, 2, NaN, 9 between 0 and 4"&#<34}{h.counts&.fmt()}, {h.above} above, {h.nan} NaN");
+    same := try Vector(f64).full(a, [1000], 0.1);
+    waves := try Vector(f64).build(a, [1000], proc(at:) -> { return math.sin(f64.from(at[0])) });
+    switch same.correlation(waves) {
+        .ok => r: do { println(f"{"correlation with 0.1 everywhere"&#<34}{r}") }
+        .err => e: do { println(f"{"correlation with 0.1 everywhere"&#<34}{e.describe()}") }
+    }
+    println(f"{"covariance of 1000 days, 3 sensors"&#<34}{(try (try Matrix(f64).build(a, [1000, 3], proc(at:) -> { return waves.at([at[0]]) * f64.from(at[1]) })).covariance(a)).shape}");
     return .ok;
 };
