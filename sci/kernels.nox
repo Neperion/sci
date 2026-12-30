@@ -1,0 +1,79 @@
+// The innermost loop of a product of matrices: a few rows of one, packed side
+// by side, times a few columns of the other, packed the same way.
+
+export { Kernel, LARGEST, best }
+
+builtin := import("builtin");
+Vec := builtin.Vec;
+
+// One way to do it. `rows` and `columns` are what it does at once.
+Kernel := proc(T: type) -> type {
+    return struct {
+        rows: usize,
+        columns: usize,
+        // Adds k * (x · y) to the rows by columns at `out`, whose rows are
+        // `row_step` items apart: `x` holds `depth` times `rows` items, `y`
+        // `depth` times `columns`.
+        run: *proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize),
+    };
+};
+
+// The most items any kernel does at once.
+LARGEST := 32;
+
+// The fastest kernel for this processor.
+best := proc(T: type) -> Kernel(T) {
+    run: *proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize) = plain&;
+    return .{ .rows = 4, .columns = 2 * lanes(T), .run = run };
+};
+
+// How many items the 16-byte registers that every processor has hold.
+lanes := proc(T: type) -> usize { return 16 / T.size };
+
+with T: type {
+    // 4 rows by 2 registers of columns: eight sums, two registers of `y` and one
+    // of `x`, of the sixteen registers there are.
+    plain := proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize) {
+        V := Vec(lanes(T), T);
+        L := lanes(T);
+        a0 := V.splat(0.0);
+        a1 := V.splat(0.0);
+        b0 := V.splat(0.0);
+        b1 := V.splat(0.0);
+        c0 := V.splat(0.0);
+        c1 := V.splat(0.0);
+        d0 := V.splat(0.0);
+        d1 := V.splat(0.0);
+        for i: in 0..depth {
+            q := y + i * 2 * L;
+            y0 := V.from(q[0..L]);
+            y1 := V.from(q[L..2 * L]);
+            p := x + i * 4;
+            a := V.splat(p[0]*);
+            a0 += a * y0;
+            a1 += a * y1;
+            b := V.splat(p[1]*);
+            b0 += b * y0;
+            b1 += b * y1;
+            c := V.splat(p[2]*);
+            c0 += c * y0;
+            c1 += c * y1;
+            d := V.splat(p[3]*);
+            d0 += d * y0;
+            d1 += d * y1;
+        }
+        add_row(out, k, a0, a1);
+        add_row(out + row_step, k, b0, b1);
+        add_row(out + 2 * row_step, k, c0, c1);
+        add_row(out + 3 * row_step, k, d0, d1);
+    };
+}
+
+with T: type, V: type {
+    add_row := proc.inline(out: [*mut]T, k: T, left: V, right: V) {
+        L := lanes(T);
+        to := out[0..2 * L];
+        (V.from(to[0..L]) + left * k).store(to[0..L]);
+        (V.from(to[L..2 * L]) + right * k).store(to[L..2 * L]);
+    };
+}

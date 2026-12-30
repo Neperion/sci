@@ -1,0 +1,28 @@
+// sci: scientific computing for Nox, in Nox.
+//
+//   sci := import("sci");
+//   Matrix := sci.Matrix(f64);
+
+export {
+    Array,
+    Error,
+    Lu,
+    Matrix,
+    Options,
+    Span,
+    Vector,
+}
+
+array := import("sci/array.nox");
+Array := array.Array;
+Matrix := array.Matrix;
+Vector := array.Vector;
+Span := array.Span;
+Lu := import("sci/lu.nox").Lu;
+Options := import("sci/multiply.nox").Options;
+Error := import("sci/errors.nox").Error;
+
+// what these files declare is methods of `Array`
+import("sci/items.nox");
+import("sci/sums.nox");
+import("sci/text.nox");

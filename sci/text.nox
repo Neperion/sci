@@ -1,0 +1,155 @@
+// Arrays as text, for f-strings: `f"{m&.fmt()}"` prints
+//
+//   [[1.00, 0.50],
+//    [0.25, 3.00]]
+//
+// Floats get as many decimals as they need, six at most; very large and very
+// small ones are written with an exponent. Of an array of more than a thousand
+// items, only the first and the last three along each axis are printed.
+
+export { }
+
+std := import("std.nox");
+array := import("array.nox");
+builtin := import("builtin");
+Array := array.Array;
+Format := builtin.Format;
+Formatter := std.Formatter;
+math := std.math;
+
+// More items than this are not all printed.
+MOST := 1000;
+// How many are, at each end of an axis.
+EDGE := 3;
+
+// How the items of one array are written: all alike, one below the other.
+Style := struct {
+    width: usize = 0,
+    decimals: usize = 1,
+    exponent: bool = false,
+    // the items in the middle of a long axis are left out
+    cut: bool = false,
+};
+
+with T: type, N: usize {
+    // The array as text, in an f-string: `println(f"{m&.fmt()}")`.
+    Array(T, N).fmt := proc(this: *Self) -> Format {
+        written: *proc(value: *Array(T, N), out: *mut Formatter) = write&;
+        return Format.from(this, written);
+    };
+
+    write := proc(this: *Array(T, N), out: *mut Formatter) {
+        style := Style{ .cut = this*.len() > MOST };
+        if T.is.float() {
+            large: T = 0.0;
+            small: T = T.inf;
+            this*.each_shown(style, proc(x:) -> {
+                size := math.abs(x);
+                if size < T.inf {
+                    if size > large { large = size }
+                    if size > 0.0 and size < small { small = size }
+                }
+            });
+            style.exponent = large >= 1e8 or large > 0.0 and large < 1e-3 or large > 0.0 and large / small > 1e8 and large >= 1e4;
+        }
+        this*.each_shown(style, proc(x:) -> {
+            n := decimals_of(x, style.exponent);
+            if n > style.decimals { style.decimals = n }
+        });
+        this*.each_shown(style, proc(x:) -> {
+            buffer: [64]u8;
+            n := item_text(x, style, buffer mut&).len;
+            if n > style.width { style.width = n }
+        });
+        write_axis(this*, style, 1, out);
+    };
+
+    // Calls `f` with every item that is printed.
+    Array(T, N).each_shown := proc(self: Self, style: Style, f: proc(x: T)) {
+        for i: in 0..self.shape[0] {
+            if style.cut and i >= EDGE and i + EDGE < self.shape[0] { continue }
+            if N == 1 {
+                f(self.at([i]));
+            } else {
+                self.pick(0, i).each_shown(style, f);
+            }
+        }
+    };
+
+    write_axis := proc(a: Array(T, N), style: Style, depth: usize, out: *mut Formatter) {
+        out.write("["&);
+        i: usize = 0;
+        while i < a.shape[0] {
+            if i > 0 {
+                out.write(","&);
+                if N == 1 {
+                    out.write(" "&);
+                } else {
+                    // a line for each row, an empty one between larger parts
+                    for _ in 1..N { out.write("\n"&) }
+                    for _ in 0..depth { out.write(" "&) }
+                }
+            }
+            if style.cut and i == EDGE and a.shape[0] > 2 * EDGE {
+                out.write("..."&);
+                i = a.shape[0] - EDGE;
+                continue;
+            }
+            if N == 1 {
+                buffer: [64]u8;
+                text := item_text(a.at([i]), style, buffer mut&);
+                for _ in text.len..style.width { out.write(" "&) }
+                out.write(text);
+            } else {
+                write_axis(a.pick(0, i), style, depth + 1, out);
+            }
+            i += 1;
+        }
+        out.write("]"&);
+    };
+}
+
+with T: type {
+    // One item, without the spaces that line it up, written in `buffer`.
+    item_text := proc(x: T, style: Style, buffer: *mut [64]u8) -> *[]u8 {
+        // (none is as long as the buffer, so writing to it can't fail)
+        if !T.is.float() {
+            return f"{x}".write_to(buffer).ok orelse "?"&;
+        }
+        switch style.decimals + (10 if style.exponent else 0) {
+            0, 1 do { return f"{x#.1}".write_to(buffer).ok orelse "?"& }
+            2 do { return f"{x#.2}".write_to(buffer).ok orelse "?"& }
+            3 do { return f"{x#.3}".write_to(buffer).ok orelse "?"& }
+            4 do { return f"{x#.4}".write_to(buffer).ok orelse "?"& }
+            5 do { return f"{x#.5}".write_to(buffer).ok orelse "?"& }
+            6 do { return f"{x#.6}".write_to(buffer).ok orelse "?"& }
+            10, 11 do { return f"{x#.1e}".write_to(buffer).ok orelse "?"& }
+            12 do { return f"{x#.2e}".write_to(buffer).ok orelse "?"& }
+            13 do { return f"{x#.3e}".write_to(buffer).ok orelse "?"& }
+            14 do { return f"{x#.4e}".write_to(buffer).ok orelse "?"& }
+            15 do { return f"{x#.5e}".write_to(buffer).ok orelse "?"& }
+            else { return f"{x#.6e}".write_to(buffer).ok orelse "?"& }
+        }
+    };
+
+    // How many decimals an item needs, of the six it may have: those before
+    // the zeros at the end.
+    decimals_of := proc(x: T, exponent: bool) -> usize {
+        if !T.is.float() {
+            return 0;
+        }
+        buffer: [64]u8;
+        n: usize = 0;
+        after: usize = 0;
+        for c: in item_text(x, .{ .decimals = 6, .exponent = exponent }, buffer mut&) {
+            if c* == 'e' { break }
+            if after > 0 {
+                if c* != '0' { n = after }
+                after += 1;
+            } else if c* == '.' {
+                after = 1;
+            }
+        }
+        return n;
+    };
+}

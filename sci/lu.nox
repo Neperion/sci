@@ -1,0 +1,236 @@
+// The LU factorization, and what it answers: the solution of a system of
+// equations, the determinant and the inverse.
+//
+//   x := try m.solve(a, b);                 // m · x = b, once
+//
+//   f := try m.lu(a);                       // or for many `b`s
+//   defer f mut&.drop(a);
+//   x := try f.solve(a, b);
+
+export { Lu }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+triangular := import("triangular.nox");
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+add_product := multiply.add_product;
+
+// A square matrix taken apart: its rows, reordered, are the product of a lower
+// triangular matrix with 1 on its diagonal and an upper triangular one.
+Lu := proc(T: type) -> type {
+    return struct {
+        // the lower one below the diagonal, the upper one on and above it
+        factors: Matrix(T),
+        // the row that row `i` was exchanged with, for each `i` in turn
+        swaps: *mut []usize,
+        // a 0 on the diagonal: some row says nothing the others don't
+        singular: bool = false,
+    };
+};
+
+// A determinant that no number may be large or small enough for: it is
+// sign * exp(log). Of a singular matrix, `sign` is 0 and `log` -inf.
+LogDet := proc(T: type) -> type { return struct { sign: T, log: T } };
+
+// Up to this many columns are worked on one by one; more are split in halves.
+NARROW := 8;
+
+with T: type {
+    require(T == f64 or T == f32, "factorizations are for f32 and f64");
+
+    // The LU factorization of a square matrix, with its rows exchanged so that
+    // the largest item of each column is divided by (partial pivoting).
+    // Factoring a singular matrix isn't an error, solving with it is.
+    Array(T, 2).lu := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Lu(T)) {
+        n := self.shape[0];
+        if n != self.shape[1] {
+            return .not_square;
+        }
+        factors := try self.copy(a);
+        @undo defer factors mut&.drop(a);
+        swaps := try a.alloc(usize, n);
+        @undo_swaps defer a.free(swaps);
+        try factor(a, factors, swaps, options);
+        out: Lu(T) = .{ .factors = factors, .swaps = swaps };
+        for i: in 0..n {
+            if factors.at([i, i]) == 0.0 { out.singular = true }
+        }
+        break @undo;
+        break @undo_swaps;
+        return out;
+    };
+
+    // Factors `m` in place, at least as high as it is wide.
+    factor := proc(a: Allocator, m: Matrix(T), swaps: *mut []usize, options: Options) -> Result(Error) {
+        rows := m.shape[0];
+        columns := m.shape[1];
+        if columns <= NARROW {
+            for j: in 0..columns {
+                // the largest item left in the column (a NaN is kept where it is)
+                best := j;
+                for i: in j + 1..rows {
+                    if math.abs(m.at([i, j])) > math.abs(m.at([best, j])) { best = i }
+                }
+                swaps[j]* = best;
+                if best != j {
+                    swap_rows(m, j, best);
+                }
+                pivot := m.at([j, j]);
+                if pivot == 0.0 {
+                    continue;                    // nothing below it either
+                }
+                for i: in j + 1..rows {
+                    times := m.at([i, j]) / pivot;
+                    m.set([i, j], times);
+                    for k: in j + 1..columns { m.item([i, k])* -= times * m.at([j, k]) }
+                }
+            }
+            return .ok;
+        }
+        half := columns / 2;
+        left := m.part(1, 0, half);
+        right := m.part(1, half, columns);
+        try factor(a, left, swaps[..half], options);
+        exchange(right, swaps[..half]);
+        top := right.part(0, 0, half);
+        try triangular.solve_lower(a, left.part(0, 0, half), true, top, options);
+        try add_product(a, right.part(0, half, rows), -1.0, left.part(0, half, rows), top, options);
+        try factor(a, right.part(0, half, rows), swaps[half..], options);
+        exchange(left.part(0, half, rows), swaps[half..]);
+        for s: in swaps[half..] { s* += half }
+        return .ok;
+    };
+
+    swap_rows := proc(m: Matrix(T), i: usize, j: usize) {
+        x := m.row(i);
+        y := m.row(j);
+        for k: in 0..m.shape[1] {
+            (p:, q:) = (x.item([k]), y.item([k]));
+            (p*, q*) = (q*, p*);
+        }
+    };
+
+    // Exchanges the rows of `m` as a factorization did.
+    exchange := proc(m: Matrix(T), swaps: *[]usize) {
+        for j: in swaps, i: in 0.. {
+            if j* != i {
+                swap_rows(m, i, j*);
+            }
+        }
+    };
+
+    // Frees the factors, which are undefined afterwards.
+    Lu(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.factors mut&.drop(a);
+        a.free(this*.swaps);
+        this* = undefined;
+    };
+
+    // The determinant of the matrix. It can be too large or too small for a
+    // number where the matrix is large: see `log_determinant`.
+    Lu(T).determinant := proc(self: Self) -> T {
+        out: T = 1.0;
+        for s: in self.swaps, i: in 0.. {
+            d := self.factors.at([i, i]);
+            out *= d if s* == i else -d;
+        }
+        return out;
+    };
+
+    // The sign of the determinant, and the logarithm of its size.
+    Lu(T).log_determinant := proc(self: Self) -> LogDet(T) {
+        out: LogDet(T) = .{ .sign = 1.0, .log = 0.0 };
+        for s: in self.swaps, i: in 0.. {
+            d := self.factors.at([i, i]);
+            if d == 0.0 {
+                return .{ .sign = 0.0, .log = -T.inf };
+            }
+            if d < 0.0 != (s* != i) { out.sign = -out.sign }
+            out.log += math.log(math.abs(d));
+        }
+        return out;
+    };
+
+    // The inverse of the matrix. `.singular` when it has none. To solve a
+    // system, `solve` is faster and more exact than a product with it.
+    Lu(T).inverse := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Matrix(T)) {
+        if self.singular {
+            return .singular;
+        }
+        out := try Matrix(T).identity(a, self.factors.shape[0]);
+        @undo defer out mut&.drop(a);
+        try self.solve_in_place(a, out, options);
+        break @undo;
+        return out;
+    };
+
+    // Makes `b` the X of m · X = b.
+    Lu(T).solve_in_place := proc(self: Self, a: Allocator, b: Matrix(T), options: Options = .{ }) -> Result(Error) {
+        if b.shape[0] != self.factors.shape[0] {
+            return .shape_mismatch;
+        }
+        if self.singular {
+            return .singular;
+        }
+        exchange(b, self.swaps);
+        try triangular.solve_lower(a, self.factors, true, b, options);
+        return triangular.solve_upper(a, self.factors, false, b, options);
+    };
+
+    // The determinant of a square matrix.
+    Array(T, 2).determinant := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, T) {
+        f := try self.lu(a, options);
+        defer f mut&.drop(a);
+        return f.determinant();
+    };
+
+    // The inverse of a square matrix, `.singular` when it has none.
+    Array(T, 2).inverse := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Self) {
+        f := try self.lu(a, options);
+        defer f mut&.drop(a);
+        return f.inverse(a, options);
+    };
+}
+
+with T: type, M: usize {
+    require(M == 1 or M == 2, "the right side is a vector, or a matrix with one in each column");
+
+    // The x of m · x = b, for the matrix `m` that was factored: `b` is a
+    // vector, or a matrix whose columns are solved for one by one.
+    // `.singular` when there is no solution, or more than one.
+    Lu(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        out := try b.copy(a);
+        @undo defer out mut&.drop(a);
+        try self.solve_in_place(a, as_columns(out), options);
+        break @undo;
+        return out;
+    };
+
+    // The x of self · x = b: `b` is a vector, or a matrix whose columns are
+    // solved for one by one. `.singular` when there is no solution, or more
+    // than one.
+    Array(T, 2).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        f := try self.lu(a, options);
+        defer f mut&.drop(a);
+        return f.solve(a, b, options);
+    };
+
+    // A vector as a matrix of one column, a matrix as it is; a view.
+    as_columns := proc(x: Array(T, M)) -> Matrix(T) {
+        if M == 1 {
+            return .{ .data = x.data, .shape = [x.shape[0], 1], .strides = [x.strides[0], 1] };
+        } else {
+            return x.view();
+        }
+    };
+}

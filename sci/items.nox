@@ -1,0 +1,295 @@
+// Arithmetic and other work item by item, on two arrays of one shape or on
+// shapes that `broadcast` to one: a matrix minus a row, an array times one
+// number.
+//
+//   c := try a.add(al, b);                  // new memory, to drop
+//   try a.add_into(a, b);                   // into an array that exists: here `a` itself
+//   centred := try m.sub(al, means);        // `means` from every row
+//   m.update(proc(x:) -> { return x * 2.0 });
+//
+// The `_into` forms take where the result goes first. It must have the
+// result's shape, and share no memory with what is read unless it is the
+// very same array (`.overlap`).
+
+export { }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+going := import("walk.nox");
+require := builtin.require;
+max := std.math.max;
+abs := std.math.abs;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Walk := going.Walk;
+
+with T: type, N: usize {
+    // Makes every item `x`.
+    Array(T, N).fill := proc(self: Self, x: T) {
+        w := Walk(1, N).new(self.shape, [self.strides]);
+        while w mut&.next() {
+            to := self.data + w.at[0];
+            if w.step[0] == 1 {
+                for item: in to[0..w.n] { item* = x }
+            } else {
+                for i: in 0..w.n { (to + isize.from(i) * w.step[0])[0]* = x }
+            }
+        }
+    };
+
+    // Changes every item to what `f` makes of it:
+    // `m.update(proc(x:) -> { return x * x })`. In no particular order.
+    Array(T, N).update := proc(self: Self, f: proc(x: T) -> T) {
+        std.assert(!going.repeats(self));        // (an item of `broadcast` would change more than once)
+        w := Walk(1, N).new(self.shape, [self.strides]);
+        while w mut&.next() {
+            to := self.data + w.at[0];
+            if w.step[0] == 1 {
+                for item: in to[0..w.n] { item* = f(item*) }
+            } else {
+                for i: in 0..w.n {
+                    item := (to + isize.from(i) * w.step[0])[0];
+                    item* = f(item*);
+                }
+            }
+        }
+    };
+
+    // A new array of what `f` makes of each item.
+    Array(T, N).map := proc(self: Self, a: Allocator, f: proc(x: T) -> T) -> Result(Error, Self) {
+        return self.map_to(a, T, f);
+    };
+
+    // `map` to items of another type: `m.map_to(a, bool, proc(x:) -> { return x > 0.0 })`.
+    Array(T, N).map_to := proc(self: Self, a: Allocator, R: type, f: proc(x: T) -> R) -> Result(Error, Array(R, N)) {
+        out := try Array(R, N).new(a, self.shape);
+        go_map(out, self, f);
+        return out;
+    };
+
+    // `map` into an array that exists.
+    Array(T, N).map_into := proc(self: Self, out: Self, f: proc(x: T) -> T) -> Result(Error) {
+        if out.shape != self.shape {
+            return .shape_mismatch;
+        }
+        try may_write(out, self);
+        go_map(out, self, f);
+        return .ok;
+    };
+
+    // Whether two arrays have the same shape and equal items.
+    Array(T, N).eq := proc(self: Self, other: Self) -> bool {
+        if self.shape != other.shape {
+            return false;
+        }
+        w := Walk(2, N).new(self.shape, [self.strides, other.strides]);
+        while w mut&.next() {
+            for i: in 0..w.n {
+                k := isize.from(i);
+                if (self.data + w.at[0] + k * w.step[0])[0]* != (other.data + w.at[1] + k * w.step[1])[0]* {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    // Whether `out` may be written while `from` is read, item by item.
+    may_write := proc(out: Array(T, N), from: Array(T, N)) -> Result(Error) {
+        if going.repeats(out) or !going.same_items(out, from) and going.overlaps(out, from) {
+            return .overlap;
+        }
+        return .ok;
+    };
+}
+
+with T: type, R: type, N: usize {
+    go_map := proc(out: Array(R, N), from: Array(T, N), f: proc(x: T) -> R) {
+        w := Walk(2, N).new(out.shape, [out.strides, from.strides]);
+        while w mut&.next() {
+            to := out.data + w.at[0];
+            x := from.data + w.at[1];
+            if w.step == [1, 1] {
+                items := to[0..w.n];
+                xs := x[0..w.n];
+                for i: in 0..w.n { items[i]* = f(xs[i]*) }
+            } else {
+                for i: in 0..w.n {
+                    k := isize.from(i);
+                    (to + k * w.step[0])[0]* = f((x + k * w.step[1])[0]*);
+                }
+            }
+        }
+    };
+}
+
+with T: type, N: usize, M: usize {
+    // Copies the items of `from` here, repeated where it has fewer
+    // (`broadcast`).
+    Array(T, N).assign := proc(self: Self, from: Array(T, M)) -> Result(Error) {
+        source := try from.broadcast(N, self.shape);
+        try may_write(self, source);
+        go_map(self, source, proc(x:) -> { return x });
+        return .ok;
+    };
+
+    // The shape two arrays have together: along each axis the same number of
+    // items, or one of them has a single item there, or no such axis.
+    shape_of_both := proc(x: Array(T, N), y: Array(T, M)) -> Result(Error, [N if N > M else M]usize) {
+        R := N if N > M else M;
+        out: [R]usize = [1].repeat(R);
+        for axis: in 0..N { out[axis + R - N] = x.shape[axis] }
+        for axis: in 0..M {
+            at := axis + R - M;
+            if out[at] == 1 {
+                out[at] = y.shape[axis];
+            } else if y.shape[axis] != 1 and y.shape[axis] != out[at] {
+                return .shape_mismatch;
+            }
+        }
+        return out;
+    };
+
+    // A new array of `f` of each pair of items:
+    // `x.zip(a, y, proc(p:, q:) -> { return p * p + q * q })`.
+    Array(T, N).zip := proc(self: Self, a: Allocator, other: Array(T, M), f: proc(x: T, y: T) -> T) -> Result(Error, Array(T, N if N > M else M)) {
+        R := N if N > M else M;
+        out := try Array(T, R).new(a, try shape_of_both(self, other));
+        // (neither fails: the shape was made for both, the memory is new)
+        go_zip(out, self.broadcast(R, out.shape).ok, other.broadcast(R, out.shape).ok, f);
+        return out;
+    };
+}
+
+with T: type, N: usize {
+    go_zip := proc(out: Array(T, N), a: Array(T, N), b: Array(T, N), f: proc(x: T, y: T) -> T) {
+        w := Walk(3, N).new(out.shape, [out.strides, a.strides, b.strides]);
+        while w mut&.next() {
+            to := out.data + w.at[0];
+            x := a.data + w.at[1];
+            y := b.data + w.at[2];
+            if w.step == [1, 1, 1] {
+                items := to[0..w.n];
+                xs := x[0..w.n];
+                ys := y[0..w.n];
+                for i: in 0..w.n { items[i]* = f(xs[i]*, ys[i]*) }
+            } else if w.step == [1, 1, 0] {
+                items := to[0..w.n];
+                xs := x[0..w.n];
+                same := y[0]*;
+                for i: in 0..w.n { items[i]* = f(xs[i]*, same) }
+            } else {
+                for i: in 0..w.n {
+                    k := isize.from(i);
+                    (to + k * w.step[0])[0]* = f((x + k * w.step[1])[0]*, (y + k * w.step[2])[0]*);
+                }
+            }
+        }
+    };
+}
+
+with T: type, N: usize, M: usize {
+    require(T.is.number(), "arithmetic is for arrays of numbers");
+
+    // The sum of each pair of items.
+    Array(T, N).add := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+        return self.zip(a, other, proc(x:, y:) -> { return x + y });
+    };
+
+    // Each item minus the other array's.
+    Array(T, N).sub := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+        return self.zip(a, other, proc(x:, y:) -> { return x - y });
+    };
+
+    // The product of each pair of items. (`mul` is the product of matrices.)
+    Array(T, N).mul_each := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+        return self.zip(a, other, proc(x:, y:) -> { return x * y });
+    };
+
+    // Each item divided by the other array's.
+    Array(T, N).div_each := proc(self: Self, a: Allocator, other: Array(T, M)) -> Result(Error, Array(T, N if N > M else M)) {
+        return self.zip(a, other, proc(x:, y:) -> { return x / y });
+    };
+}
+
+with T: type, N: usize {
+    require(T.is.number(), "arithmetic is for arrays of numbers");
+
+    // Every item times `k`.
+    Array(T, N).scale := proc(self: Self, a: Allocator, k: T) -> Result(Error, Self) {
+        return self.map(a, proc(x:) -> { return x * k });
+    };
+
+    // `scale` into an array that exists.
+    Array(T, N).scale_into := proc(self: Self, out: Self, k: T) -> Result(Error) {
+        return self.map_into(out, proc(x:) -> { return x * k });
+    };
+}
+
+with T: type, N: usize, M: usize, R: usize {
+    require(R == (N if N > M else M), "the result has as many dimensions as the operand with the most");
+
+    // `zip` into an array that exists.
+    Array(T, N).zip_into := proc(self: Self, out: Array(T, R), other: Array(T, M), f: proc(x: T, y: T) -> T) -> Result(Error) {
+        if (try shape_of_both(self, other)) != out.shape {
+            return .shape_mismatch;
+        }
+        x := try self.broadcast(R, out.shape);
+        y := try other.broadcast(R, out.shape);
+        try may_write(out, x);
+        try may_write(out, y);
+        go_zip(out, x, y, f);
+        return .ok;
+    };
+}
+
+with T: type, N: usize, M: usize, R: usize {
+    require(T.is.number(), "arithmetic is for arrays of numbers");
+
+    // `add`, `sub`, `mul_each` and `div_each` into an array that exists.
+    Array(T, N).add_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x + y });
+    };
+
+    Array(T, N).sub_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x - y });
+    };
+
+    Array(T, N).mul_each_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x * y });
+    };
+
+    Array(T, N).div_each_into := proc(self: Self, out: Array(T, R), other: Array(T, M)) -> Result(Error) {
+        return self.zip_into(out, other, proc(x:, y:) -> { return x / y });
+    };
+}
+
+with T: type, N: usize {
+    require(T.is.float(), "'near' compares floats");
+
+    // Whether two arrays have the same shape and nearly equal items: each
+    // pair differs by at most `tolerance` times the larger of the two sizes,
+    // or by `tolerance` itself where both are below 1. A NaN is near nothing.
+    Array(T, N).near := proc(self: Self, other: Self, tolerance: T) -> bool {
+        if self.shape != other.shape {
+            return false;
+        }
+        w := Walk(2, N).new(self.shape, [self.strides, other.strides]);
+        while w mut&.next() {
+            for i: in 0..w.n {
+                k := isize.from(i);
+                x := (self.data + w.at[0] + k * w.step[0])[0]*;
+                y := (other.data + w.at[1] + k * w.step[1])[0]*;
+                size := max(max(abs(x), abs(y)), 1.0);
+                if !(x == y or abs(x - y) <= tolerance * size and size < T.inf) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+}

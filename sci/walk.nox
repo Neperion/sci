@@ -1,0 +1,248 @@
+// Going over the items of several arrays of one shape together, in the
+// order their memory likes, and telling whether two arrays share items.
+// (Used inside sci only.)
+
+export { Walk, overlaps, same_items, repeats }
+
+std := import("std.nox");
+array := import("array.nox");
+Array := array.Array;
+math := std.math;
+
+// `K` arrays of one shape gone over together, a run of items at a time:
+//
+//   w := Walk(2, N).new(out.shape, [out.strides, from.strides]);
+//   while w mut&.next() {
+//       for i: in 0..w.n { ... }         // item `i` is at `w.at[k] + i * w.step[k]`
+//   }                                    // in array `k`, counted from its first item
+Walk := proc(K: compl usize, N: compl usize) -> type {
+    return struct {
+        // where the run starts in each array, how far apart its items are, and
+        // how many there are
+        at: [K]isize = [0].repeat(K),
+        step: [K]isize = [0].repeat(K),
+        n: usize = 1,
+        // the axes outside the run, the outer one first
+        axes: usize = 0,
+        counts: [N]usize = [1].repeat(N),
+        steps: [N][K]isize = [[0].repeat(K)].repeat(N),
+        index: [N]usize = [0].repeat(N),
+        state: union { fresh:, going:, done: } = .fresh,
+    };
+};
+
+with K: usize, N: usize {
+    // The runs that cover a whole shape. They follow the first array's memory
+    // (its axis with the closest items is the inner one), and axes that lie
+    // end to end in every array become one, so arrays without gaps are a
+    // single run.
+    Walk(K, N).new := proc(shape: [N]usize, strides: [K][N]isize) -> Self {
+        return Self.of(shape, strides, true);
+    };
+
+    // The same, but row by row, whatever the memory looks like.
+    Walk(K, N).in_order := proc(shape: [N]usize, strides: [K][N]isize) -> Self {
+        return Self.of(shape, strides, false);
+    };
+
+    Walk(K, N).of := proc(shape: [N]usize, strides: [K][N]isize, sorted: bool) -> Self {
+        w: Self = .{ };
+        used: usize = 0;                         // the axes that move
+        for axis: in 0..N {
+            if shape[axis] == 0 {
+                w.state = .done;
+                return w;
+            }
+            if shape[axis] == 1 {
+                continue;
+            }
+            steps: [K]isize = [0].repeat(K);
+            for k: in 0..K { steps[k] = strides[k][axis] }
+            to := used;
+            while sorted and to > 0 and farther(steps, w.steps[to - 1]) {
+                w.counts[to] = w.counts[to - 1];
+                w.steps[to] = w.steps[to - 1];
+                to -= 1;
+            }
+            w.counts[to] = shape[axis];
+            w.steps[to] = steps;
+            used += 1;
+        }
+        if used == 0 {
+            return w;                            // one item
+        }
+        // two axes are one where the outer steps over exactly the inner's items
+        last: usize = 0;
+        for axis: in 1..used {
+            joined := true;
+            for k: in 0..K {
+                joined = joined and w.steps[last][k] == w.steps[axis][k] * isize.from(w.counts[axis]);
+            }
+            if joined {
+                w.counts[last] *= w.counts[axis];
+            } else {
+                last += 1;
+                w.counts[last] = w.counts[axis];
+            }
+            w.steps[last] = w.steps[axis];
+        }
+        w.axes = last;
+        w.n = w.counts[last];
+        w.step = w.steps[last];
+        return w;
+    };
+
+    // Goes to the next run (the first one, the first time). False: no more.
+    Walk(K, N).next := proc(this: *mut Self) -> bool {
+        if this*.state != .going {
+            first := this*.state == .fresh;
+            this*.state = .going if first else .done;
+            return first;
+        }
+        for axis: in 0..this*.axes by -1 {
+            this*.index[axis] += 1;
+            if this*.index[axis] < this*.counts[axis] {
+                for k: in 0..K { this*.at[k] += this*.steps[axis][k] }
+                return true;
+            }
+            this*.index[axis] = 0;
+            back := isize.from(this*.counts[axis] - 1);
+            for k: in 0..K { this*.at[k] -= this*.steps[axis][k] * back }
+        }
+        this*.state = .done;
+        return false;
+    };
+}
+
+with K: usize {
+    // Whether `a`'s items are farther apart than `b`'s, in the first array
+    // where they differ.
+    farther := proc(a: [K]isize, b: [K]isize) -> bool {
+        for k: in 0..K {
+            x := math.abs(a[k]);
+            y := math.abs(b[k]);
+            if x != y {
+                return x > y;
+            }
+        }
+        return false;
+    };
+}
+
+with T: type, N: usize {
+    // Whether two arrays are the same items, each at the same index in both.
+    same_items := proc(a: Array(T, N), b: Array(T, N)) -> bool {
+        if a.shape != b.shape or usize.from(a.data) != usize.from(b.data) {
+            return false;
+        }
+        for axis: in 0..N {
+            if a.shape[axis] > 1 and a.strides[axis] != b.strides[axis] {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Whether some items of the array are one item in memory (what
+    // `broadcast` makes): there is no writing to those.
+    repeats := proc(a: Array(T, N)) -> bool {
+        for axis: in 0..N {
+            if a.shape[axis] > 1 and a.strides[axis] == 0 {
+                return true;
+            }
+        }
+        return false;
+    };
+}
+
+// One axis of either array: the distance between items at `x` = 0, 1 ... `last`.
+Term := struct { step: i128, last: i128 };
+
+// How many positions `overlaps` tries before it gives up and answers true.
+MOST_TRIES := 20_000;
+
+with T: type, N: usize, U: type, M: usize {
+    // Whether two arrays have an item of memory in common. Two columns of one
+    // matrix don't, though each lies between the other's items. (Exact for
+    // views made by `slice`, `transpose` and the like; for strides so odd that
+    // the search gets long, the answer is a careful true.)
+    overlaps := proc(a: Array(T, N), b: Array(U, M)) -> bool {
+        if a.len() == 0 or b.len() == 0 {
+            return false;
+        }
+        // Σ step·x = target, x from 0 to last, in bytes: in the unit both share
+        terms: [N + M + 1]Term = [Term{ 1, 0 }].repeat(N + M + 1);
+        used: usize = 0;
+        target: i128 = i128.from(usize.from(b.data)) - i128.from(usize.from(a.data));
+        for axis: in 0..N {
+            add_term(terms mut&, used mut&, target mut&, i128.from(a.strides[axis]) * T.size, a.shape[axis]);
+        }
+        for axis: in 0..M {
+            add_term(terms mut&, used mut&, target mut&, -i128.from(b.strides[axis]) * U.size, b.shape[axis]);
+        }
+        if T != U or T.size > 1 and target % T.size != 0 {
+            // items of two sizes, or one inside another: compare the ranges
+            reach: i128 = 0;
+            for k: in 0..used { reach += terms[k].step * terms[k].last }
+            return target > -i128.from(T.size) and target < reach + i128.from(U.size);
+        }
+        tries: usize = MOST_TRIES;
+        return reaches(terms&[0..used], target, tries mut&);
+    };
+}
+
+with K: usize {
+    // Adds an axis to the sum, as a step above 0, the largest first; equal
+    // steps become one.
+    add_term := proc(terms: *mut [K]Term, used: *mut usize, target: *mut i128, step: i128, count: usize) {
+        if step == 0 or count <= 1 {
+            return;
+        }
+        last := i128.from(count - 1);
+        up := step;
+        if step < 0 {
+            target* -= step * last;                  // counted from the other end
+            up = -step;
+        }
+        to: usize = 0;
+        while to < used* and terms*[to].step > up { to += 1 }
+        if to < used* and terms*[to].step == up {
+            terms*[to].last += last;
+            return;
+        }
+        for k: in to..used* by -1 { terms*[k + 1] = terms*[k] }
+        terms*[to] = .{ up, last };
+        used* += 1;
+    };
+}
+
+// Whether Σ step·x can be `target`.
+reaches := proc(terms: *[]Term, target: i128, tries: *mut usize) -> bool {
+    if terms.len == 0 {
+        return target == 0;
+    }
+    rest: i128 = 0;
+    for t: in terms[1..] { rest += t*.step * t*.last }
+    step := terms[0]*.step;
+    if target < 0 or target > step * terms[0]*.last + rest {
+        return false;
+    }
+    if terms.len == 1 {
+        return target % step == 0;
+    }
+    // what the smaller steps can't make up, this one must
+    low := (target - rest + step - 1) / step if target > rest else 0;
+    high := math.min(target / step, terms[0]*.last);
+    x := low;
+    while x <= high {
+        if tries* == 0 {
+            return true;
+        }
+        tries* -= 1;
+        if reaches(terms[1..], target - step * x, tries) {
+            return true;
+        }
+        x += 1;
+    }
+    return false;
+};

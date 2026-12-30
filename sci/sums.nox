@@ -1,0 +1,302 @@
+// One number out of many: sums, means, the smallest and the largest, dot
+// products and lengths, of a whole array or along one of its axes.
+//
+//   m.sum()                        // of every item
+//   try m.sum_axis(a, 0)           // of each column: the axis that goes away is 0
+//
+// Sums are made in halves of halves (pairwise), so that a million items lose
+// about as many digits as twenty would one by one, and always in the same
+// order for the same strides: the result doesn't depend on the processor.
+
+export { dot_run }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+math := std.math;
+require := builtin.require;
+Vec := builtin.Vec;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Walk := import("walk.nox").Walk;
+Result := std.Result;
+Error := errors.Error;
+
+LANES := 8;
+BLOCK := 128;
+
+// Whether `Vec` takes this type.
+in_vectors := proc(T: type) -> bool {
+    return T == f32 or T == f64 or T.is.integer() and (T.bits == 8 or T.bits == 16 or T.bits == 32 or T.bits == 64);
+};
+
+with T: type {
+    // The sum of `n` items `step` apart.
+    sum_run := proc(p: [*]T, step: isize, n: usize) -> T {
+        if n > BLOCK {
+            half := n / 2 / LANES * LANES;
+            return sum_run(p, step, half) + sum_run(p + isize.from(half) * step, step, n - half);
+        }
+        lanes: [LANES]T = [0].repeat(LANES);
+        whole := n / LANES * LANES;
+        if step == 1 and in_vectors(T) {
+            acc := Vec(LANES, T).splat(0);
+            for at: in 0..whole by LANES { acc += Vec(LANES, T).from(p[at..at + LANES]) }
+            lanes = ([LANES]T).from(acc);
+        } else {
+            for at: in 0..whole by LANES {
+                for k: in 0..LANES { lanes[k] += (p + isize.from(at + k) * step)[0]* }
+            }
+        }
+        for at: in whole..n { lanes[at - whole] += (p + isize.from(at) * step)[0]* }
+        return lanes[0] + lanes[1] + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5] + (lanes[6] + lanes[7]));
+    };
+
+    // The sum of the products of `n` pairs of items.
+    dot_run := proc(p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> T {
+        if n > BLOCK {
+            half := n / 2 / LANES * LANES;
+            far := isize.from(half);
+            return dot_run(p, p_step, q, q_step, half) + dot_run(p + far * p_step, p_step, q + far * q_step, q_step, n - half);
+        }
+        lanes: [LANES]T = [0].repeat(LANES);
+        whole := n / LANES * LANES;
+        if p_step == 1 and q_step == 1 and in_vectors(T) {
+            acc := Vec(LANES, T).splat(0);
+            for at: in 0..whole by LANES {
+                acc += Vec(LANES, T).from(p[at..at + LANES]) * Vec(LANES, T).from(q[at..at + LANES]);
+            }
+            lanes = ([LANES]T).from(acc);
+        } else {
+            for at: in 0..whole by LANES {
+                for k: in 0..LANES {
+                    i := isize.from(at + k);
+                    lanes[k] += (p + i * p_step)[0]* * (q + i * q_step)[0]*;
+                }
+            }
+        }
+        for at: in whole..n {
+            i := isize.from(at);
+            lanes[at - whole] += (p + i * p_step)[0]* * (q + i * q_step)[0]*;
+        }
+        return lanes[0] + lanes[1] + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5] + (lanes[6] + lanes[7]));
+    };
+}
+
+// Sums added up one after the other, with what each addition of floats
+// rounds away kept beside them (Neumaier), since there may be many short
+// runs.
+Total := proc(T: type) -> type { return struct { sum: T = 0, lost: T = 0 } };
+
+with T: type {
+    Total(T).add := proc(this: *mut Self, x: T) {
+        sum := this*.sum + x;
+        if T.is.float() {
+            if math.abs(this*.sum) >= math.abs(x) {
+                this*.lost += this*.sum - sum + x;
+            } else {
+                this*.lost += x - sum + this*.sum;
+            }
+        }
+        this*.sum = sum;
+    };
+
+    Total(T).value := proc(self: Self) -> T {
+        if T.is.float() {
+            // (an infinity in the sum leaves a NaN in what was lost)
+            return self.sum + self.lost if math.abs(self.lost) < T.inf else self.sum;
+        }
+        return self.sum;
+    };
+}
+
+with T: type, N: usize {
+    require(T.is.number(), "sums are for arrays of numbers");
+
+    // The sum of every item, 0 when there are none.
+    Array(T, N).sum := proc(self: Self) -> T {
+        total: Total(T) = .{ };
+        w := Walk(1, N).new(self.shape, [self.strides]);
+        while w mut&.next() { total mut&.add(sum_run(self.data + w.at[0], w.step[0], w.n)) }
+        return total.value();
+    };
+
+    // The smallest item, null when there are none. A NaN anywhere is the
+    // answer.
+    Array(T, N).min := proc(self: Self) -> ?T {
+        return self.fold(proc(best:, x:) -> { return x if x < best or x != x else best });
+    };
+
+    // The largest item, null when there are none. A NaN anywhere is the
+    // answer.
+    Array(T, N).max := proc(self: Self) -> ?T {
+        return self.fold(proc(best:, x:) -> { return x if x > best or x != x else best });
+    };
+
+    // The sum of the products of each pair of items: of two vectors, a · b.
+    Array(T, N).dot := proc(self: Self, other: Self) -> Result(Error, T) {
+        if self.shape != other.shape {
+            return .shape_mismatch;
+        }
+        total: Total(T) = .{ };
+        w := Walk(2, N).new(self.shape, [self.strides, other.strides]);
+        while w mut&.next() {
+            total mut&.add(dot_run(self.data + w.at[0], w.step[0], other.data + w.at[1], w.step[1], w.n));
+        }
+        return total.value();
+    };
+
+    // The sums along `axis`, which goes away: of a matrix, `sum_axis(a, 0)`
+    // is the sum of each column and `sum_axis(a, 1)` that of each row.
+    Array(T, N).sum_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(T, N - 1)) {
+        rest := self.pick_none(axis);
+        out := try Array(T, N - 1).full(a, rest.shape, 0);
+        n := self.shape[axis];
+        if n == 0 or out.memory.len == 0 {
+            return out;
+        }
+        w := Walk(2, N - 1).new(rest.shape, [rest.strides, out.strides]);
+        while w mut&.next() {
+            from := self.data + w.at[0];
+            to := out.data + w.at[1];
+            if math.abs(self.strides[axis]) <= math.abs(w.step[0]) {
+                // the items to add are the close ones: one sum at a time
+                for i: in 0..w.n {
+                    k := isize.from(i);
+                    (to + k * w.step[1])[0]* = sum_run(from + k * w.step[0], self.strides[axis], n);
+                }
+            } else {
+                // the sums are: one item of each at a time
+                for j: in 0..n {
+                    row := from + isize.from(j) * self.strides[axis];
+                    if w.step == [1, 1] {
+                        for x: in row[0..w.n], sum: in to[0..w.n] { sum* += x* }
+                    } else {
+                        for i: in 0..w.n {
+                            k := isize.from(i);
+                            (to + k * w.step[1])[0]* += (row + k * w.step[0])[0]*;
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    // The smallest item along `axis`, for each place of the others.
+    // `.empty` when the axis has no items.
+    Array(T, N).min_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(T, N - 1)) {
+        return self.fold_axis(a, axis, proc(best:, x:) -> { return x if x < best or x != x else best });
+    };
+
+    // The largest item along `axis`, for each place of the others.
+    // `.empty` when the axis has no items.
+    Array(T, N).max_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(T, N - 1)) {
+        return self.fold_axis(a, axis, proc(best:, x:) -> { return x if x > best or x != x else best });
+    };
+}
+
+with T: type, N: usize {
+    // One value from every item: the first one, then `f` of what there is so
+    // far and the next item. Null when there are none. The items come in the
+    // order of their memory, so `f` must not mind the order.
+    Array(T, N).fold := proc(self: Self, f: proc(so_far: T, x: T) -> T) -> ?T {
+        w := Walk(1, N).new(self.shape, [self.strides]);
+        if !w mut&.next() {
+            return null;
+        }
+        so_far := self.data[0]*;
+        first: usize = 1;                        // (the item 0 of the first run)
+        while true {
+            from := self.data + w.at[0];
+            if w.step[0] == 1 {
+                for x: in from[first..w.n] { so_far = f(so_far, x*) }
+            } else {
+                for i: in first..w.n { so_far = f(so_far, (from + isize.from(i) * w.step[0])[0]*) }
+            }
+            first = 0;
+            if !w mut&.next() {
+                return so_far;
+            }
+        }
+    };
+
+    // `fold` along `axis`, for each place of the others. `.empty` when the
+    // axis has no items.
+    Array(T, N).fold_axis := proc(self: Self, a: Allocator, axis: usize, f: proc(so_far: T, x: T) -> T) -> Result(Error, Array(T, N - 1)) {
+        if self.shape[axis] == 0 {
+            return .empty;
+        }
+        out := try self.pick(axis, 0).copy(a);
+        for i: in 1..self.shape[axis] {
+            // (it can't fail: a shape of its own, and new memory)
+            _ = out.zip_into(out, self.pick(axis, i), f);
+        }
+        return out;
+    };
+
+    // `pick` for the shape only: the axis may have no items.
+    Array(T, N).pick_none := proc(self: Self, axis: usize) -> Array(T, N - 1) {
+        some := self.view();
+        std.assert(axis < N);
+        some.shape[axis] = 1;
+        return some.pick(axis, 0);
+    };
+}
+
+with T: type, N: usize {
+    require(T.is.float(), "means and lengths are for arrays of floats");
+
+    // The mean of every item, null when there are none.
+    Array(T, N).mean := proc(self: Self) -> ?T {
+        n := self.len();
+        return null if n == 0 else self.sum() / T.from(n);
+    };
+
+    // The means along `axis`: of a matrix, `mean_axis(a, 0)` is the mean of
+    // each column. `.empty` when the axis has no items.
+    Array(T, N).mean_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(T, N - 1)) {
+        n := self.shape[axis];
+        if n == 0 {
+            return .empty;
+        }
+        out := try self.sum_axis(a, axis);
+        out.update(proc(x:) -> { return x / T.from(n) });
+        return out;
+    };
+
+    // The largest item without its sign (a NaN anywhere is the answer), 0 when
+    // there are none.
+    Array(T, N).largest := proc(self: Self) -> T {
+        low := self.min()? orelse return 0.0;
+        high := self.max()? orelse return 0.0;
+        return -low if -low > high else high;
+    };
+
+    // The length: the square root of the sum of the squares (of a matrix, the
+    // Frobenius norm). It neither overflows nor vanishes unless the answer does.
+    Array(T, N).norm := proc(self: Self) -> T {
+        squares := self.dot(self).ok;
+        if squares > least_square(T) and squares < T.inf {
+            return math.sqrt(squares);
+        }
+        largest := self.largest();
+        if largest == 0.0 or !(largest < T.inf) {
+            return largest;
+        }
+        total: Total(T) = .{ };
+        w := Walk(1, N).new(self.shape, [self.strides]);
+        while w mut&.next() {
+            for i: in 0..w.n {
+                x := (self.data + w.at[0] + isize.from(i) * w.step[0])[0]* / largest;
+                total mut&.add(x * x);
+            }
+        }
+        return largest * math.sqrt(total.value());
+    };
+}
+
+// A sum of squares below this may have lost some that were too small to be
+// written.
+least_square := proc(T: type) -> T { return 1e-280 if T == f64 else 1e-25 };

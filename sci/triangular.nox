@@ -1,0 +1,64 @@
+// Systems whose matrix is triangular, solved in place: the second half of
+// every factorization's `solve`. (Used inside sci only.)
+
+export { solve_lower, solve_upper }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+dot_run := import("sums.nox").dot_run;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+add_product := multiply.add_product;
+
+// Up to this many unknowns are found one by one; more are split in two
+// halves, with a product of matrices between them.
+SMALL := 48;
+
+with T: type {
+    // Makes `b` the X of l · X = b. Only the items of `l` on and below the
+    // diagonal are read, and with `ones` the diagonal is taken to be 1 and not
+    // read either.
+    solve_lower := proc(a: Allocator, l: Matrix(T), ones: bool, b: Matrix(T), options: Options) -> Result(Error) {
+        n := l.shape[0];
+        if n > SMALL {
+            half := n / 2;
+            top := b.part(0, 0, half);
+            rest := b.part(0, half, n);
+            try solve_lower(a, l.slice([.{ .to = half }, .{ .to = half }]), ones, top, options);
+            try add_product(a, rest, -1.0, l.slice([.{ .from = half }, .{ .to = half }]), top, options);
+            return solve_lower(a, l.slice([.{ .from = half }, .{ .from = half }]), ones, rest, options);
+        }
+        if b.shape[1] >= 4 {
+            for i: in 0..n {
+                row := b.row(i);
+                for j: in 0..i { multiply.add_scaled(row, -l.at([i, j]), b.row(j)) }
+                if !ones {
+                    d := l.at([i, i]);
+                    row.update(proc(x:) -> { return x / d });
+                }
+            }
+        } else {
+            for c: in 0..b.shape[1] {
+                x := b.column(c);
+                for i: in 0..n {
+                    known := dot_run(l.data + isize.from(i) * l.strides[0], l.strides[1], x.data, x.strides[0], i);
+                    left := x.at([i]) - known;
+                    x.set([i], left if ones else left / l.at([i, i]));
+                }
+            }
+        }
+        return .ok;
+    };
+
+    // The same for u · X = b, `u` with its items on and above the diagonal:
+    // read from the last one back, it is a lower one.
+    solve_upper := proc(a: Allocator, u: Matrix(T), ones: bool, b: Matrix(T), options: Options) -> Result(Error) {
+        back := u.slice([.{ .step = -1 }, .{ .step = -1 }]);
+        return solve_lower(a, back, ones, b.slice([.{ .step = -1 }, .{ }]), options);
+    };
+}

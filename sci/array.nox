@@ -1,0 +1,410 @@
+// `Array(T, N)`: items of one type in N dimensions, N known at compile
+// time. A `Vector(T)` is one with a single dimension, a `Matrix(T)` one
+// with two.
+//
+//   m := try sci.Matrix(f64).from_rows(a, [[1.0, 2.0], [3.0, 4.0]]);
+//   defer m mut&.drop(a);
+//   m.set([0, 1], 5.0);
+//   println(m.row(0).sum());             // 6.0
+//   println(m.transpose().at([1, 0]));   // 5.0, without a copy
+//
+// An array is a small struct to pass by value, as a slice is: a pointer to
+// the first item, how many items there are each way (`shape`), and how far
+// apart they are in memory (`strides`, in items). Rows, columns, slices and
+// transposes are arrays too, *views* of the same items: writing to one
+// writes to the other, and nothing is copied.
+//
+// What an operation makes is new memory, from the allocator it is given,
+// and `drop` frees it. A view owns nothing (its `memory` is empty), so
+// dropping one does nothing; it is good for as long as the array it came
+// from.
+//
+// An index out of range is a bug in the program, as for a slice: a panic in
+// `debug` and `safe` builds. Shapes that don't fit each other are an error
+// that the operation returns, in every build.
+
+export { Array, Matrix, Span, Vector, item_count }
+
+std := import("std.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+mem := std.mem;
+Walk := import("walk.nox").Walk;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+
+// Items of type `T` in `N` dimensions.
+Array := proc(T: type, N: compl usize) -> type {
+    require(N >= 1 and N <= 16, "an Array has 1 to 16 dimensions");
+    return struct {
+        // the item whose indices are all 0
+        data: [*mut]T,
+        // how many items there are along each axis
+        shape: [N]usize,
+        // how far apart two neighbours are along each axis, in items
+        strides: [N]isize,
+        // what `drop` frees: empty for a view
+        memory: *mut []T = mem.empty(T),
+    };
+};
+
+// An array with one dimension.
+Vector := proc(T: type) -> type { return Array(T, 1) };
+
+// An array with two dimensions: rows, then columns.
+Matrix := proc(T: type) -> type { return Array(T, 2) };
+
+// The items `slice` keeps along one axis: `from..to by step`, as a `for`
+// reads it. All of them by default; a negative step starts at the end, so
+// `.{ .step = -1 }` is the axis reversed.
+Span := struct {
+    from: usize = 0,
+    // null: up to the end
+    to: ?usize = null,
+    // not 0
+    step: isize = 1,
+};
+
+with N: usize {
+    // How many items an array of this shape has, or null when they (or one
+    // axis alone, beside an empty one) are more than memory can hold.
+    item_count := proc(shape: [N]usize) -> ?usize {
+        spread: usize = 1;                       // as if no axis were empty
+        empty := false;
+        for n: in shape {
+            if n == 0 {
+                empty = true;
+            } else {
+                spread = usize.checked.mul(spread, n)? orelse return null;
+            }
+        }
+        if spread > usize.from(isize.max) {
+            return null;
+        }
+        return 0 if empty else spread;
+    };
+}
+
+with T: type, N: usize {
+    // ------------------------------------------------------ making one
+
+    // An array of this shape whose items are undefined.
+    Array(T, N).new := proc(a: Allocator, shape: [N]usize) -> Result(Error, Self) {
+        n := item_count(shape)? orelse return .too_large;
+        if T.size > 0 and n > usize.from(isize.max) / T.size {
+            return .too_large;
+        }
+        items := try a.alloc(T, n);
+        out := Self.over(items, shape);
+        out.memory = items;
+        return out;
+    };
+
+    // An array of this shape, every item `x`.
+    Array(T, N).full := proc(a: Allocator, shape: [N]usize, x: T) -> Result(Error, Self) {
+        out := try Self.new(a, shape);
+        for item: in out.memory { item* = x }
+        return out;
+    };
+
+    // A copy of `items`, row by row: `Matrix(f64).from(a, [2, 2], [1.0, 2.0, 3.0, 4.0]&)`.
+    // `.shape_mismatch` when there are more of them, or fewer, than the shape holds.
+    Array(T, N).from := proc(a: Allocator, shape: [N]usize, items: *[]T) -> Result(Error, Self) {
+        n := item_count(shape)? orelse return .too_large;
+        if n != items.len {
+            return .shape_mismatch;
+        }
+        out := try Self.new(a, shape);
+        mem.copy(out.memory, items);
+        return out;
+    };
+
+    // An array of this shape, each item what `f` makes of its indices:
+    // `Matrix(f64).build(a, [3, 3], proc(at:) -> { return 1.0 / f64.from(at[0] + at[1] + 1) })`.
+    Array(T, N).build := proc(a: Allocator, shape: [N]usize, f: proc(index: [N]usize) -> T) -> Result(Error, Self) {
+        out := try Self.new(a, shape);
+        index: [N]usize = [0].repeat(N);
+        for item: in out.memory {
+            item* = f(index);
+            for axis: in 0..N by -1 {
+                index[axis] += 1;
+                if index[axis] < shape[axis] { break }
+                index[axis] = 0;
+            }
+        }
+        return out;
+    };
+
+    // A view of memory of the program's own, row by row. It must hold as many
+    // items as the shape does, or more.
+    Array(T, N).over := proc(items: *mut []T, shape: [N]usize) -> Self {
+        n := item_count(shape)? orelse std.panic("sci: more items than memory can hold");
+        if n > items.len {
+            std.panic("sci: a view of more items than the slice has");
+        }
+        out: Self = .{ .data = items.ptr, .shape = shape, .strides = [0].repeat(N) };
+        step: usize = 1;
+        for axis: in 0..N by -1 {
+            out.strides[axis] = isize.from(step);
+            step *= shape[axis] if shape[axis] > 0 else 1;
+        }
+        return out;
+    };
+
+    // Frees the items; the array is undefined afterwards. Of a view, it frees
+    // nothing.
+    Array(T, N).drop := proc(this: *mut Self, a: Allocator) {
+        if this*.memory.len > 0 {
+            a.free(this*.memory);
+        }
+        this* = undefined;
+    };
+
+    // A new array with the same items, in one run, row by row.
+    Array(T, N).copy := proc(self: Self, a: Allocator) -> Result(Error, Self) {
+        out := try Self.new(a, self.shape);
+        k: usize = 0;
+        if self.run()? => items: {
+            mem.copy(out.memory, items);
+        } else {
+            self.each(proc(item:) -> {
+                out.memory[k]* = item*;
+                k += 1;
+            });
+        }
+        return out;
+    };
+
+    // --------------------------------------------------------- one item
+
+    // How many items there are.
+    Array(T, N).len := proc(self: Self) -> usize {
+        n: usize = 1;
+        for s: in self.shape { n *= s }
+        return n;
+    };
+
+    // The address of the item at `index`: `m.item([row, column])* += 1.0`.
+    Array(T, N).item := proc.inline(self: Self, index: [N]usize, location: *str = builtin.caller_location()&) -> *mut T {
+        at: isize = 0;
+        for axis: in 0..N {
+            if checked() and index[axis] >= self.shape[axis] {
+                std.panic("index out of the array's bounds", location);
+            }
+            at += isize.from(index[axis]) * self.strides[axis];
+        }
+        return (self.data + at)[0];
+    };
+
+    // The item at `index`: `m.at([row, column])`.
+    Array(T, N).at := proc.inline(self: Self, index: [N]usize, location: *str = builtin.caller_location()&) -> T {
+        return self.item(index, location)*;
+    };
+
+    // Changes the item at `index`.
+    Array(T, N).set := proc.inline(self: Self, index: [N]usize, x: T, location: *str = builtin.caller_location()&) {
+        self.item(index, location)* = x;
+    };
+
+    // ----------------------------------------------------------- views
+
+    // The same items without the axis `axis`, at `i` along it: a row of a
+    // matrix is `m.pick(0, i)`, one of its columns `m.pick(1, i)`.
+    Array(T, N).pick := proc(self: Self, axis: usize, i: usize, location: *str = builtin.caller_location()&) -> Array(T, N - 1) {
+        require(N >= 2, "'pick' is for arrays of two dimensions or more: an item of a vector is 'v.at([i])'");
+        if checked() and (axis >= N or i >= self.shape[axis]) {
+            std.panic("index out of the array's bounds", location);
+        }
+        out: Array(T, N - 1) = .{ .data = self.data + isize.from(i) * self.strides[axis], .shape = [0].repeat(N - 1), .strides = [0].repeat(N - 1) };
+        k: usize = 0;
+        for d: in 0..N {
+            if d != axis {
+                out.shape[k] = self.shape[d];
+                out.strides[k] = self.strides[d];
+                k += 1;
+            }
+        }
+        return out;
+    };
+
+    // A part of the array, one `Span` for each axis:
+    // `m.slice([.{ .from = 1, .to = 3 }, .{ }])` is rows 1 and 2, whole.
+    Array(T, N).slice := proc(self: Self, spans: [N]Span, location: *str = builtin.caller_location()&) -> Self {
+        out := self.view();
+        for axis: in 0..N {
+            s := spans[axis];
+            to := s.to? orelse self.shape[axis];
+            if checked() and (s.from > to or to > self.shape[axis] or s.step == 0 or s.step == isize.min) {
+                std.panic("slice out of the array's bounds", location);
+            }
+            count := to - s.from;
+            stride := usize.from(s.step if s.step > 0 else -s.step);
+            out.shape[axis] = (count - 1) / stride + 1 if count > 0 else 0;
+            out.strides[axis] = self.strides[axis] * s.step;
+            if count > 0 {
+                first := s.from if s.step > 0 else to - 1;
+                out.data += isize.from(first) * self.strides[axis];
+            }
+        }
+        return out;
+    };
+
+    // The items `from..to` along one axis, everything along the others.
+    Array(T, N).part := proc(self: Self, axis: usize, from: usize, to: usize, location: *str = builtin.caller_location()&) -> Self {
+        spans: [N]Span = [Span{ }].repeat(N);
+        if checked() and axis >= N {
+            std.panic("the array has no such axis", location);
+        }
+        spans[axis] = .{ .from = from, .to = to };
+        return self.slice(spans, location);
+    };
+
+    // The array itself, owning nothing.
+    Array(T, N).view := proc(self: Self) -> Self {
+        return .{ .data = self.data, .shape = self.shape, .strides = self.strides };
+    };
+
+    // The axes in the opposite order: rows become columns.
+    Array(T, N).transpose := proc(self: Self) -> Self {
+        out := self.view();
+        for axis: in 0..N {
+            out.shape[axis] = self.shape[N - 1 - axis];
+            out.strides[axis] = self.strides[N - 1 - axis];
+        }
+        return out;
+    };
+
+    // The axes in the order `axes` gives: `[1, 0]` transposes a matrix.
+    // Each must be there once.
+    Array(T, N).reorder := proc(self: Self, axes: [N]usize, location: *str = builtin.caller_location()&) -> Self {
+        out := self.view();
+        seen: [N]bool = [false].repeat(N);
+        for from: in axes, axis: in 0.. {
+            if checked() and (from >= N or seen[from]) {
+                std.panic("each axis must be named once", location);
+            }
+            seen[from] = true;
+            out.shape[axis] = self.shape[from];
+            out.strides[axis] = self.strides[from];
+        }
+        return out;
+    };
+
+    // Repeated to fill a larger shape, without a copy: the axes are matched
+    // from the last one, and an axis of one item (or one that isn't there)
+    // stands for any number. Every repeat is the same item in memory, so
+    // the result is only for reading.
+    Array(T, N).broadcast := proc(self: Self, M: compl usize, shape: [M]usize) -> Result(Error, Array(T, M)) {
+        require(M >= N, "'broadcast' never takes dimensions away");
+        out: Array(T, M) = .{ .data = self.data, .shape = shape, .strides = [0].repeat(M) };
+        for axis: in 0..N {
+            to := axis + (M - N);
+            if self.shape[axis] == shape[to] {
+                out.strides[to] = self.strides[axis];
+            } else if self.shape[axis] != 1 {
+                return .shape_mismatch;
+            }
+        }
+        return out;
+    };
+
+    // The same items, read row by row, in another shape, without a copy.
+    // `.not_contiguous` when that needs one: `(try x.copy(a)).reshape(...)`.
+    Array(T, N).reshape := proc(self: Self, M: compl usize, shape: [M]usize) -> Result(Error, Array(T, M)) {
+        n := item_count(shape)? orelse return .too_large;
+        if n != self.len() {
+            return .shape_mismatch;
+        }
+        items := self.run()? orelse return .not_contiguous;
+        return Array(T, M).over(items, shape);
+    };
+
+    // The items as a slice, when they are in one run in memory, row by row.
+    Array(T, N).run := proc(self: Self) -> ?*mut []T {
+        n: usize = 1;
+        for axis: in 0..N by -1 {
+            if self.shape[axis] == 0 {
+                return self.data[0..0];
+            }
+        }
+        for axis: in 0..N by -1 {
+            if self.shape[axis] != 1 {
+                if self.strides[axis] != isize.from(n) {
+                    return null;
+                }
+                n *= self.shape[axis];
+            }
+        }
+        return self.data[0..n];
+    };
+
+    // Calls `f` with the address of every item, row by row.
+    Array(T, N).each := proc(self: Self, f: proc(item: *mut T)) {
+        w := Walk(1, N).in_order(self.shape, [self.strides]);
+        while w mut&.next() {
+            from := self.data + w.at[0];
+            for i: in 0..w.n { f((from + isize.from(i) * w.step[0])[0]) }
+        }
+    };
+}
+
+with T: type {
+    require(T.is.float(), "'evenly' makes floats");
+
+    // `n` numbers evenly spaced, `from` the first and `to` the last.
+    Array(T, 1).evenly := proc(a: Allocator, from: T, to: T, n: usize) -> Result(Error, Self) {
+        out := try Self.new(a, [n]);
+        for x: in out.memory, i: in 0.. {
+            t := T.from(i) / T.from(n - 1) if n > 1 else 0.0;
+            x* = to if n > 1 and i == n - 1 else from + (to - from) * t;
+        }
+        return out;
+    };
+}
+
+with T: type {
+    // ------------------------------------------------------- matrices
+
+    // The square matrix that changes nothing: 1 on the diagonal, 0 elsewhere.
+    Array(T, 2).identity := proc(a: Allocator, n: usize) -> Result(Error, Self) {
+        out := try Self.full(a, [n, n], 0);
+        for i: in 0..n { out.set([i, i], 1) }
+        return out;
+    };
+
+    // Row `i` of a matrix, a view.
+    Array(T, 2).row := proc(self: Self, i: usize, location: *str = builtin.caller_location()&) -> Array(T, 1) {
+        return self.pick(0, i, location);
+    };
+
+    // Column `j` of a matrix, a view.
+    Array(T, 2).column := proc(self: Self, j: usize, location: *str = builtin.caller_location()&) -> Array(T, 1) {
+        return self.pick(1, j, location);
+    };
+
+    // The items whose row and column have the same number, a view.
+    Array(T, 2).diagonal := proc(self: Self) -> Array(T, 1) {
+        n := self.shape[0] if self.shape[0] < self.shape[1] else self.shape[1];
+        return .{ .data = self.data, .shape = [n], .strides = [self.strides[0] + self.strides[1]] };
+    };
+}
+
+with T: type, C: usize {
+    // A matrix from its rows, as they are on paper:
+    // `Matrix(f64).from_rows(a, [[1.0, 2.0], [3.0, 4.0]]&)`.
+    Array(T, 2).from_rows := proc(a: Allocator, rows: *[][C]T) -> Result(Error, Self) {
+        out := try Self.new(a, [rows.len, C]);
+        for row: in rows, i: in 0.. {
+            out.memory[i * C..(i + 1) * C] = row;
+        }
+        return out;
+    };
+}
+
+// Whether indices are checked (`debug` and `safe` builds), as those of
+// slices are.
+checked := proc.inline() -> bool {
+    return builtin.mode == .debug or builtin.mode == .safe;
+};

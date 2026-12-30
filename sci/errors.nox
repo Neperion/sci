@@ -1,0 +1,32 @@
+// What can go wrong in sci. Every procedure that can fail returns this
+// one union (reading a file has its own, `npy.Error`).
+
+export { Error }
+
+// Why an operation could not be done.
+Error := union {
+    out_of_memory:,
+    too_large:,                  // more items than memory can hold
+    shape_mismatch:,             // the shapes don't fit each other
+    empty:,                      // there are no items to answer from
+    not_square:,                 // the operation is for square matrices
+    not_contiguous:,             // a reshape of a view whose items aren't in one run
+    overlap:,                    // the result would be written over what is still read
+    singular:,                   // no solution, or more than one
+    not_positive_definite:,      // no Cholesky factor
+};
+
+// What the error means, in a few words: `e.describe()`.
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .too_large do { return "more items than memory can hold"& }
+        .shape_mismatch do { return "the shapes don't fit each other"& }
+        .empty do { return "there are no items"& }
+        .not_square do { return "the matrix isn't square"& }
+        .not_contiguous do { return "the view's items aren't in one run: copy it first"& }
+        .overlap do { return "the result shares memory with what is read"& }
+        .singular do { return "the matrix is singular"& }
+        .not_positive_definite do { return "the matrix isn't positive definite"& }
+    }
+};
