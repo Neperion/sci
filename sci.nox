@@ -6,7 +6,6 @@
 export {
     Array,
     Cholesky,
-    Complex,
     Convolution,
     Error,
     Fourier,
@@ -39,10 +38,10 @@ Part := import("sci/convolve.nox").Part;
 Options := import("sci/multiply.nox").Options;
 Error := import("sci/errors.nox").Error;
 npy := import("sci/npy.nox");
-Complex := import("sci/complex.nox").Complex;
 Fourier := import("sci/fourier_one.nox").Fourier;
 
 // what these files declare is methods of `Array`
+import("sci/complex.nox");
 import("sci/convolve.nox");
 import("sci/covariance.nox");
 import("sci/fourier.nox");

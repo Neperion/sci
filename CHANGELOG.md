@@ -14,7 +14,8 @@
 - Variance, standard deviation, median and quantiles, of all numbers or along an axis.
 - Covariance and correlation of two rows of numbers and of all columns of a matrix.
 - Histograms, sorted numbers and the order that sorts them, running sums, differences.
-- Complex numbers, and arrays of them as text.
+- The real and the imaginary parts of an array of complex numbers
+  (`std.math.Complex`), without a copy, and such arrays as text.
 - NumPy's `.npy` files, read and written.
 - `cholesky` says `.not_symmetric` when the two halves of the matrix differ.
 - QR of f32 matrices whose columns are almost the same: columns that rounding

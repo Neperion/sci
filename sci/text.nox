@@ -12,7 +12,7 @@ export { }
 std := import("std.nox");
 array := import("array.nox");
 builtin := import("builtin");
-Complex := import("complex.nox").Complex;
+Complex := std.math.Complex;
 Array := array.Array;
 Format := builtin.Format;
 Formatter := std.Formatter;

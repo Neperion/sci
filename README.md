@@ -80,7 +80,7 @@ with the program above as `program.nox`.
 | see what goes together | `m.correlation(a)`, `m.covariance(a)` for all columns of a table, `x.correlation(y)` for two | [measurements](examples/measurements.nox) |
 | sort, and pick by place | `x.sorted(a)`, `x.order(a)`, `m.take(a, 0, places)` | [measurements](examples/measurements.nox) |
 | sum up as it grows, take differences | `x.running_sum(a, 0)`, `x.differences(a, 0)` | [measurements](examples/measurements.nox) |
-| compute with complex numbers | `sci.Complex(f64)`, and of an array of them `z.real()`, `z.imaginary()`, without a copy | [tones](examples/tones.nox) |
+| compute with complex numbers | `std.math.Complex(f64)`, and of an array of them `z.real()`, `z.imaginary()`, without a copy | [tones](examples/tones.nox) |
 | share arrays with Python | `npy.load`, `npy.save` | [numpy_files](examples/numpy_files.nox) |
 
 Every operation that makes an array has a twin that writes to one that exists:
