@@ -85,9 +85,9 @@ Build programs that compute with `-O fast`.
 
 | | |
 |---|---|
-| Linux, x86-64 | tested |
-| Linux, 64-bit Arm | tested in QEMU |
-| Windows, macOS | built, not tested yet |
+| Linux, x86-64 and 64-bit Arm | tested with every change |
+| Windows, x86-64 | tested with every change |
+| macOS, Apple's processors | tested with every change |
 
 ## What isn't there yet
 
