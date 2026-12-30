@@ -11,7 +11,8 @@
 - Fourier transforms of complex and of real numbers, of any length and along any axis,
   their frequencies, and `sci.Fourier` for one block after the other.
 - Convolution and correlation in any number of dimensions.
-- Complex numbers, and arrays of them as text.
+- The real and the imaginary parts of an array of complex numbers
+  (`std.math.Complex`), without a copy, and such arrays as text.
 - NumPy's `.npy` files, read and written.
 - `cholesky` says `.not_symmetric` when the two halves of the matrix differ.
 - QR of f32 matrices whose columns are almost the same: columns that rounding

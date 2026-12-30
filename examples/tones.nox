@@ -6,7 +6,7 @@
 std := import("std.nox");
 using std.prelude;
 sci := import("../sci.nox");
-Complex := sci.Complex;
+Complex := std.math.Complex;
 Vector := sci.Vector;
 math := std.math;
 

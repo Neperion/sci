@@ -76,7 +76,7 @@ with the program above as `program.nox`.
 | find the frequencies of a signal, or of a picture | `x.rfft(a)` and back with `irfft(a, n)`, `z.fft(a)` and `ifft` for complex numbers, `fft_axis` along one axis, `rfft_frequencies` | [tones](examples/tones.nox) |
 | the same for sound as it comes in | `sci.Fourier(f32).new(a, 1024)`, then its `rfft` for each block, without new memory | [tones](examples/tones.nox) |
 | smooth, sharpen, look for a pattern | `x.convolve(a, weights)`, `x.correlate(a, weights)` | [tones](examples/tones.nox) |
-| compute with complex numbers | `sci.Complex(f64)`, and of an array of them `z.real()`, `z.imaginary()`, without a copy | [tones](examples/tones.nox) |
+| compute with complex numbers | `std.math.Complex(f64)`, and of an array of them `z.real()`, `z.imaginary()`, without a copy | [tones](examples/tones.nox) |
 | share arrays with Python | `npy.load`, `npy.save` | [numpy_files](examples/numpy_files.nox) |
 
 Every operation that makes an array has a twin that writes to one that exists:
