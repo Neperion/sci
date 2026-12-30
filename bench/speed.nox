@@ -176,7 +176,7 @@ run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
         return .ok;
     });
     for n: usize in [1000, 1024, 1009, 1 << 20] {
-        x := try sci.Vector(f64).build(a, [n], proc(_at:) -> { return g.float(f64) });
+        x := try sci.Vector(f64).build(a, [n], proc(_at:) -> { return random.float(f64) });
         defer x mut&.drop(a);
         z := try x.to_complex(a);
         defer z mut&.drop(a);
@@ -211,7 +211,7 @@ run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
         y mut&.drop(a);
         return .ok;
     });
-    signal := try sci.Vector(f64).build(a, [100000], proc(_at:) -> { return g.float(f64) });
+    signal := try sci.Vector(f64).build(a, [100000], proc(_at:) -> { return random.float(f64) });
     defer signal mut&.drop(a);
     for count: usize in [31, 1000] {
         weights := signal.slice([.{ .to = count }]);
