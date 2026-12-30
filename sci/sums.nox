@@ -20,11 +20,13 @@ Vec := builtin.Vec;
 Allocator := std.mem.Allocator;
 Array := array.Array;
 Walk := import("walk.nox").Walk;
+runs := import("runs.nox");
+AT_ONCE := runs.AT_ONCE;
 Result := std.Result;
 Error := errors.Error;
 
-LANES := 8;
-BLOCK := 128;
+// Up to this many items are added up without halving.
+BLOCK := 256;
 
 // Whether `Vec` takes this type.
 in_vectors := proc(T: type) -> bool {
@@ -43,6 +45,7 @@ Sum := proc(T: type) -> type {
 with T: type {
     // The sum of `n` items `step` apart.
     sum_run := proc(p: [*]T, step: isize, n: usize) -> Sum(T) {
+        L := AT_ONCE / T.size;
         if T.is.integer() {
             total: Sum(T) = 0;
             if step == 1 {
@@ -53,26 +56,27 @@ with T: type {
             return total;
         }
         if n > BLOCK {
-            half := n / 2 / LANES * LANES;
+            half := n / 2 / L * L;
             return sum_run(p, step, half) + sum_run(p + isize.from(half) * step, step, n - half);
         }
-        lanes: [LANES]T = [0].repeat(LANES);
-        whole := n / LANES * LANES;
+        lanes: [L]T = [0].repeat(L);
+        whole := n / L * L;
         if step == 1 and in_vectors(T) {
-            acc := Vec(LANES, T).splat(0);
-            for at: in 0..whole by LANES { acc += Vec(LANES, T).from(p[at..at + LANES]) }
-            lanes = ([LANES]T).from(acc);
+            acc := Vec(L, T).splat(0);
+            for at: in 0..whole by L { acc += Vec(L, T).from(p[at..at + L]) }
+            lanes = ([L]T).from(acc);
         } else {
-            for at: in 0..whole by LANES {
-                for k: in 0..LANES { lanes[k] += (p + isize.from(at + k) * step)[0]* }
+            for at: in 0..whole by L {
+                for k: in 0..L { lanes[k] += (p + isize.from(at + k) * step)[0]* }
             }
         }
         for at: in whole..n { lanes[at - whole] += (p + isize.from(at) * step)[0]* }
-        return lanes[0] + lanes[1] + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5] + (lanes[6] + lanes[7]));
+        return together(lanes);
     };
 
     // The sum of the products of `n` pairs of items.
     dot_run := proc(p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> Sum(T) {
+        L := AT_ONCE / T.size;
         if T.is.integer() {
             total: Sum(T) = 0;
             for i: in 0..n {
@@ -82,25 +86,29 @@ with T: type {
             return total;
         }
         if n > BLOCK {
-            half := n / 2 / LANES * LANES;
+            half := n / 2 / L * L;
             far := isize.from(half);
             return dot_run(p, p_step, q, q_step, half) + dot_run(p + far * p_step, p_step, q + far * q_step, q_step, n - half);
         }
-        if p_step == -1 and q_step == -1 and n > 0 {
+        if n < L {
+            total: T = 0;
+            for i: in 0..n {
+                at := isize.from(i);
+                total += (p + at * p_step)[0]* * (q + at * q_step)[0]*;
+            }
+            return total;
+        }
+        if p_step == -1 and q_step == -1 {
             back := isize.from(n - 1);
             return dot_run(p - back, 1, q - back, 1, n);
         }
-        lanes: [LANES]T = [0].repeat(LANES);
-        whole := n / LANES * LANES;
-        if p_step == 1 and q_step == 1 and in_vectors(T) {
-            acc := Vec(LANES, T).splat(0);
-            for at: in 0..whole by LANES {
-                acc += Vec(LANES, T).from(p[at..at + LANES]) * Vec(LANES, T).from(q[at..at + LANES]);
-            }
-            lanes = ([LANES]T).from(acc);
+        whole := n / L * L;
+        lanes: [L]T = [0].repeat(L);
+        if p_step == 1 and q_step == 1 {
+            lanes = runs.dot_lanes(p[0..whole], q[0..whole]);
         } else {
-            for at: in 0..whole by LANES {
-                for k: in 0..LANES {
+            for at: in 0..whole by L {
+                for k: in 0..L {
                     i := isize.from(at + k);
                     lanes[k] += (p + i * p_step)[0]* * (q + i * q_step)[0]*;
                 }
@@ -110,7 +118,20 @@ with T: type {
             i := isize.from(at);
             lanes[at - whole] += (p + i * p_step)[0]* * (q + i * q_step)[0]*;
         }
-        return lanes[0] + lanes[1] + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5] + (lanes[6] + lanes[7]));
+        return together(lanes);
+    };
+}
+
+with T: type, K: usize {
+    // The sum of a few sums, in halves too.
+    together := proc(lanes: [K]T) -> T {
+        sums := lanes;
+        left := K;
+        while left > 1 {
+            left /= 2;
+            for k: in 0..left { sums[k] += sums[left + k] }
+        }
+        return sums[0];
     };
 }
 
@@ -185,12 +206,18 @@ with T: type, N: usize {
     // The smallest item, null when there are none. A NaN anywhere is the
     // answer.
     Array(T, N).min := proc(self: Self) -> ?T {
+        if self.run()? => items: {
+            return null if items.len == 0 else runs.smallest_run(items);
+        }
         return self.fold(proc(best:, x:) -> { return x if x < best or x != x else best });
     };
 
     // The largest item, null when there are none. A NaN anywhere is the
     // answer.
     Array(T, N).max := proc(self: Self) -> ?T {
+        if self.run()? => items: {
+            return null if items.len == 0 else runs.largest_run(items);
+        }
         return self.fold(proc(best:, x:) -> { return x if x > best or x != x else best });
     };
 

@@ -1,0 +1,51 @@
+# The same as speed.nox with Julia: julia -t 1 bench/speed.jl [threads of BLAS]
+using LinearAlgebra, Random, Printf
+
+BLAS.set_num_threads(isempty(ARGS) ? 1 : parse(Int, ARGS[1]))
+
+function timed(f, name)
+    f()
+    best, began, runs = Inf, time_ns(), 0
+    while runs < 5 || time_ns() - began < 250_000_000
+        start = time_ns()
+        f()
+        best = min(best, time_ns() - start)
+        runs += 1
+    end
+    @printf("%-28s%10.4f\n", name, best / 1e6)
+end
+
+function main()
+    Random.seed!(1)
+    m = rand(1000, 1000)
+    n, o = 1.0 .- m, m .* 0.5
+    out = similar(m)
+    timed(() -> out .= m .+ 2.0 .* n .- o, "a + 2b - c")
+    timed(() -> out .= m .+ n, "a + b")
+    timed(() -> out .= m .+ transpose(n), "a + b, b turned")
+    timed(() -> sum(m), "sum")
+    # (columns are what lies side by side here, rows in the others)
+    timed(() -> sum(m, dims = 2), "sum of each column")
+    timed(() -> sum(m, dims = 1), "sum of each row")
+    timed(() -> maximum(m), "largest")
+    timed(() -> dot(m, n), "dot")
+    timed(() -> norm(m), "norm")
+    v = m[:, 1]
+    w = similar(v)
+    timed(() -> mul!(w, m, v), "matrix by vector")
+    println()
+    small, m32 = m[1:100, 1:100], Float32.(m)
+    small_out, out32 = similar(small), similar(m32)
+    p = Symmetric(m * m' + 1000.0 * I)
+    tall = m[:, 1:100]
+    timed(() -> mul!(small_out, small, small), "matrix by matrix, 100")
+    timed(() -> mul!(out, m, m), "matrix by matrix")
+    timed(() -> mul!(out32, m32, m32), "matrix by matrix, f32")
+    timed(() -> m \ v, "solve")
+    timed(() -> inv(m), "inverse")
+    timed(() -> cholesky(p), "Cholesky")
+    timed(() -> qr(m), "QR")
+    timed(() -> tall \ v, "least squares, 1000 by 100")
+end
+
+main()

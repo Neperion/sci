@@ -18,6 +18,7 @@ array := import("array.nox");
 errors := import("errors.nox");
 going := import("walk.nox");
 kernels := import("kernels.nox");
+runs := import("runs.nox");
 dot_run := import("sums.nox").dot_run;
 jobs := std.jobs;
 require := builtin.require;
@@ -29,11 +30,16 @@ Result := std.Result;
 Error := errors.Error;
 Kernel := kernels.Kernel;
 
-// How the larger operations are done. Their results are the same whatever is
-// chosen here.
+// How the larger operations are done.
 Options := struct {
-    // the threads to work on; none: the calling thread alone
+    // the threads to work on; none: the calling thread alone. The result is the
+    // same, to the last bit, with any number of them.
     pool: ?*mut jobs.Pool = null,
+    // Newer processors multiply and add in one step, which rounds once where
+    // others round twice: the last digits of a result depend on the processor.
+    // With this they are the same on all of them, and take two to four times as
+    // long.
+    same_everywhere: bool = false,
 };
 
 // How much is copied at a time: strips of `DEPTH` items, whose two sides stay
@@ -107,10 +113,10 @@ with T: type {
     add_scaled := proc(out: Array(T, 1), k: T, v: Array(T, 1)) {
         n := out.shape[0];
         if out.strides[0] == 1 and v.strides[0] == 1 {
-            for y: in out.data[0..n], x: in v.data[0..n] { y* += k * x* }
+            runs.add_scaled_run(out.data[0..n], k, v.data[0..n]);
         } else if out.strides[0] == -1 and v.strides[0] == -1 and n > 0 {
             back := isize.from(n - 1);
-            for y: in (out.data - back)[0..n], x: in (v.data - back)[0..n] { y* += k * x* }
+            runs.add_scaled_run((out.data - back)[0..n], k, (v.data - back)[0..n]);
         } else {
             for i: in 0..n { out.item([i])* += k * v.at([i]) }
         }
@@ -142,9 +148,9 @@ with T: type {
 
         // (as numbers: the product may be more than a `usize` can hold)
         pool := options.pool if f64.from(rows) * f64.from(columns) * f64.from(depth) >= SHARED else null;
-        kernel := kernels.best(T);
+        kernel := kernels.best(T, options.same_everywhere);
         high := kernel.rows;
-        wide := kernel.columns;
+        wide := kernel.registers * kernel.lane;
         most_columns := math.min(columns, COLUMNS / wide * wide);
         block := ROWS / high * high;
         if pool? => on: {
@@ -212,19 +218,25 @@ Work := proc(T: type) -> type {
 };
 
 with T: type {
+    // How many columns the kernel does of `left`: as many registers as it can,
+    // or as many as that takes.
+    width := proc(kernel: Kernel(T), left: usize) -> usize {
+        return math.min(parts(left, kernel.lane), kernel.registers) * kernel.lane;
+    };
+
     // Packs the strips `from..to` of `y`.
     pack_strips := proc(from: usize, to: usize, work: Work(T)) {
-        wide := work.kernel.columns;
         depth := work.y.shape[1];
         for strip: in from..to {
-            pack(work.packed_y[strip * wide * depth..][0..wide * depth], work.y, strip * wide, wide);
+            left := strip * work.kernel.registers * work.kernel.lane;
+            wide := width(work.kernel, work.y.shape[0] - left);
+            pack(work.packed_y[left * depth..][0..wide * depth], work.y, left, wide);
         }
     };
 
     // Multiplies the blocks `from..to` of the rows of `x` by all of `y`.
     multiply_blocks := proc(from: usize, to: usize, work: Work(T)) {
         high := work.kernel.rows;
-        wide := work.kernel.columns;
         rows := work.out.shape[0];
         columns := work.out.shape[1];
         depth := work.x.shape[1];
@@ -234,27 +246,36 @@ with T: type {
             count := math.min(work.block, rows - top);
             packed := work.packed_x[block * work.room..];
             for tile: in 0..parts(count, high) { pack(packed[tile * high * depth..][0..high * depth], work.x, top + tile * high, high) }
-            for strip_at: in 0..parts(columns, wide) {
-                j := strip_at * wide;
+            j: usize = 0;
+            while j < columns {
+                wide := width(work.kernel, columns - j);
+                run := work.kernel.run[wide / work.kernel.lane - 1];
                 strip := work.packed_y[j * depth..].ptr;
+                n := math.min(wide, columns - j);
                 for tile_at: in 0..parts(count, high) {
                     i := tile_at * high;
-                    to_here := work.out.data + isize.from(top + i) * step[0] + isize.from(j) * step[1];
                     m := math.min(high, count - i);
-                    n := math.min(wide, columns - j);
+                    from := packed[i * depth..].ptr;
+                    to_here := work.out.data + isize.from(top + i) * step[0] + isize.from(j) * step[1];
                     if m == high and n == wide and step[1] == 1 {
-                        work.kernel.run*(depth, work.k, packed[i * depth..].ptr, strip, to_here, step[0]);
-                    } else {
-                        // a tile that sticks out, or whose items aren't side by side
-                        tile: [kernels.LARGEST]T = [0].repeat(kernels.LARGEST);
-                        work.kernel.run*(depth, work.k, packed[i * depth..].ptr, strip, tile mut&[..].ptr, isize.from(wide));
-                        for r: in 0..m {
-                            for c: in 0..n {
-                                (to_here + isize.from(r) * step[0] + isize.from(c) * step[1])[0]* += tile[r * wide + c];
-                            }
+                        run*(depth, work.k, from, strip, to_here, step[0]);
+                        continue;
+                    }
+                    // a tile that sticks out, or whose items aren't side by side
+                    tile: [kernels.LARGEST]T = undefined;
+                    for item: in tile mut&[..high * wide] { item* = 0.0 }
+                    run*(depth, work.k, from, strip, tile mut&[..].ptr, isize.from(wide));
+                    for r: in 0..m {
+                        row := to_here + isize.from(r) * step[0];
+                        made := tile[r * wide..][0..n];
+                        if step[1] == 1 {
+                            for item: in row[0..n], x: in made { item* += x* }
+                        } else {
+                            for x: in made, c: in 0.. { (row + isize.from(c) * step[1])[0]* += x* }
                         }
                     }
                 }
+                j += wide;
             }
         }
     };
@@ -263,12 +284,21 @@ with T: type {
     // for the rows it doesn't have.
     pack := proc(to: *mut []T, m: Matrix(T), top: usize, high: usize) {
         there := math.min(high, m.shape[0] - top);
+        columns := m.shape[1];
+        from := m.data + isize.from(top) * m.strides[0];
+        if m.strides[0] == 1 and there == high {
+            // the items of a column are side by side
+            for c: in 0..columns {
+                for item: in to[c * high..][0..high], x: in (from + isize.from(c) * m.strides[1])[0..high] { item* = x* }
+            }
+            return;
+        }
         for r: in 0..there {
-            from := m.data + isize.from(top + r) * m.strides[0];
-            for c: in 0..m.shape[1] { to[c * high + r]* = (from + isize.from(c) * m.strides[1])[0]* }
+            row := from + isize.from(r) * m.strides[0];
+            for c: in 0..columns { to[c * high + r]* = (row + isize.from(c) * m.strides[1])[0]* }
         }
         for r: in there..high {
-            for c: in 0..m.shape[1] { to[c * high + r]* = 0.0 }
+            for c: in 0..columns { to[c * high + r]* = 0.0 }
         }
     };
 }

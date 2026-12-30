@@ -1,39 +1,114 @@
 // The innermost loop of a product of matrices: a few rows of one, packed side
 // by side, times a few columns of the other, packed the same way.
+//
+// There is one for every processor, and faster ones for those that have wider
+// registers: the program asks the processor which it is (`std.cpu`), so the
+// same program is fast on a new one and still runs on an old one.
 
 export { Kernel, LARGEST, best }
 
+std := import("std.nox");
 builtin := import("builtin");
 Vec := builtin.Vec;
 
-// One way to do it. `rows` and `columns` are what it does at once.
+// One way to do it, for some rows and up to three registers of columns.
 Kernel := proc(T: type) -> type {
     return struct {
         rows: usize,
-        columns: usize,
-        // Adds k * (x · y) to the rows by columns at `out`, whose rows are
-        // `row_step` items apart: `x` holds `depth` times `rows` items, `y`
-        // `depth` times `columns`.
-        run: *proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize),
+        // how many columns one register holds, and the most registers of them
+        lane: usize,
+        registers: usize,
+        // For one register of columns, for two and for three: adds k * (x · y)
+        // to the rows by columns at `out`, whose rows are `row_step` items
+        // apart. `x` holds `depth` times `rows` items, `y` `depth` times as
+        // many as there are columns.
+        run: [3]*Run(T),
     };
 };
 
-// The most items any kernel does at once.
-LARGEST := 32;
-
-// The fastest kernel for this processor.
-best := proc(T: type) -> Kernel(T) {
-    run: *proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize) = plain&;
-    return .{ .rows = 4, .columns = 2 * lanes(T), .run = run };
+Run := proc(T: type) -> type {
+    return proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize);
 };
 
-// How many items the 16-byte registers that every processor has hold.
-lanes := proc(T: type) -> usize { return 16 / T.size };
+// The most items any kernel does at once.
+LARGEST := 8 * 48;
 
-with T: type {
-    // 4 rows by 2 registers of columns: eight sums, two registers of `y` and one
-    // of `x`, of the sixteen registers there are.
-    plain := proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize) {
+// The fastest kernel for this processor, or with `same_everywhere` the one that
+// every processor runs.
+best := proc(T: type, same_everywhere: bool) -> Kernel(T) {
+    if builtin.target.arch == .x86_64 {
+        if !same_everywhere and std.cpu.has(.avx512f) {
+            return .{ .rows = 8, .lane = 64 / T.size, .registers = 3, .run = [avx512(T, 1), avx512(T, 2), avx512(T, 3)] };
+        }
+        if !same_everywhere and std.cpu.has(.avx2) and std.cpu.has(.fma) {
+            return .{ .rows = 4, .lane = 32 / T.size, .registers = 3, .run = [avx2(T, 1), avx2(T, 2), avx2(T, 3)] };
+        }
+    }
+    return .{ .rows = 4, .lane = lanes(T), .registers = 2, .run = [plain(T, 1), plain(T, 2), plain(T, 2)] };
+};
+
+// 8 rows by W registers of 64 bytes, at most 3: 24 sums, 3 registers of `y`
+// and those `x` is spread out in, of the 32 there are.
+avx512 := proc(T: type, W: compl usize) -> *Run(T) {
+    return proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize) {
+        // how the instructions' names end for this T: for a whole register, and
+        // for one item
+        P := "ps" if T == f32 else "pd";
+        S := "ss" if T == f32 else "sd";
+        B := T.size;
+        CLEAR_1 := "vpxorq %zmm8, %zmm8, %zmm8\nvpxorq %zmm9, %zmm9, %zmm9\nvpxorq %zmm10, %zmm10, %zmm10\nvpxorq %zmm11, %zmm11, %zmm11\nvpxorq %zmm12, %zmm12, %zmm12\nvpxorq %zmm13, %zmm13, %zmm13\nvpxorq %zmm14, %zmm14, %zmm14\nvpxorq %zmm15, %zmm15, %zmm15\n";
+        CLEAR_2 := "vpxorq %zmm16, %zmm16, %zmm16\nvpxorq %zmm17, %zmm17, %zmm17\nvpxorq %zmm18, %zmm18, %zmm18\nvpxorq %zmm19, %zmm19, %zmm19\nvpxorq %zmm20, %zmm20, %zmm20\nvpxorq %zmm21, %zmm21, %zmm21\nvpxorq %zmm22, %zmm22, %zmm22\nvpxorq %zmm23, %zmm23, %zmm23\n";
+        CLEAR_3 := "vpxorq %zmm24, %zmm24, %zmm24\nvpxorq %zmm25, %zmm25, %zmm25\nvpxorq %zmm26, %zmm26, %zmm26\nvpxorq %zmm27, %zmm27, %zmm27\nvpxorq %zmm28, %zmm28, %zmm28\nvpxorq %zmm29, %zmm29, %zmm29\nvpxorq %zmm30, %zmm30, %zmm30\nvpxorq %zmm31, %zmm31, %zmm31\n";
+        LOAD := f"vmovu{P} (%[y]), %zmm0\nprefetcht0 {W * 256}(%[y])\n".cat(f"vmovu{P} 64(%[y]), %zmm1\nprefetcht0 {W * 256 + 64}(%[y])\n" if W >= 2 else "").cat(f"vmovu{P} 128(%[y]), %zmm2\nprefetcht0 {W * 256 + 128}(%[y])\n" if W == 3 else "");
+        ROW_0 := f"vbroadcast{S} (%[x]), %zmm3\nvfmadd231{P} %zmm0, %zmm3, %zmm8\n".cat(f"vfmadd231{P} %zmm1, %zmm3, %zmm9\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm3, %zmm10\n" if W == 3 else "");
+        ROW_1 := f"vbroadcast{S} {B}(%[x]), %zmm4\nvfmadd231{P} %zmm0, %zmm4, %zmm11\n".cat(f"vfmadd231{P} %zmm1, %zmm4, %zmm12\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm4, %zmm13\n" if W == 3 else "");
+        ROW_2 := f"vbroadcast{S} {2 * B}(%[x]), %zmm5\nvfmadd231{P} %zmm0, %zmm5, %zmm14\n".cat(f"vfmadd231{P} %zmm1, %zmm5, %zmm15\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm5, %zmm16\n" if W == 3 else "");
+        ROW_3 := f"vbroadcast{S} {3 * B}(%[x]), %zmm6\nvfmadd231{P} %zmm0, %zmm6, %zmm17\n".cat(f"vfmadd231{P} %zmm1, %zmm6, %zmm18\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm6, %zmm19\n" if W == 3 else "");
+        ROW_4 := f"vbroadcast{S} {4 * B}(%[x]), %zmm3\nvfmadd231{P} %zmm0, %zmm3, %zmm20\n".cat(f"vfmadd231{P} %zmm1, %zmm3, %zmm21\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm3, %zmm22\n" if W == 3 else "");
+        ROW_5 := f"vbroadcast{S} {5 * B}(%[x]), %zmm4\nvfmadd231{P} %zmm0, %zmm4, %zmm23\n".cat(f"vfmadd231{P} %zmm1, %zmm4, %zmm24\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm4, %zmm25\n" if W == 3 else "");
+        ROW_6 := f"vbroadcast{S} {6 * B}(%[x]), %zmm5\nvfmadd231{P} %zmm0, %zmm5, %zmm26\n".cat(f"vfmadd231{P} %zmm1, %zmm5, %zmm27\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm5, %zmm28\n" if W == 3 else "");
+        ROW_7 := f"vbroadcast{S} {7 * B}(%[x]), %zmm6\nvfmadd231{P} %zmm0, %zmm6, %zmm29\n".cat(f"vfmadd231{P} %zmm1, %zmm6, %zmm30\n" if W >= 2 else "").cat(f"vfmadd231{P} %zmm2, %zmm6, %zmm31\n" if W == 3 else "");
+        NEXT := f"addq ${W * 64}, %[y]\naddq ${8 * B}, %[x]\ndecq %[left]\njne 1b\n";
+        // the sums times `k`, onto the rows of `out`
+        ADD_0 := f"vfmadd213{P} (%[out]), %zmm7, %zmm8\nvmovu{P} %zmm8, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm9\nvmovu{P} %zmm9, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm10\nvmovu{P} %zmm10, 128(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_1 := f"vfmadd213{P} (%[out]), %zmm7, %zmm11\nvmovu{P} %zmm11, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm12\nvmovu{P} %zmm12, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm13\nvmovu{P} %zmm13, 128(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_2 := f"vfmadd213{P} (%[out]), %zmm7, %zmm14\nvmovu{P} %zmm14, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm15\nvmovu{P} %zmm15, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm16\nvmovu{P} %zmm16, 128(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_3 := f"vfmadd213{P} (%[out]), %zmm7, %zmm17\nvmovu{P} %zmm17, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm18\nvmovu{P} %zmm18, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm19\nvmovu{P} %zmm19, 128(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_4 := f"vfmadd213{P} (%[out]), %zmm7, %zmm20\nvmovu{P} %zmm20, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm21\nvmovu{P} %zmm21, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm22\nvmovu{P} %zmm22, 128(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_5 := f"vfmadd213{P} (%[out]), %zmm7, %zmm23\nvmovu{P} %zmm23, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm24\nvmovu{P} %zmm24, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm25\nvmovu{P} %zmm25, 128(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_6 := f"vfmadd213{P} (%[out]), %zmm7, %zmm26\nvmovu{P} %zmm26, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm27\nvmovu{P} %zmm27, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm28\nvmovu{P} %zmm28, 128(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_7 := f"vfmadd213{P} (%[out]), %zmm7, %zmm29\nvmovu{P} %zmm29, (%[out])\n".cat(f"vfmadd213{P} 64(%[out]), %zmm7, %zmm30\nvmovu{P} %zmm30, 64(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 128(%[out]), %zmm7, %zmm31\nvmovu{P} %zmm31, 128(%[out])\n" if W == 3 else "");
+        _ = builtin.assemble(f"{CLEAR_1}{CLEAR_2}{CLEAR_3}vbroadcast{S} %xmm7, %zmm7\n1:\n{LOAD}{ROW_0}{ROW_1}{ROW_2}{ROW_3}{ROW_4}{ROW_5}{ROW_6}{ROW_7}{NEXT}{ADD_0}{ADD_1}{ADD_2}{ADD_3}{ADD_4}{ADD_5}{ADD_6}{ADD_7}vzeroupper", .{ .x = x, .y = y, .out = out, .left = depth, .step = row_step * isize.from(B), .xmm7 = k }, struct { x: [*]T, y: [*]T, out: [*mut]T, left: usize, xmm7: T }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true, .xmm12 = true, .xmm13 = true, .xmm14 = true, .xmm15 = true, .xmm16 = true, .xmm17 = true, .xmm18 = true, .xmm19 = true, .xmm20 = true, .xmm21 = true, .xmm22 = true, .xmm23 = true, .xmm24 = true, .xmm25 = true, .xmm26 = true, .xmm27 = true, .xmm28 = true, .xmm29 = true, .xmm30 = true, .xmm31 = true });
+    }&;
+};
+
+// 4 rows by W registers of 32 bytes, at most 3: 12 sums, 3 registers of `y`
+// and one of `x`, all 16 there are.
+avx2 := proc(T: type, W: compl usize) -> *Run(T) {
+    return proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize) {
+        P := "ps" if T == f32 else "pd";
+        S := "ss" if T == f32 else "sd";
+        B := T.size;
+        CLEAR := "vpxor %ymm4, %ymm4, %ymm4\nvpxor %ymm5, %ymm5, %ymm5\nvpxor %ymm6, %ymm6, %ymm6\nvpxor %ymm7, %ymm7, %ymm7\nvpxor %ymm8, %ymm8, %ymm8\nvpxor %ymm9, %ymm9, %ymm9\nvpxor %ymm10, %ymm10, %ymm10\nvpxor %ymm11, %ymm11, %ymm11\nvpxor %ymm12, %ymm12, %ymm12\nvpxor %ymm13, %ymm13, %ymm13\nvpxor %ymm14, %ymm14, %ymm14\nvpxor %ymm15, %ymm15, %ymm15\n";
+        LOAD := f"vmovu{P} (%[y]), %ymm0\nprefetcht0 {W * 128}(%[y])\n".cat(f"vmovu{P} 32(%[y]), %ymm1\n" if W >= 2 else "").cat(f"vmovu{P} 64(%[y]), %ymm2\nprefetcht0 {W * 128 + 64}(%[y])\n" if W == 3 else "");
+        ROW_0 := f"vbroadcast{S} (%[x]), %ymm3\nvfmadd231{P} %ymm0, %ymm3, %ymm4\n".cat(f"vfmadd231{P} %ymm1, %ymm3, %ymm5\n" if W >= 2 else "").cat(f"vfmadd231{P} %ymm2, %ymm3, %ymm6\n" if W == 3 else "");
+        ROW_1 := f"vbroadcast{S} {B}(%[x]), %ymm3\nvfmadd231{P} %ymm0, %ymm3, %ymm7\n".cat(f"vfmadd231{P} %ymm1, %ymm3, %ymm8\n" if W >= 2 else "").cat(f"vfmadd231{P} %ymm2, %ymm3, %ymm9\n" if W == 3 else "");
+        ROW_2 := f"vbroadcast{S} {2 * B}(%[x]), %ymm3\nvfmadd231{P} %ymm0, %ymm3, %ymm10\n".cat(f"vfmadd231{P} %ymm1, %ymm3, %ymm11\n" if W >= 2 else "").cat(f"vfmadd231{P} %ymm2, %ymm3, %ymm12\n" if W == 3 else "");
+        ROW_3 := f"vbroadcast{S} {3 * B}(%[x]), %ymm3\nvfmadd231{P} %ymm0, %ymm3, %ymm13\n".cat(f"vfmadd231{P} %ymm1, %ymm3, %ymm14\n" if W >= 2 else "").cat(f"vfmadd231{P} %ymm2, %ymm3, %ymm15\n" if W == 3 else "");
+        NEXT := f"addq ${W * 32}, %[y]\naddq ${4 * B}, %[x]\ndecq %[left]\njne 1b\nvbroadcast{S} (%[k]), %ymm3\n";
+        ADD_0 := f"vfmadd213{P} (%[out]), %ymm3, %ymm4\nvmovu{P} %ymm4, (%[out])\n".cat(f"vfmadd213{P} 32(%[out]), %ymm3, %ymm5\nvmovu{P} %ymm5, 32(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 64(%[out]), %ymm3, %ymm6\nvmovu{P} %ymm6, 64(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_1 := f"vfmadd213{P} (%[out]), %ymm3, %ymm7\nvmovu{P} %ymm7, (%[out])\n".cat(f"vfmadd213{P} 32(%[out]), %ymm3, %ymm8\nvmovu{P} %ymm8, 32(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 64(%[out]), %ymm3, %ymm9\nvmovu{P} %ymm9, 64(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_2 := f"vfmadd213{P} (%[out]), %ymm3, %ymm10\nvmovu{P} %ymm10, (%[out])\n".cat(f"vfmadd213{P} 32(%[out]), %ymm3, %ymm11\nvmovu{P} %ymm11, 32(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 64(%[out]), %ymm3, %ymm12\nvmovu{P} %ymm12, 64(%[out])\n" if W == 3 else "").cat("addq %[step], %[out]\n");
+        ADD_3 := f"vfmadd213{P} (%[out]), %ymm3, %ymm13\nvmovu{P} %ymm13, (%[out])\n".cat(f"vfmadd213{P} 32(%[out]), %ymm3, %ymm14\nvmovu{P} %ymm14, 32(%[out])\n" if W >= 2 else "").cat(f"vfmadd213{P} 64(%[out]), %ymm3, %ymm15\nvmovu{P} %ymm15, 64(%[out])\n" if W == 3 else "");
+        times := k;
+        _ = builtin.assemble(f"{CLEAR}1:\n{LOAD}{ROW_0}{ROW_1}{ROW_2}{ROW_3}{NEXT}{ADD_0}{ADD_1}{ADD_2}{ADD_3}vzeroupper", .{ .x = x, .y = y, .out = out, .left = depth, .step = row_step * isize.from(B), .k = times& }, struct { x: [*]T, y: [*]T, out: [*mut]T, left: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true, .xmm12 = true, .xmm13 = true, .xmm14 = true, .xmm15 = true });
+    }&;
+};
+
+// 4 rows by W registers of 16 bytes, at most 2, which every processor has:
+// eight sums, two registers of `y` and one of `x`, of the sixteen there are.
+plain := proc(T: type, W: compl usize) -> *Run(T) {
+    return proc(depth: usize, k: T, x: [*]T, y: [*]T, out: [*mut]T, row_step: isize) {
         V := Vec(lanes(T), T);
         L := lanes(T);
         a0 := V.splat(0.0);
@@ -45,35 +120,44 @@ with T: type {
         d0 := V.splat(0.0);
         d1 := V.splat(0.0);
         for i: in 0..depth {
-            q := y + i * 2 * L;
-            y0 := V.from(q[0..L]);
-            y1 := V.from(q[L..2 * L]);
+            q := y + i * W * L;
             p := x + i * 4;
             a := V.splat(p[0]*);
-            a0 += a * y0;
-            a1 += a * y1;
             b := V.splat(p[1]*);
-            b0 += b * y0;
-            b1 += b * y1;
             c := V.splat(p[2]*);
-            c0 += c * y0;
-            c1 += c * y1;
             d := V.splat(p[3]*);
+            y0 := V.from(q[0..L]);
+            a0 += a * y0;
+            b0 += b * y0;
+            c0 += c * y0;
             d0 += d * y0;
-            d1 += d * y1;
+            if W == 2 {
+                y1 := V.from(q[L..2 * L]);
+                a1 += a * y1;
+                b1 += b * y1;
+                c1 += c * y1;
+                d1 += d * y1;
+            }
         }
-        add_row(out, k, a0, a1);
-        add_row(out + row_step, k, b0, b1);
-        add_row(out + 2 * row_step, k, c0, c1);
-        add_row(out + 3 * row_step, k, d0, d1);
+        add_row(out, k, a0);
+        add_row(out + row_step, k, b0);
+        add_row(out + 2 * row_step, k, c0);
+        add_row(out + 3 * row_step, k, d0);
+        if W == 2 {
+            add_row(out + L, k, a1);
+            add_row(out + L + row_step, k, b1);
+            add_row(out + L + 2 * row_step, k, c1);
+            add_row(out + L + 3 * row_step, k, d1);
+        }
+    }&;
+};
+
+with T: type, V: type {
+    add_row := proc.inline(out: [*mut]T, k: T, sums: V) {
+        to := out[0..lanes(T)];
+        (V.from(to) + sums * k).store(to);
     };
 }
 
-with T: type, V: type {
-    add_row := proc.inline(out: [*mut]T, k: T, left: V, right: V) {
-        L := lanes(T);
-        to := out[0..2 * L];
-        (V.from(to[0..L]) + left * k).store(to[0..L]);
-        (V.from(to[L..2 * L]) + right * k).store(to[L..2 * L]);
-    };
-}
+// How many items the 16-byte registers that every processor has hold.
+lanes := proc(T: type) -> usize { return 16 / T.size };

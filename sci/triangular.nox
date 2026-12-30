@@ -19,8 +19,13 @@ add_product := multiply.add_product;
 add_scaled := multiply.add_scaled;
 
 // Up to this many unknowns are found one by one; more are split in two
-// halves, with a product of matrices between them.
-SMALL := 48;
+// halves, with a product of matrices between them. With only a FEW right sides
+// a product gains little, so that it is worth it later.
+SMALL := 24;
+LONG := 64;
+FEW := 4;
+// How many right sides are solved at once.
+COLUMNS := 128;
 
 with T: type {
     // Makes `b` the X of l · X = b. Only the items of `l` on and below the
@@ -28,24 +33,31 @@ with T: type {
     // read either.
     solve_lower := proc(a: Allocator, l: Matrix(T), ones: bool, b: Matrix(T), options: Options) -> Result(Error) {
         n := l.shape[0];
-        if n > SMALL {
-            half := n / 2;
+        many := b.shape[1] >= FEW;
+        if n > (SMALL if many else LONG) {
+            half := (n / 2 + SMALL - 1) / SMALL * SMALL;
             top := b.part(0, 0, half);
             rest := b.part(0, half, n);
             try solve_lower(a, l.slice([.{ .to = half }, .{ .to = half }]), ones, top, options);
             try add_product(a, rest, -1.0, l.slice([.{ .from = half }, .{ .to = half }]), top, options);
             return solve_lower(a, l.slice([.{ .from = half }, .{ .from = half }]), ones, rest, options);
         }
-        far := math.abs(b.strides[1]) > math.abs(b.strides[0]);
-        if b.shape[1] >= 4 and !far {
-            // a row of unknowns at a time
-            for i: in 0..n {
-                row := b.row(i);
-                for j: in 0..i { add_scaled(row, -l.at([i, j]), b.row(j)) }
-                if !ones {
-                    d := l.at([i, i]);
-                    row.update(proc(x:) -> { return x / d });
+        if many {
+            // a row of unknowns at a time, some columns of them
+            room: [SMALL * COLUMNS]T = undefined;
+            for left: in 0..b.shape[1] by COLUMNS {
+                some := b.part(1, left, math.min(left + COLUMNS, b.shape[1]));
+                x := Matrix(T).over(room mut&[..n * some.shape[1]], some.shape);
+                _ = x.assign(some);
+                for i: in 0..n {
+                    row := x.row(i);
+                    for j: in 0..i { add_scaled(row, -l.at([i, j]), x.row(j)) }
+                    if !ones {
+                        d := l.at([i, i]);
+                        row.update(proc(x:) -> { return x / d });
+                    }
                 }
+                _ = some.assign(x);
             }
             return .ok;
         }

@@ -1,0 +1,91 @@
+// How long sci's main operations take, on one thread and on all of them:
+//
+//   nox run -O fast bench/speed.nox
+//
+// speed.py, speed.jl and speed.f90 do the same with NumPy, Julia and Fortran.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+Options := sci.Options;
+Pool := std.jobs.Pool;
+
+// The best of several runs of `f`, in milliseconds: at least 5, and for about a
+// quarter of a second.
+timed := proc(name: *str, f: proc()) {
+    clock := std.Stream.blocking();
+    best := i64.max;
+    began := clock.now(.monotonic);
+    runs: usize = 0;
+    while runs < 5 or clock.now(.monotonic) - began < 250_000_000 {
+        start := clock.now(.monotonic);
+        f();
+        best = std.math.min(best, clock.now(.monotonic) - start);
+        runs += 1;
+    }
+    println(f"{name#<28}{f64.from(best) / 1e6#10.4}");
+};
+
+main := proc() -> Result(std.Error) {
+    a := std.heap.allocator;
+    pool := try Pool.start(a, .{ });
+    defer pool.stop();
+    _ = run(a, .{ });
+    println("");
+    println(f"with {pool*&.thread_count() + 1} threads");
+    _ = run_large(a, .{ .pool = pool });
+    return .ok;
+};
+
+run := proc(a: Allocator, options: Options) -> Result(sci.Error) {
+    generator := std.random.Xoshiro256.new(1);
+    random := generator mut&.random();
+    m := try Matrix(f64).new(a, [1000, 1000]);
+    for item: in m.memory { item* = random.float(f64) }
+    n := try m.map(a, proc(x:) -> { return 1.0 - x });
+    o := try m.map(a, proc(x:) -> { return x * 0.5 });
+    out := try Matrix(f64).new(a, [1000, 1000]);
+    t := 0.0;
+    timed("a + 2b - c"&, proc() -> { _ = Matrix(f64).combine_into(out, [m, n, o]&, proc(v:) -> { return v[0] + 2.0 * v[1] - v[2] }) });
+    timed("a + b"&, proc() -> { _ = m.add_into(out, n) });
+    timed("a + b, b turned"&, proc() -> { _ = m.add_into(out, n.transpose()) });
+    timed("sum"&, proc() -> { t += m.sum() });
+    timed("sum of each column"&, proc() -> { r := m.sum_axis(a, 0).ok; r mut&.drop(a) });
+    timed("sum of each row"&, proc() -> { r := m.sum_axis(a, 1).ok; r mut&.drop(a) });
+    timed("largest"&, proc() -> { t += m.max()? });
+    timed("dot"&, proc() -> { t += m.dot(n).ok });
+    timed("norm"&, proc() -> { t += m.norm() });
+    v := m.column(0).copy(a).ok;
+    w := try Vector(f64).new(a, [1000]);
+    timed("matrix by vector"&, proc() -> { _ = m.mul_into(a, w, v) });
+    println(f"({t#.3})");
+    return run_large(a, options);
+};
+
+run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
+    generator := std.random.Xoshiro256.new(1);
+    random := generator mut&.random();
+    m := try Matrix(f64).new(a, [1000, 1000]);
+    for item: in m.memory { item* = random.float(f64) }
+    out := try Matrix(f64).new(a, [1000, 1000]);
+    small := m.slice([.{ .to = 100 }, .{ .to = 100 }]).copy(a).ok;
+    small_out := try Matrix(f64).new(a, [100, 100]);
+    v := m.column(0).copy(a).ok;
+    m32 := try m.map_to(a, f32, proc(x:) -> { return f32.from(x) });
+    out32 := try Matrix(f32).new(a, [1000, 1000]);
+    // positive definite: m · mᵀ + 1000 on the diagonal
+    p := try m.mul(a, m.transpose());
+    for d: in 0..1000 { p.item([d, d])* += 1000.0 }
+    tall := m.part(1, 0, 100);
+
+    timed("matrix by matrix, 100"&, proc() -> { _ = small.mul_into(a, small_out, small, options) });
+    timed("matrix by matrix"&, proc() -> { _ = m.mul_into(a, out, m, options) });
+    timed("matrix by matrix, f32"&, proc() -> { _ = m32.mul_into(a, out32, m32, options) });
+    timed("solve"&, proc() -> { x := m.solve(a, v, options).ok; x mut&.drop(a) });
+    timed("inverse"&, proc() -> { x := m.inverse(a, options).ok; x mut&.drop(a) });
+    timed("Cholesky"&, proc() -> { c := p.cholesky(a, options).ok; c mut&.drop(a) });
+    timed("QR"&, proc() -> { q := m.qr(a, options).ok; q mut&.drop(a) });
+    timed("least squares, 1000 by 100"&, proc() -> { x := tall.least_squares(a, v, options).ok; x mut&.drop(a) });
+    return .ok;
+};

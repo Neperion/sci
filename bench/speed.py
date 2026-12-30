@@ -1,0 +1,43 @@
+# The same as speed.nox with NumPy: OPENBLAS_NUM_THREADS=1 python3 bench/speed.py
+# (scipy, where it is installed, for the Cholesky and QR factors alone).
+import time
+import numpy as np
+
+def timed(name, f):
+    best, began, runs = 1e9, time.perf_counter(), 0
+    while runs < 5 or time.perf_counter() - began < 0.25:
+        start = time.perf_counter()
+        f()
+        best = min(best, time.perf_counter() - start)
+        runs += 1
+    print(f"{name:<28}{best * 1e3:10.4f}", flush=True)
+
+random = np.random.default_rng(1)
+m = random.random((1000, 1000))
+n, o = 1.0 - m, m * 0.5
+out = np.empty((1000, 1000))
+timed("a + 2b - c", lambda: m + 2.0 * n - o)
+timed("a + b", lambda: np.add(m, n, out=out))
+timed("a + b, b turned", lambda: np.add(m, n.T, out=out))
+timed("sum", lambda: m.sum())
+timed("sum of each column", lambda: m.sum(axis=0))
+timed("sum of each row", lambda: m.sum(axis=1))
+timed("largest", lambda: m.max())
+timed("dot", lambda: np.dot(m.ravel(), n.ravel()))
+timed("norm", lambda: np.linalg.norm(m))
+v = m[:, 0].copy()
+w = np.empty(1000)
+timed("matrix by vector", lambda: np.matmul(m, v, out=w))
+print()
+small, small_out = m[:100, :100].copy(), np.empty((100, 100))
+m32, out32 = m.astype(np.float32), np.empty((1000, 1000), np.float32)
+p = m @ m.T + 1000.0 * np.eye(1000)
+tall = m[:, :100]
+timed("matrix by matrix, 100", lambda: np.matmul(small, small, out=small_out))
+timed("matrix by matrix", lambda: np.matmul(m, m, out=out))
+timed("matrix by matrix, f32", lambda: np.matmul(m32, m32, out=out32))
+timed("solve", lambda: np.linalg.solve(m, v))
+timed("inverse", lambda: np.linalg.inv(m))
+timed("Cholesky", lambda: np.linalg.cholesky(p))
+timed("QR", lambda: np.linalg.qr(m, mode="raw"))
+timed("least squares, 1000 by 100", lambda: np.linalg.lstsq(tall, v))
