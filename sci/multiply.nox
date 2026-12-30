@@ -54,7 +54,9 @@ COLUMNS := 3072;
 SMALL := 512;
 SHARED := 1 << 20;
 
-Rows := proc(T: type) -> type { return struct { out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1) } };
+Rows := proc(T: type) -> type {
+    return struct { out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1) }
+};
 
 with T: type, M: usize {
     require(T == f64 or T == f32, "the product of matrices is for f32 and f64");

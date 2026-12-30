@@ -239,7 +239,9 @@ test_qr := proc() -> Result(Error) {
         e := try Matrix(f64).identity(a, size[1]);
         defer e mut&.drop(a);
         try expect(one.near(e, 1e-13));
-        for i: in 0..size[1] { for j: in 0..i { try expect_equal(0.0, u.at([i, j])) } }
+        for i: in 0..size[1] {
+            for j: in 0..i { try expect_equal(0.0, u.at([i, j])) }
+        }
 
         // what least squares leaves over is at a right angle to every column
         b := try noise(f64, a, g, size[0], 3);
@@ -332,6 +334,54 @@ test_factorizations_with_threads := proc() -> Result(Error) {
     }
     return .ok;
 };
+
+// The bits of every item, in one number.
+digest := proc(items: *[]f64) -> u64 {
+    out: u64 = 0;
+    for x: in items { out = u64.wrapping.add(u64.wrapping.mul(out ^ u64.bitcast(x*), 0x100_0000_01B3), out >> 32) }
+    return out;
+};
+
+// `.same_everywhere`: the same bits on every processor and system, which these
+// numbers are from. The other way agrees with it but for the last digits.
+test_same_everywhere := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(10);
+    g := r mut&.random();
+    same: sci.Options = .{ .same_everywhere = true };
+    m := try noise(f64, a, g, 97, 97);
+    defer m mut&.drop(a);
+    b := try noise(f64, a, g, 97, 5);
+    defer b mut&.drop(a);
+
+    square := try m.mul(a, m.transpose(), same);
+    defer square mut&.drop(a);
+    for i: in 0..97 { square.item([i, i])* += 1.0 }
+    x := try m.solve(a, b, same);
+    defer x mut&.drop(a);
+    y := try m.part(1, 0, 60).least_squares(a, b, same);
+    defer y mut&.drop(a);
+    f := try square.cholesky(a, same);
+    defer f mut&.drop(a);
+    found := [digest(square.memory), digest(x.memory), digest(y.memory), digest(f.lower.memory), u64.bitcast(m.sum()), u64.bitcast(m.norm()), u64.bitcast(m.row(3).dot(m.row(4)).ok)];
+    for digits: in found, right: in SAME { try expect_equal(right, digits) }
+
+    faster := try m.mul(a, m.transpose());
+    defer faster mut&.drop(a);
+    for i: in 0..97 { faster.item([i, i])* += 1.0 }
+    try expect(faster.near(square, 1e-13));
+    return .ok;
+};
+
+SAME: [7]u64 = [
+    17792710500521847913,
+    14592171767601741683,
+    13137348706236300842,
+    12912217055428712484,
+    13853602377343174618,
+    4633043511300713675,
+    4616349257790344256,
+];
 
 test_like_numpy := proc() -> Result(Error) {
     a := testing.allocator;

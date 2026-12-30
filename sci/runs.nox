@@ -35,10 +35,7 @@ with T: type {
                 count := n * T.size / 32;
                 done = count * 32 / T.size;
                 times := k;
-                _ = builtin.assemble(f"vbroadcast{S} (%[k]), %ymm4\nsubq $4, %[count]\njb 2f\n1:\nvmul{P} (%[x]), %ymm4, %ymm0\nvmul{P} 32(%[x]), %ymm4, %ymm1\nvmul{P} 64(%[x]), %ymm4, %ymm2\nvmul{P} 96(%[x]), %ymm4, %ymm3\nvadd{P} (%[y]), %ymm0, %ymm0\nvadd{P} 32(%[y]), %ymm1, %ymm1\nvadd{P} 64(%[y]), %ymm2, %ymm2\nvadd{P} 96(%[y]), %ymm3, %ymm3\nvmovu{P} %ymm0, (%[y])\nvmovu{P} %ymm1, 32(%[y])\nvmovu{P} %ymm2, 64(%[y])\nvmovu{P} %ymm3, 96(%[y])\nsubq $-128, %[x]\nsubq $-128, %[y]\nsubq $4, %[count]\njae 1b\n2:\naddq $4, %[count]\nje 4f\n3:\nvmul{P} (%[x]), %ymm4, %ymm0\nvadd{P} (%[y]), %ymm0, %ymm0\nvmovu{P} %ymm0, (%[y])\naddq $32, %[x]\naddq $32, %[y]\ndecq %[count]\njne 3b\n4:\nvzeroupper",
-                    .{ .x = x.ptr, .y = y.ptr, .count = count, .k = times& },
-                    struct { x: [*]T, y: [*mut]T, count: usize },
-                    .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true });
+                _ = builtin.assemble(f"vbroadcast{S} (%[k]), %ymm4\nsubq $4, %[count]\njb 2f\n1:\nvmul{P} (%[x]), %ymm4, %ymm0\nvmul{P} 32(%[x]), %ymm4, %ymm1\nvmul{P} 64(%[x]), %ymm4, %ymm2\nvmul{P} 96(%[x]), %ymm4, %ymm3\nvadd{P} (%[y]), %ymm0, %ymm0\nvadd{P} 32(%[y]), %ymm1, %ymm1\nvadd{P} 64(%[y]), %ymm2, %ymm2\nvadd{P} 96(%[y]), %ymm3, %ymm3\nvmovu{P} %ymm0, (%[y])\nvmovu{P} %ymm1, 32(%[y])\nvmovu{P} %ymm2, 64(%[y])\nvmovu{P} %ymm3, 96(%[y])\nsubq $-128, %[x]\nsubq $-128, %[y]\nsubq $4, %[count]\njae 1b\n2:\naddq $4, %[count]\nje 4f\n3:\nvmul{P} (%[x]), %ymm4, %ymm0\nvadd{P} (%[y]), %ymm0, %ymm0\nvmovu{P} %ymm0, (%[y])\naddq $32, %[x]\naddq $32, %[y]\ndecq %[count]\njne 3b\n4:\nvzeroupper", .{ .x = x.ptr, .y = y.ptr, .count = count, .k = times& }, struct { x: [*]T, y: [*mut]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true });
             }
         }
         for item: in y[done..], from: in x[done..n] { item* += k * from* }
@@ -52,10 +49,7 @@ with T: type {
         if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
             P := "ps" if T == f32 else "pd";
             if p.len >= 2 * L and wide() {
-                _ = builtin.assemble(f"vxorps %ymm0, %ymm0, %ymm0\nvxorps %ymm1, %ymm1, %ymm1\nvxorps %ymm2, %ymm2, %ymm2\nvxorps %ymm3, %ymm3, %ymm3\n1:\nvmovu{P} (%[p]), %ymm4\nvmovu{P} 32(%[p]), %ymm5\nvmovu{P} 64(%[p]), %ymm6\nvmovu{P} 96(%[p]), %ymm7\nvmul{P} (%[q]), %ymm4, %ymm4\nvmul{P} 32(%[q]), %ymm5, %ymm5\nvmul{P} 64(%[q]), %ymm6, %ymm6\nvmul{P} 96(%[q]), %ymm7, %ymm7\nvadd{P} %ymm4, %ymm0, %ymm0\nvadd{P} %ymm5, %ymm1, %ymm1\nvadd{P} %ymm6, %ymm2, %ymm2\nvadd{P} %ymm7, %ymm3, %ymm3\nsubq $-128, %[p]\nsubq $-128, %[q]\ndecq %[count]\njne 1b\nvmovu{P} %ymm0, (%[out])\nvmovu{P} %ymm1, 32(%[out])\nvmovu{P} %ymm2, 64(%[out])\nvmovu{P} %ymm3, 96(%[out])\nvzeroupper",
-                    .{ .p = p.ptr, .q = q.ptr, .count = p.len / L, .out = out mut& },
-                    struct { p: [*]T, q: [*]T, count: usize },
-                    .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true });
+                _ = builtin.assemble(f"vxorps %ymm0, %ymm0, %ymm0\nvxorps %ymm1, %ymm1, %ymm1\nvxorps %ymm2, %ymm2, %ymm2\nvxorps %ymm3, %ymm3, %ymm3\n1:\nvmovu{P} (%[p]), %ymm4\nvmovu{P} 32(%[p]), %ymm5\nvmovu{P} 64(%[p]), %ymm6\nvmovu{P} 96(%[p]), %ymm7\nvmul{P} (%[q]), %ymm4, %ymm4\nvmul{P} 32(%[q]), %ymm5, %ymm5\nvmul{P} 64(%[q]), %ymm6, %ymm6\nvmul{P} 96(%[q]), %ymm7, %ymm7\nvadd{P} %ymm4, %ymm0, %ymm0\nvadd{P} %ymm5, %ymm1, %ymm1\nvadd{P} %ymm6, %ymm2, %ymm2\nvadd{P} %ymm7, %ymm3, %ymm3\nsubq $-128, %[p]\nsubq $-128, %[q]\ndecq %[count]\njne 1b\nvmovu{P} %ymm0, (%[out])\nvmovu{P} %ymm1, 32(%[out])\nvmovu{P} %ymm2, 64(%[out])\nvmovu{P} %ymm3, 96(%[out])\nvzeroupper", .{ .p = p.ptr, .q = q.ptr, .count = p.len / L, .out = out mut& }, struct { p: [*]T, q: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true });
                 return out;
             }
         }
@@ -73,7 +67,9 @@ with T: type {
             }
         }
         best := p[0]*;
-        for x: in p { if x* > best or x* != x* { best = x* } }
+        for x: in p {
+            if x* > best or x* != x* { best = x* }
+        }
         return best;
     };
 
@@ -85,7 +81,9 @@ with T: type {
             }
         }
         best := p[0]*;
-        for x: in p { if x* < best or x* != x* { best = x* } }
+        for x: in p {
+            if x* < best or x* != x* { best = x* }
+        }
         return best;
     };
 
@@ -97,18 +95,19 @@ with T: type {
         best: [L]T = undefined;
         nan: [L]T = undefined;
         count := p.len / L;
-        _ = builtin.assemble(f"vxorps %ymm8, %ymm8, %ymm8\nvmovu{P} (%[p]), %ymm0\nvmovu{P} 32(%[p]), %ymm1\nvmovu{P} 64(%[p]), %ymm2\nvmovu{P} 96(%[p]), %ymm3\n1:\nvmovu{P} (%[p]), %ymm4\nvmovu{P} 32(%[p]), %ymm5\nvmovu{P} 64(%[p]), %ymm6\nvmovu{P} 96(%[p]), %ymm7\nv{which}{P} %ymm0, %ymm4, %ymm0\nv{which}{P} %ymm1, %ymm5, %ymm1\nv{which}{P} %ymm2, %ymm6, %ymm2\nv{which}{P} %ymm3, %ymm7, %ymm3\nvcmp{P} $3, %ymm4, %ymm5, %ymm4\nvcmp{P} $3, %ymm6, %ymm7, %ymm6\nvorps %ymm4, %ymm8, %ymm8\nvorps %ymm6, %ymm8, %ymm8\nsubq $-128, %[p]\ndecq %[count]\njne 1b\nvmovu{P} %ymm0, (%[best])\nvmovu{P} %ymm1, 32(%[best])\nvmovu{P} %ymm2, 64(%[best])\nvmovu{P} %ymm3, 96(%[best])\nvmovu{P} %ymm8, (%[nan])\nvzeroupper",
-            .{ .p = p.ptr, .count = count, .best = best mut&, .nan = nan mut& },
-            struct { p: [*]T, count: usize },
-            .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true });
+        _ = builtin.assemble(f"vxorps %ymm8, %ymm8, %ymm8\nvmovu{P} (%[p]), %ymm0\nvmovu{P} 32(%[p]), %ymm1\nvmovu{P} 64(%[p]), %ymm2\nvmovu{P} 96(%[p]), %ymm3\n1:\nvmovu{P} (%[p]), %ymm4\nvmovu{P} 32(%[p]), %ymm5\nvmovu{P} 64(%[p]), %ymm6\nvmovu{P} 96(%[p]), %ymm7\nv{which}{P} %ymm0, %ymm4, %ymm0\nv{which}{P} %ymm1, %ymm5, %ymm1\nv{which}{P} %ymm2, %ymm6, %ymm2\nv{which}{P} %ymm3, %ymm7, %ymm3\nvcmp{P} $3, %ymm4, %ymm5, %ymm4\nvcmp{P} $3, %ymm6, %ymm7, %ymm6\nvorps %ymm4, %ymm8, %ymm8\nvorps %ymm6, %ymm8, %ymm8\nsubq $-128, %[p]\ndecq %[count]\njne 1b\nvmovu{P} %ymm0, (%[best])\nvmovu{P} %ymm1, 32(%[best])\nvmovu{P} %ymm2, 64(%[best])\nvmovu{P} %ymm3, 96(%[best])\nvmovu{P} %ymm8, (%[nan])\nvzeroupper", .{ .p = p.ptr, .count = count, .best = best mut&, .nan = nan mut& }, struct { p: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true });
         for x: in nan[..32 / T.size] {
             if x != 0.0 {
                 return T.nan;                    // (all bits of an item are set for one)
             }
         }
         out := best[0];
-        for x: in best { if x > out if largest else x < out { out = x } }
-        for x: in p[count * L..] { if x* > out if largest else x* < out or x* != x* { out = x* } }
+        for x: in best {
+            if x > out if largest else x < out { out = x }
+        }
+        for x: in p[count * L..] {
+            if x* > out if largest else x* < out or x* != x* { out = x* }
+        }
         return out;
     };
 }

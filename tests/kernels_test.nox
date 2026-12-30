@@ -1,0 +1,73 @@
+// Every kernel this processor runs, each against a plain loop: a program only
+// ever takes the fastest, so that the others would be tested nowhere.
+std := import("std.nox");
+using std.prelude;
+kernels := import("../sci/kernels.nox");
+runs := import("../sci/runs.nox");
+expect := std.testing.expect;
+
+against_a_loop := proc(T: type, tolerance: T) -> Result(std.Error) {
+    r := std.random.Xoshiro256.new(11);
+    g := r mut&.random();
+    room: [3]kernels.Kernel(T) = undefined;
+    DEPTH := 37;
+    for kernel: in kernels.all(T, room mut&) {
+        (rows:, lane:, registers:) = (kernel*.rows, kernel*.lane, kernel*.registers);
+        for depth: usize in [0, 1, 2, DEPTH] {
+            for wide: in 1..registers + 1 {
+                columns := wide * lane;
+                x: [DEPTH * 8]T = undefined;
+                y: [DEPTH * 48]T = undefined;
+                for item: in x mut& { item* = g.float(T) - 0.5 }
+                for item: in y mut& { item* = g.float(T) - 0.5 }
+                // rows of 50 items, of which the kernel may write the first
+                out: [8 * 50]T = [1.0].repeat(8 * 50);
+                kernel*.run[wide - 1]*(depth, -2.0, x&[..].ptr, y&[..].ptr, out mut&[..].ptr, 50);
+                for i: in 0..8 {
+                    for j: in 0..50 {
+                        right: T = 0.0;
+                        if i < rows and j < columns {
+                            for d: in 0..depth { right += x[d * rows + i] * y[d * columns + j] }
+                        }
+                        try expect(std.math.abs(out[i * 50 + j] - (1.0 - 2.0 * right)) <= tolerance);
+                    }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+test_kernels := proc() -> Result(std.Error) {
+    try against_a_loop(f64, 1e-14);
+    return against_a_loop(f32, 1e-5);
+};
+
+// The runs with wide registers do what these loops do, to the last bit.
+test_runs := proc() -> Result(std.Error) {
+    r := std.random.Xoshiro256.new(12);
+    g := r mut&.random();
+    L := runs.AT_ONCE / f64.size;
+    x: [200]f64 = undefined;
+    y: [200]f64 = undefined;
+    for item: in x mut& { item* = g.float(f64) - 0.5 }
+    for item: in y mut& { item* = g.float(f64) - 0.5 }
+    for n: usize in [0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 100, 200] {
+        made := y;
+        right := y;
+        runs.add_scaled_run(made mut&[..n], 0.3, x&[..n]);
+        for i: in 0..n { right[i] += 0.3 * x[i] }
+        try expect(made == right);
+
+        whole := n / L * L;
+        sums: [L]f64 = [0].repeat(L);
+        for i: in 0..whole { sums[i % L] += x[i] * y[i] }
+        try expect(runs.dot_lanes(x&[..whole], y&[..whole]) == sums);
+        if n > 0 {
+            (low:, high:) = (x[0], x[0]);
+            for i: in 0..n { (low, high) = (std.math.min(low, x[i]), std.math.max(high, x[i])) }
+            try expect(runs.smallest_run(x&[..n]) == low and runs.largest_run(x&[..n]) == high);
+        }
+    }
+    return .ok;
+};

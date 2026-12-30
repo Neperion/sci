@@ -46,7 +46,9 @@ Lu := proc(T: type) -> type {
 
 // A determinant that no number may be large or small enough for: it is
 // sign * exp(log). Of a singular matrix, `sign` is 0 and `log` -inf.
-LogDet := proc(T: type) -> type { return struct { sign: T, log: T } };
+LogDet := proc(T: type) -> type {
+    return struct { sign: T, log: T }
+};
 
 // Up to this many columns are worked on one by one; more are split in halves.
 NARROW := 8;
@@ -153,7 +155,7 @@ with T: type {
                 size: T = -1.0;                  // of the largest in the next column
                 for i: in j + 1..rows {
                     row := row_of(m, i);
-                    if pivot != 0.0 {            // (else there is nothing below it either)
+                    if pivot != 0.0 { // (else there is nothing below it either)
                         times := row[j]* / pivot;
                         if columns == NARROW {
                             (V.from(row) - beside * times).store(row);

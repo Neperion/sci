@@ -48,18 +48,50 @@ run := proc(a: Allocator, options: Options) -> Result(sci.Error) {
     o := try m.map(a, proc(x:) -> { return x * 0.5 });
     out := try Matrix(f64).new(a, [1000, 1000]);
     t := 0.0;
-    try timed("a + 2b - c"&, proc() -> { try Matrix(f64).combine_into(out, [m, n, o]&, proc(v:) -> { return v[0] + 2.0 * v[1] - v[2] }); return .ok });
-    try timed("a + b"&, proc() -> { try m.add_into(out, n); return .ok });
-    try timed("a + b, b turned"&, proc() -> { try m.add_into(out, n.transpose()); return .ok });
-    try timed("sum"&, proc() -> { t += m.sum(); return .ok });
-    try timed("sum of each column"&, proc() -> { r := try m.sum_axis(a, 0); r mut&.drop(a); return .ok });
-    try timed("sum of each row"&, proc() -> { r := try m.sum_axis(a, 1); r mut&.drop(a); return .ok });
-    try timed("largest"&, proc() -> { t += m.max()?; return .ok });
-    try timed("dot"&, proc() -> { t += try m.dot(n); return .ok });
-    try timed("norm"&, proc() -> { t += m.norm(); return .ok });
+    try timed("a + 2b - c"&, proc() -> {
+        try Matrix(f64).combine_into(out, [m, n, o]&, proc(v:) -> { return v[0] + 2.0 * v[1] - v[2] });
+        return .ok;
+    });
+    try timed("a + b"&, proc() -> {
+        try m.add_into(out, n);
+        return .ok;
+    });
+    try timed("a + b, b turned"&, proc() -> {
+        try m.add_into(out, n.transpose());
+        return .ok;
+    });
+    try timed("sum"&, proc() -> {
+        t += m.sum();
+        return .ok;
+    });
+    try timed("sum of each column"&, proc() -> {
+        r := try m.sum_axis(a, 0);
+        r mut&.drop(a);
+        return .ok;
+    });
+    try timed("sum of each row"&, proc() -> {
+        r := try m.sum_axis(a, 1);
+        r mut&.drop(a);
+        return .ok;
+    });
+    try timed("largest"&, proc() -> {
+        t += m.max()?;
+        return .ok;
+    });
+    try timed("dot"&, proc() -> {
+        t += try m.dot(n);
+        return .ok;
+    });
+    try timed("norm"&, proc() -> {
+        t += m.norm();
+        return .ok;
+    });
     v := try m.column(0).copy(a);
     w := try Vector(f64).new(a, [1000]);
-    try timed("matrix by vector"&, proc() -> { try m.mul_into(a, w, v); return .ok });
+    try timed("matrix by vector"&, proc() -> {
+        try m.mul_into(a, w, v);
+        return .ok;
+    });
     println(f"({t#.3})");
     return run_large(a, options);
 };
@@ -80,13 +112,42 @@ run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
     for d: in 0..1000 { p.item([d, d])* += 1000.0 }
     tall := m.part(1, 0, 100);
 
-    try timed("matrix by matrix, 100"&, proc() -> { try small.mul_into(a, small_out, small, options); return .ok });
-    try timed("matrix by matrix"&, proc() -> { try m.mul_into(a, out, m, options); return .ok });
-    try timed("matrix by matrix, f32"&, proc() -> { try m32.mul_into(a, out32, m32, options); return .ok });
-    try timed("solve"&, proc() -> { x := try m.solve(a, v, options); x mut&.drop(a); return .ok });
-    try timed("inverse"&, proc() -> { x := try m.inverse(a, options); x mut&.drop(a); return .ok });
-    try timed("Cholesky"&, proc() -> { c := try p.cholesky(a, options); c mut&.drop(a); return .ok });
-    try timed("QR"&, proc() -> { q := try m.qr(a, options); q mut&.drop(a); return .ok });
-    try timed("least squares, 1000 by 100"&, proc() -> { x := try tall.least_squares(a, v, options); x mut&.drop(a); return .ok });
+    try timed("matrix by matrix, 100"&, proc() -> {
+        try small.mul_into(a, small_out, small, options);
+        return .ok;
+    });
+    try timed("matrix by matrix"&, proc() -> {
+        try m.mul_into(a, out, m, options);
+        return .ok;
+    });
+    try timed("matrix by matrix, f32"&, proc() -> {
+        try m32.mul_into(a, out32, m32, options);
+        return .ok;
+    });
+    try timed("solve"&, proc() -> {
+        x := try m.solve(a, v, options);
+        x mut&.drop(a);
+        return .ok;
+    });
+    try timed("inverse"&, proc() -> {
+        x := try m.inverse(a, options);
+        x mut&.drop(a);
+        return .ok;
+    });
+    try timed("Cholesky"&, proc() -> {
+        c := try p.cholesky(a, options);
+        c mut&.drop(a);
+        return .ok;
+    });
+    try timed("QR"&, proc() -> {
+        q := try m.qr(a, options);
+        q mut&.drop(a);
+        return .ok;
+    });
+    try timed("least squares, 1000 by 100"&, proc() -> {
+        x := try tall.least_squares(a, v, options);
+        x mut&.drop(a);
+        return .ok;
+    });
     return .ok;
 };

@@ -5,7 +5,7 @@
 // registers: the program asks the processor which it is (`std.cpu`), so the
 // same program is fast on a new one and still runs on an old one.
 
-export { Kernel, LARGEST, best }
+export { Kernel, LARGEST, all, best }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -36,15 +36,26 @@ LARGEST := 8 * 48;
 // The fastest kernel for this processor, or with `same_everywhere` the one that
 // every processor runs.
 best := proc(T: type, same_everywhere: bool) -> Kernel(T) {
+    room: [3]Kernel(T) = undefined;
+    found := all(T, room mut&);
+    return found[found.len - 1]* if same_everywhere else found[0]*;
+};
+
+// The kernels this processor runs, the fastest first.
+all := proc(T: type, room: *mut [3]Kernel(T)) -> *[]Kernel(T) {
+    n: usize = 0;
     if builtin.target.arch == .x86_64 {
-        if !same_everywhere and std.cpu.has(.avx512f) {
-            return .{ .rows = 8, .lane = 64 / T.size, .registers = 3, .run = [avx512(T, 1), avx512(T, 2), avx512(T, 3)] };
+        if std.cpu.has(.avx512f) {
+            room[n]* = .{ .rows = 8, .lane = 64 / T.size, .registers = 3, .run = [avx512(T, 1), avx512(T, 2), avx512(T, 3)] };
+            n += 1;
         }
-        if !same_everywhere and std.cpu.has(.avx2) and std.cpu.has(.fma) {
-            return .{ .rows = 4, .lane = 32 / T.size, .registers = 3, .run = [avx2(T, 1), avx2(T, 2), avx2(T, 3)] };
+        if std.cpu.has(.avx2) and std.cpu.has(.fma) {
+            room[n]* = .{ .rows = 4, .lane = 32 / T.size, .registers = 3, .run = [avx2(T, 1), avx2(T, 2), avx2(T, 3)] };
+            n += 1;
         }
     }
-    return .{ .rows = 4, .lane = lanes(T), .registers = 2, .run = [plain(T, 1), plain(T, 2), plain(T, 2)] };
+    room[n]* = .{ .rows = 4, .lane = lanes(T), .registers = 2, .run = [plain(T, 1), plain(T, 2), plain(T, 2)] };
+    return room[..n + 1];
 };
 
 // 8 rows by W registers of 64 bytes, at most 3: 24 sums, 3 registers of `y`

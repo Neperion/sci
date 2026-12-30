@@ -167,7 +167,9 @@ with T: type {
 // Sums added up one after the other, with what each addition of floats
 // rounds away kept beside them (Neumaier), since there may be many short
 // runs.
-Total := proc(T: type) -> type { return struct { sum: T = 0, lost: T = 0 } };
+Total := proc(T: type) -> type {
+    return struct { sum: T = 0, lost: T = 0 }
+};
 
 with T: type {
     Total(T).add := proc(this: *mut Self, x: T) {
@@ -237,7 +239,7 @@ with T: type, N: usize {
     // The sums along `axis`, which goes away: of a matrix, `sum_axis(a, 0)`
     // is the sum of each column and `sum_axis(a, 1)` that of each row.
     Array(T, N).sum_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(Sum(T), N - 1)) {
-        rest := self.pick_none(axis);
+        rest := pick_none(self, axis);
         out := try Array(Sum(T), N - 1).full(a, rest.shape, 0);
         n := self.shape[axis];
         if n == 0 or out.memory.len == 0 {
@@ -320,8 +322,8 @@ with T: type, N: usize {
     };
 
     // `pick` for the shape only: the axis may have no items.
-    Array(T, N).pick_none := proc(self: Self, axis: usize) -> Array(T, N - 1) {
-        some := self.view();
+    pick_none := proc(x: Array(T, N), axis: usize) -> Array(T, N - 1) {
+        some := x.view();
         std.assert(axis < N);
         some.shape[axis] = 1;
         return some.pick(axis, 0);
@@ -332,15 +334,15 @@ with T: type, N: usize {
     // Where the smallest item is, the first one row by row when there are
     // several: its index, for `at`. Null when there are no items.
     Array(T, N).index_of_min := proc(self: Self) -> ?[N]usize {
-        return self.index_of(proc(x:, best:) -> { return x < best or x != x and best == best });
+        return index_of(self, proc(x:, best:) -> { return x < best or x != x and best == best });
     };
 
     // Where the largest item is, as `index_of_min`.
     Array(T, N).index_of_max := proc(self: Self) -> ?[N]usize {
-        return self.index_of(proc(x:, best:) -> { return x > best or x != x and best == best });
+        return index_of(self, proc(x:, best:) -> { return x > best or x != x and best == best });
     };
 
-    Array(T, N).index_of := proc(self: Self, better: proc(x: T, best: T) -> bool) -> ?[N]usize {
+    index_of := proc(self: Array(T, N), better: proc(x: T, best: T) -> bool) -> ?[N]usize {
         if self.len() == 0 {
             return null;
         }

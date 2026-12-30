@@ -43,7 +43,7 @@ with T: type, N: usize {
         if T.is.float() {
             large: T = 0.0;
             small: T = T.inf;
-            this*.each_shown(style, proc(x:) -> {
+            each_shown(this*, style, proc(x:) -> {
                 size := math.abs(x);
                 if size < T.inf {
                     if size > large { large = size }
@@ -52,11 +52,11 @@ with T: type, N: usize {
             });
             style.exponent = large >= 1e8 or large > 0.0 and large < 1e-3 or large > 0.0 and large / small > 1e8 and large >= 1e4;
         }
-        this*.each_shown(style, proc(x:) -> {
+        each_shown(this*, style, proc(x:) -> {
             n := decimals_of(x, style.exponent);
             if n > style.decimals { style.decimals = n }
         });
-        this*.each_shown(style, proc(x:) -> {
+        each_shown(this*, style, proc(x:) -> {
             buffer: [64]u8;
             n := item_text(x, style, buffer mut&).len;
             if n > style.width { style.width = n }
@@ -65,13 +65,13 @@ with T: type, N: usize {
     };
 
     // Calls `f` with every item that is printed.
-    Array(T, N).each_shown := proc(self: Self, style: Style, f: proc(x: T)) {
+    each_shown := proc(self: Array(T, N), style: Style, f: proc(x: T)) {
         for i: in 0..self.shape[0] {
             if style.cut and i >= EDGE and i + EDGE < self.shape[0] { continue }
             if N == 1 {
                 f(self.at([i]));
             } else {
-                self.pick(0, i).each_shown(style, f);
+                each_shown(self.pick(0, i), style, f);
             }
         }
     };

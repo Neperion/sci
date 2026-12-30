@@ -36,18 +36,73 @@ test_memory_runs_out := proc() -> Result(Error) {
     b := m.part(1, 0, 7);
     tall := m.part(1, 0, 40);
 
-    try run_short(proc(l:) -> { x := try m.mul(l, m); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try m.solve(l, b); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try m.inverse(l); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { _ = try m.determinant(l); return .ok });
-    try run_short(proc(l:) -> { f := try square.cholesky(l); defer f mut&.drop(l); x := try f.solve(l, b); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try tall.least_squares(l, b); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try tall.transpose().least_squares(l, b.part(0, 0, 40)); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { f := try tall.qr(l); defer f mut&.drop(l); x := try f.q(l); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try m.add(l, m); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try m.mean_axis(l, 0); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try m.max_axis(l, 0); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try Matrix(f64).combine(l, [m, m]&, proc(v:) -> { return v[0] + v[1] }); x mut&.drop(l); return .ok });
-    try run_short(proc(l:) -> { x := try Vector(f64).evenly(l, 0.0, 1.0, 5); x mut&.drop(l); return .ok });
+    try run_short(proc(l:) -> {
+        x := try m.mul(l, m);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try m.solve(l, b);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try m.inverse(l);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        _ = try m.determinant(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        f := try square.cholesky(l);
+        defer f mut&.drop(l);
+        x := try f.solve(l, b);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try tall.least_squares(l, b);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try tall.transpose().least_squares(l, b.part(0, 0, 40));
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        f := try tall.qr(l);
+        defer f mut&.drop(l);
+        x := try f.q(l);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try m.add(l, m);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try m.mean_axis(l, 0);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try m.max_axis(l, 0);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try Matrix(f64).combine(l, [m, m]&, proc(v:) -> { return v[0] + v[1] });
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try Vector(f64).evenly(l, 0.0, 1.0, 5);
+        x mut&.drop(l);
+        return .ok;
+    });
     return .ok;
 };

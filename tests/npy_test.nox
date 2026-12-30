@@ -186,9 +186,18 @@ fuzz_one := proc(bytes: *[]u8) -> Result(std.Error) {
         defer again mut&.drop(a);
         try expect(again.near(x, 0.0) or x.sum() != x.sum());
     }
-    if npy.read(bool, 1, a, bytes).ok => v: { x := v; x mut&.drop(a) }
-    if npy.read(i64, 1, a, bytes).ok => v: { x := v; x mut&.drop(a) }
-    if npy.read(u16, 3, a, bytes).ok => v: { x := v; x mut&.drop(a) }
+    if npy.read(bool, 1, a, bytes).ok => v: {
+        x := v;
+        x mut&.drop(a);
+    }
+    if npy.read(i64, 1, a, bytes).ok => v: {
+        x := v;
+        x mut&.drop(a);
+    }
+    if npy.read(u16, 3, a, bytes).ok => v: {
+        x := v;
+        x mut&.drop(a);
+    }
     return .ok;
 };
 
