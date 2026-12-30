@@ -149,5 +149,31 @@ run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
         x mut&.drop(a);
         return .ok;
     });
+    even := try m.add(a, m.transpose());
+    try timed("eigen, symmetric"&, proc() -> {
+        e := try even.eigen_symmetric(a, options);
+        e mut&.drop(a);
+        return .ok;
+    });
+    try timed("eigenvalues, symmetric"&, proc() -> {
+        e := try even.eigenvalues_symmetric(a, options);
+        e mut&.drop(a);
+        return .ok;
+    });
+    try timed("SVD"&, proc() -> {
+        s := try m.svd(a, options);
+        s mut&.drop(a);
+        return .ok;
+    });
+    try timed("singular values"&, proc() -> {
+        s := try m.singular_values(a, options);
+        s mut&.drop(a);
+        return .ok;
+    });
+    try timed("SVD, 1000 by 100"&, proc() -> {
+        s := try tall.svd(a, options);
+        s mut&.drop(a);
+        return .ok;
+    });
     return .ok;
 };

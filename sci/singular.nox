@@ -1,0 +1,431 @@
+// Singular values: a matrix taken apart into directions, and how much it
+// stretches each. It answers what the other ways of solving can't: how many
+// of the columns say something of their own, what the best answer is when some
+// don't, and which few directions hold most of the data.
+//
+//   s := try m.svd(a);
+//   defer s mut&.drop(a);
+//   s.values;                           // the largest first
+//   s.rank();
+//
+// The matrix is made one that has numbers on its diagonal and to the right of
+// it only, by reflections from both sides, a few columns at a time as LAPACK
+// does. `bidiagonal.nox` finds the values of that one.
+
+export { Svd, to_two_diagonals }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+bidiagonal := import("bidiagonal.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+qr := import("qr.nox");
+reflections := import("reflections.nox");
+runs := import("runs.nox");
+sums := import("sums.nox");
+triangular := import("triangular.nox");
+tridiagonal := import("tridiagonal.nox");
+epsilon := import("condition.nox").epsilon;
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Matrix := array.Matrix;
+Vector := array.Vector;
+row_of := array.row_of;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+
+// The singular values of a matrix and their vectors: the matrix is
+// left · diag(values) · rightᵀ. There are as many as it has rows or columns,
+// whichever is fewer.
+Svd := proc(T: type) -> type {
+    return struct {
+        // In column k the direction that `right`'s column k becomes, each of
+        // length 1 and at right angles to the others. As many rows as the matrix.
+        left: Matrix(T),
+        // How much longer it becomes: none below 0, the largest first.
+        values: Vector(T),
+        // In column k (not row k) the direction that is stretched so. As many rows as
+        // the matrix has columns.
+        right: Matrix(T),
+    };
+};
+
+// How many columns are worked on before the rest of the matrix is.
+PANEL := 32;
+// With so many times more rows than columns, the matrix is first made a square
+// one (by its QR factorization).
+TALL := 1.6;
+// How much of the matrix is gone over twice at a time, in bytes: what fits in the
+// second cache.
+CACHED := 1 << 19;
+
+// A step of the way to two diagonals: column i of the matrix, k of those that are
+// worked on.
+Step := proc(T: type) -> type {
+    return struct {
+        m: Matrix(T),
+        tall: Matrix(T),
+        flat: Matrix(T),
+        i: usize,
+        k: usize,
+        wide: usize,
+        t: T,
+        // how much of each v and y comes off the new y, and off row i
+        before: [2 * PANEL]T,
+        here: [2 * PANEL]T,
+        // how many columns are done at a time, and what each lot adds to x
+        step: usize,
+        made: Matrix(T),
+        options: Options,
+    };
+};
+
+// How many columns of so many rows are gone over at a time.
+at_once := proc(T: type, rows: usize) -> usize {
+    return math.max(CACHED / (T.size * rows) / 16 * 16, 16);
+};
+
+with T: type {
+    require(T == f64 or T == f32, "singular values are for matrices of f32 and f64");
+
+    // Frees all three, which are undefined afterwards.
+    Svd(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.left mut&.drop(a);
+        this*.values mut&.drop(a);
+        this*.right mut&.drop(a);
+        this* = undefined;
+    };
+
+    // The singular values of a matrix of any shape, the largest first, and
+    // their vectors. (Two vectors that belong together may both be turned round: of
+    // the two, this gives the one whose first large item in `right` is above 0.)
+    Array(T, 2).svd := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Svd(T)) {
+        (rows:, columns:) = (self.shape[0], self.shape[1]);
+        if rows < columns {
+            turned := try self.transpose().svd(a, options);
+            return .{ .left = turned.right, .values = turned.values, .right = turned.left };
+        }
+        scale := try reflections.scale_of(self);
+        // (each vector is a run: a row here, a column of the result)
+        left := try Matrix(T).new(a, [columns, rows]);
+        @undo_left defer left mut&.drop(a);
+        right := try Matrix(T).new(a, [columns, columns]);
+        @undo_right defer right mut&.drop(a);
+        values := try Vector(T).new(a, [columns]);
+        @undo_values defer values mut&.drop(a);
+        if columns > 0 and T.from(rows) > TALL * T.from(columns) {
+            f := try self.qr(a, options);
+            defer f mut&.drop(a);
+            r := try f.r(a);
+            defer r mut&.drop(a);
+            try square_svd(a, r, scale, left, values, right, options);
+            try qr.turn_all(a, f, false, left.transpose(), options);
+        } else {
+            m := try self.copy(a);
+            defer m mut&.drop(a);
+            try square_svd(a, m, scale, left, values, right, options);
+        }
+        for k: in 0..columns {
+            reflections.point_up(row_of(right, k), row_of(left, k));
+            values.memory[k]* /= scale;
+        }
+        out: Svd(T) = .{ .left = left.transpose(), .values = values, .right = right.transpose() };
+        out.left.memory = left.memory;
+        out.right.memory = right.memory;
+        break @undo_left;
+        break @undo_right;
+        break @undo_values;
+        return out;
+    };
+
+    // The singular values alone, the largest first: about half the work of `svd`.
+    Array(T, 2).singular_values := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Vector(T)) {
+        (rows:, columns:) = (self.shape[0], self.shape[1]);
+        if rows < columns {
+            return self.transpose().singular_values(a, options);
+        }
+        scale := try reflections.scale_of(self);
+        if columns == 0 {
+            return Vector(T).new(a, [0]);
+        }
+        m: Matrix(T) = undefined;
+        if T.from(rows) > TALL * T.from(columns) {
+            f := try self.qr(a, options);
+            defer f mut&.drop(a);
+            m = try f.r(a);
+        } else {
+            m = try self.copy(a);
+        }
+        defer m mut&.drop(a);
+        m.update(proc(x:) -> { return x * scale });
+        values := try Vector(T).new(a, [columns]);
+        @undo defer values mut&.drop(a);
+        beside := try Matrix(T).new(a, [3, columns]);
+        defer beside mut&.drop(a);
+        e := row_of(beside, 0);
+        try to_two_diagonals(a, m, values.memory, e, row_of(beside, 1), row_of(beside, 2), options);
+        try bidiagonal.values_only(values.memory, e);
+        values.memory.reverse();
+        for x: in values.memory { x* /= scale }
+        break @undo;
+        return values;
+    };
+
+    // The values and vectors of `m`, which is used up, times `scale`. Of the rows
+    // of `left`, the columns that `m` has no rows for become 0.
+    square_svd := proc(a: Allocator, m: Matrix(T), scale: T, left: Matrix(T), values: Vector(T), right: Matrix(T), options: Options) -> Result(Error) {
+        (rows:, n:) = (m.shape[0], m.shape[1]);
+        if n == 0 {
+            return .ok;
+        }
+        if scale != 1.0 { m.update(proc(x:) -> { return x * scale }) }
+        beside := try Matrix(T).new(a, [3, n]);
+        defer beside mut&.drop(a);
+        (e:, left_sizes:, right_sizes:) = (row_of(beside, 0), row_of(beside, 1), row_of(beside, 2));
+        try to_two_diagonals(a, m, values.memory, e, left_sizes, right_sizes, options);
+        left.fill(0.0);
+        try bidiagonal.solve(a, values.memory, e, left.part(1, 0, n), right, options);
+        // the largest first
+        values.memory.reverse();
+        for some: in [left, right] {
+            for k: in 0..n / 2 { tridiagonal.swap(row_of(some, k), row_of(some, n - 1 - k)) }
+        }
+        // (column i of `m` has the left reflection i, row i the right one)
+        try reflections.turn_rows(a, left.part(1, 0, rows), m.transpose(), left_sizes, .upper, options);
+        if n > 1 {
+            try reflections.turn_rows(a, right.part(1, 1, n), m.slice([.{ .to = n - 1 }, .{ .from = 1 }]), right_sizes[..n - 1], .upper, options);
+        }
+        return .ok;
+    };
+
+    // Makes `m` one with a diagonal `d` and `e` to the right of it:
+    // m = P · that · Qᵀ. Column i becomes the reflection that took away its
+    // items below the diagonal, row i the one that took away those after the next
+    // to it; the first item of each is 1, and the sizes have their t.
+    to_two_diagonals := proc(a: Allocator, m: Matrix(T), d: *mut []T, e: *mut []T, left_sizes: *mut []T, right_sizes: *mut []T, options: Options) -> Result(Error) {
+        (rows:, columns:) = (m.shape[0], m.shape[1]);
+        // The reflections of some columns, u and v, and what they do to the rest of
+        // the matrix: m − uᵀ·y − xᵀ·v, each of the four a row for each column.
+        tall := try Matrix(T).new(a, [2 * PANEL, rows]);
+        defer tall mut&.drop(a);
+        flat := try Matrix(T).new(a, [2 * PANEL, columns]);
+        defer flat mut&.drop(a);
+        // (the first step takes the most lots of columns)
+        made := try Matrix(T).new(a, [columns / at_once(T, rows) + 1, rows]);
+        defer made mut&.drop(a);
+        for start: in 0..columns by PANEL {
+            wide := math.min(PANEL, columns - start);
+            // (its columns are read together and written together, since each
+            // item of one is far from the next)
+            for r: in start..rows {
+                for k: in 0..wide { tall.set([k, r], m.at([r, start + k])) }
+            }
+            for k: in 0..wide {
+                i := start + k;
+                (u:, x:) = (row_of(tall, k), row_of(tall, wide + k));
+                (y:, v:) = (row_of(flat, k), row_of(flat, wide + k));
+                // column i as it is by now
+                for p: in 0..k {
+                    runs.add_scaled_run(u[i..], -flat.at([p, i]), row_of(tall, p)[i..]);
+                    runs.add_scaled_run(u[i..], -flat.at([wide + p, i]), row_of(tall, wide + p)[i..]);
+                }
+                t := reflections.reflection(u[i], u[i + 1..]);
+                d[i]* = u[i]*;
+                left_sizes[i]* = t;
+                u[i]* = 1.0;
+                if i + 1 == columns {
+                    break;
+                }
+                // y = t · (the rest of the matrix as it is by now)ᵀ · u, then row i,
+                // then the rest times that row: a few columns at a time, so that
+                // they are read from memory once
+                before: [2 * PANEL]T = [0].repeat(2 * PANEL);      // how much of each y, then of each v
+                here: [2 * PANEL]T = [0].repeat(2 * PANEL);
+                for p: in 0..k {
+                    before[p] = sums.dot_run(u[i..].ptr, 1, row_of(tall, p)[i..].ptr, 1, rows - i);
+                    before[PANEL + p] = sums.dot_run(u[i..].ptr, 1, row_of(tall, wide + p)[i..].ptr, 1, rows - i);
+                    here[p] = tall.at([p, i]);
+                    here[PANEL + p] = tall.at([wide + p, i]);
+                }
+                step := at_once(T, rows - i);
+                blocks := (columns - i - 1 + step - 1) / step;
+                work: Step(T) = .{ .m = m, .tall = tall, .flat = flat, .i = i, .k = k, .wide = wide, .t = t, .before = before, .here = here, .step = step, .made = made, .options = options };
+                try multiply.share(blocks, 2 * (rows - i) * (columns - i), options, proc(from: usize, to: usize, w: Step(T)) {
+                    for block: in from..to { do_block(w, block) }
+                }, work);
+                for item: in x[i..] { item* = 0.0 }
+                for block: in 0..blocks { runs.add_scaled_run(x[i + 1..], 1.0, row_of(made, block)[i + 1..]) }
+                // row i becomes a reflection too, (row − r·(1, 0)) / apart, and what the
+                // matrix makes of it follows from what it made of the row
+                first := v[i + 1]*;
+                other := reflections.reflection(v[i + 1], v[i + 2..]);
+                r := v[i + 1]*;
+                e[i]* = r;
+                right_sizes[i]* = other;
+                v[i + 1]* = 1.0;
+                row_of(m, i)[i + 1..columns] = v[i + 1..];
+                if other == 0.0 {
+                    // the row was a multiple of (1, 0) already: nothing to do for it
+                    for item: in x[i..] { item* = 0.0 }
+                    continue;
+                }
+                apart := first - r;
+                if k + 1 < wide {
+                    runs.add_scaled_run(x[i + 1..], -r, row_of(tall, k + 1)[i + 1..]);
+                } else {
+                    for item: in x[i + 1..], q: in i + 1.. { item* -= r * m.at([q, i + 1]) }
+                }
+                for item: in x[i + 1..] { item* /= apart }
+                for p: in 0..k + 1 {
+                    along := sums.dot_run(row_of(flat, p)[i + 1..].ptr, 1, v[i + 1..].ptr, 1, columns - i - 1);
+                    runs.add_scaled_run(x[i + 1..], -along, row_of(tall, p)[i + 1..]);
+                }
+                for p: in 0..k {
+                    along := sums.dot_run(row_of(flat, wide + p)[i + 1..].ptr, 1, v[i + 1..].ptr, 1, columns - i - 1);
+                    runs.add_scaled_run(x[i + 1..], -along, row_of(tall, wide + p)[i + 1..]);
+                }
+                for item: in x[i + 1..] { item* *= other }
+            }
+            for q: in start..rows {
+                for k: in 0..math.min(wide, q - start + 1) { m.set([q, start + k], tall.at([k, q])) }
+            }
+            end := start + wide;
+            if end < columns {
+                rest := m.slice([.{ .from = end }, .{ .from = end }]);
+                left := tall.slice([.{ .to = 2 * wide }, .{ .from = end }]).transpose();
+                right := flat.slice([.{ .to = 2 * wide }, .{ .from = end }]);
+                try multiply.add_product(a, rest, -1.0, left, right, options);
+            }
+        }
+        return .ok;
+    };
+
+    // What a step does to some columns: they get their items of y and of row i, and
+    // what they add to x goes to a row of `made`.
+    do_block := proc(w: Step(T), block: usize) {
+        (m:, tall:, flat:) = (w.m, w.tall, w.flat);
+        (i:, k:) = (w.i, w.k);
+        left := i + 1 + block * w.step;
+        right := math.min(left + w.step, m.shape[1]);
+        y := row_of(flat, k)[left..right];
+        row := row_of(flat, w.wide + k)[left..right];
+        for item: in y { item* = 0.0 }
+        down(m, i, left, row_of(tall, k), y, w.options);
+        for p: in 0..k {
+            runs.add_scaled_run(y, -w.before[p], row_of(flat, p)[left..right]);
+            runs.add_scaled_run(y, -w.before[PANEL + p], row_of(flat, w.wide + p)[left..right]);
+        }
+        for item: in y { item* *= w.t }
+        for to: in row, from: in row_of(m, i)[left..right], q: in y { to* = from* - q* }
+        for p: in 0..k {
+            runs.add_scaled_run(row, -w.here[p], row_of(flat, p)[left..right]);
+            runs.add_scaled_run(row, -w.here[PANEL + p], row_of(flat, w.wide + p)[left..right]);
+        }
+        x := row_of(w.made, block);
+        for item: in x[i + 1..] { item* = 0.0 }
+        across(m, i + 1, left, row, x, w.options);
+    };
+
+    // to += (the rows of `m` from `top` on, some columns from `left` on)ᵀ · u.
+    down := proc(m: Matrix(T), top: usize, left: usize, u: *[]T, to: *mut []T, options: Options) {
+        rows := m.shape[0];
+        i := top;
+        while i + 4 <= rows {
+            _ = runs.four_rows(.add, row_of(m, i)[left..].ptr, m.strides[0], to.len, [u[i]*, u[i + 1]*, u[i + 2]*, u[i + 3]*], to.ptr, to.ptr, options.same_everywhere);
+            i += 4;
+        }
+        while i < rows {
+            runs.add_scaled_run(to, u[i]*, row_of(m, i)[left..left + to.len]);
+            i += 1;
+        }
+    };
+
+    // to += the same part of `m` · v.
+    across := proc(m: Matrix(T), top: usize, left: usize, v: *[]T, to: *mut []T, options: Options) {
+        rows := m.shape[0];
+        i := top;
+        none: [1]T = undefined;
+        while i + 4 <= rows {
+            some := runs.four_rows(.dot, row_of(m, i)[left..].ptr, m.strides[0], v.len, [0].repeat(4), v.ptr, none mut&[..].ptr, options.same_everywhere);
+            for x: in some, r: in 0.. { to[i + r]* += x }
+            i += 4;
+        }
+        while i < rows {
+            to[i]* += sums.dot_run(row_of(m, i)[left..].ptr, 1, v.ptr, 1, v.len);
+            i += 1;
+        }
+    };
+
+    // Up to which size a value is nothing but rounding: `tolerance` times the
+    // largest, or as much as the type can't tell from 0.
+    Svd(T).smallest := proc(self: Self, tolerance: ?T) -> T {
+        if self.values.len() == 0 {
+            return 0.0;
+        }
+        n := math.max(self.left.shape[0], self.right.shape[0]);
+        return self.values.at([0]) * (tolerance? orelse T.from(n) * epsilon(T));
+    };
+
+    // How many of the values aren't 0: how many columns (or rows) aren't made up of
+    // the others. What is less than `tolerance` times the largest is taken for 0; if
+    // it isn't given, what rounding alone can make of one.
+    Svd(T).rank := proc(self: Self, tolerance: ?T = null) -> usize {
+        limit := self.smallest(tolerance);
+        n: usize = 0;
+        for x: in self.values.memory {
+            if x* > limit { n += 1 }
+        }
+        return n;
+    };
+
+    // The largest value over the smallest: how much a mistake in `b` can grow on its
+    // way to the x of m · x = b. Infinite for a singular matrix.
+    Svd(T).condition := proc(self: Self) -> T {
+        n := self.values.len();
+        if n == 0 {
+            return 1.0;
+        }
+        last := self.values.at([n - 1]);
+        return self.values.at([0]) / last if last > 0.0 else T.inf;
+    };
+
+    // The matrix that does what the inverse does where there is one, and elsewhere the
+    // best there is (Moore and Penrose's): times `b` it is what `solve` gives.
+    Svd(T).inverse := proc(self: Self, a: Allocator, tolerance: ?T = null, options: Options = .{ }) -> Result(Error, Matrix(T)) {
+        k := self.rank(tolerance);
+        some := try self.right.part(1, 0, k).copy(a);
+        defer some mut&.drop(a);
+        for i: in 0..some.shape[0] {
+            for x: in row_of(some, i), s: in self.values.memory { x* /= s* }
+        }
+        return some.mul(a, self.left.part(1, 0, k).transpose(), options);
+    };
+}
+
+with T: type, M: usize {
+    require(M == 1 or M == 2, "the right side is a vector, or a matrix with one in each column");
+
+    // The x for which m · x comes closest to `b`, for the matrix `m` that was taken
+    // apart, and the shortest of them when there are several: it has an
+    // answer where `least_squares` says `.singular`. Values below `tolerance` times
+    // the largest are taken for 0 (see `rank`): the larger it is, the less a mistake
+    // in `b` grows.
+    Svd(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), tolerance: ?T = null, options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        if b.shape[0] != self.left.shape[0] {
+            return .shape_mismatch;
+        }
+        k := self.rank(tolerance);
+        along := try self.left.part(1, 0, k).transpose().mul(a, b, options);
+        defer along mut&.drop(a);
+        rows := triangular.as_columns(along);
+        for i: in 0..k {
+            s := self.values.at([i]);
+            rows.row(i).update(proc(x:) -> { return x / s });
+        }
+        return self.right.part(1, 0, k).mul(a, along, options);
+    };
+}

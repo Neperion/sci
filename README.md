@@ -1,7 +1,7 @@
 # sci
 
 Scientific computing for [Nox](https://github.com/Neperion/nox), written in Nox:
-arrays, linear algebra, and NumPy's files. No BLAS, no LAPACK, no C compiler.
+arrays, linear algebra, eigenvalues, and NumPy's files. No BLAS, no LAPACK, no C compiler.
 
 ```nox
 std := import("std.nox");
@@ -65,6 +65,9 @@ with the program above as `program.nox`.
 | multiply matrices | `m.mul(a, other)` | [threads](examples/threads.nox) |
 | solve a system | `m.solve(a, b)`, or `m.lu(a)` to solve several; `m.cholesky(a)` for a symmetric one, twice as fast | [solve](examples/solve.nox) |
 | fit a curve | `m.least_squares(a, b)` | [fit](examples/fit.nox) |
+| find eigenvalues of a symmetric matrix | `m.eigen_symmetric(a)`, or `m.eigenvalues_symmetric(a)` without the vectors | [springs](examples/springs.nox) |
+| find singular values, the rank, the main directions of data | `m.svd(a)`, `m.singular_values(a)` | [directions](examples/directions.nox) |
+| solve what has no answer or many | `m.svd(a)`, then its `solve` | [directions](examples/directions.nox) |
 | invert, find a determinant | `m.inverse(a)`, `m.determinant(a)` | [solve](examples/solve.nox) |
 | share arrays with Python | `npy.load`, `npy.save` | [numpy_files](examples/numpy_files.nox) |
 
@@ -91,8 +94,8 @@ Build programs that compute with `-O fast`.
 
 ## What isn't there yet
 
-Eigenvalues, singular values, Fourier transforms and statistics come next. There
-are no complex numbers, no sparse matrices and nothing on the graphics card.
+Fourier transforms and statistics come next, then the eigenvalues of matrices that
+aren't symmetric. There are no complex numbers, no sparse matrices and nothing on the graphics card.
 [The whole list](docs/design.md#what-isnt-there), and what is slower than it
 should be.
 

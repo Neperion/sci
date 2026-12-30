@@ -16,6 +16,9 @@ Error := union {
     overlap:,                    // the result would be written over what is still read
     singular:,                   // no solution, or more than one
     not_positive_definite:,      // no Cholesky factor
+    not_symmetric:,              // an item differs from the one that mirrors it
+    not_finite:,                 // an item is infinite, or not a number
+    no_convergence:,             // the steps to the answer didn't come to an end
     npy: npy.Error,              // a file couldn't be read or written
 };
 
@@ -31,6 +34,9 @@ Error.describe := proc(self: Self) -> *str {
         .overlap do { return "the result shares memory with what is read"& }
         .singular do { return "the matrix is singular"& }
         .not_positive_definite do { return "the matrix isn't positive definite"& }
+        .not_symmetric do { return "the matrix isn't symmetric"& }
+        .not_finite do { return "an item is infinite or not a number"& }
+        .no_convergence do { return "no answer was found in a reasonable number of steps"& }
         .npy => e: do { return e.describe() }
     }
 };

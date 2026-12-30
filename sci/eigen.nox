@@ -1,0 +1,260 @@
+// Eigenvalues and eigenvectors: the vectors that a square matrix only makes
+// longer or shorter, and by how much.
+//
+//   e := try m.eigen_symmetric(a);
+//   defer e mut&.drop(a);
+//   e.values.at([0]);                   // the smallest
+//   e.vectors.column(0);                // its vector, of length 1
+//
+// The matrix is made one that has numbers on its diagonal and beside it only,
+// by reflections (Householder's), a few columns at a time as LAPACK does.
+// `tridiagonal.nox` finds the eigenvalues of that one.
+
+export { SymmetricEigen, to_three_diagonals }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+reflections := import("reflections.nox");
+runs := import("runs.nox");
+sums := import("sums.nox");
+tridiagonal := import("tridiagonal.nox");
+is_symmetric := import("symmetric.nox").is_symmetric;
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Matrix := array.Matrix;
+Vector := array.Vector;
+row_of := array.row_of;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+
+// The eigenvalues of a symmetric matrix and their vectors: the matrix is
+// vectors · diag(values) · vectorsᵀ.
+SymmetricEigen := proc(T: type) -> type {
+    return struct {
+        // from the smallest to the largest
+        values: Vector(T),
+        // In column k the one of `values.at([k])`: each has the length 1, and they
+        // are at right angles to each other.
+        vectors: Matrix(T),
+    };
+};
+
+// How many columns are worked on before the rest of the matrix is.
+PANEL := 32;
+
+with T: type {
+    // Frees both, which are undefined afterwards.
+    SymmetricEigen(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.values mut&.drop(a);
+        this*.vectors mut&.drop(a);
+        this* = undefined;
+    };
+
+    require(T == f64 or T == f32, "eigenvalues are for matrices of f32 and f64");
+
+    // The eigenvalues of a symmetric matrix, going up, and their vectors.
+    // `.not_symmetric` when an item differs from its mirror image by more than
+    // rounding makes. (A vector turned round is one too: of the two, this gives the
+    // one whose first large item is above 0.)
+    Array(T, 2).eigen_symmetric := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, SymmetricEigen(T)) {
+        n := self.shape[0];
+        scale := try symmetric_scale(self);
+        m := try lower_copy(a, self, scale);
+        defer m mut&.drop(a);
+        values := try Vector(T).new(a, [n]);
+        @undo defer values mut&.drop(a);
+        beside := try Matrix(T).new(a, [2, n]);
+        defer beside mut&.drop(a);
+        (e:, sizes:) = (row_of(beside, 0), row_of(beside, 1));
+        try to_three_diagonals(a, m, values.memory, e, sizes, options);
+        // (each vector is a run: a row here, a column of the result)
+        rows := try Matrix(T).new(a, [n, n]);
+        @undo_rows defer rows mut&.drop(a);
+        try tridiagonal.solve(a, values.memory, e, rows, options);
+        // (row i of `m` has the reflection that took away its items)
+        if n > 1 { try reflections.turn_rows(a, rows.part(1, 0, n - 1), m.slice([.{ .from = 1 }, .{ .to = n - 1 }]), sizes[1..], .lower, options) }
+        for i: in 0..n { reflections.point_up(row_of(rows, i), row_of(rows, i)[..0]) }
+        for x: in values.memory { x* /= scale }
+        vectors := rows.transpose();
+        vectors.memory = rows.memory;
+        break @undo;
+        break @undo_rows;
+        return .{ .values = values, .vectors = vectors };
+    };
+
+    // The eigenvalues of a symmetric matrix alone, going up: less than half the
+    // work of `eigen_symmetric`.
+    Array(T, 2).eigenvalues_symmetric := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Vector(T)) {
+        n := self.shape[0];
+        scale := try symmetric_scale(self);
+        m := try lower_copy(a, self, scale);
+        defer m mut&.drop(a);
+        values := try Vector(T).new(a, [n]);
+        @undo defer values mut&.drop(a);
+        beside := try Matrix(T).new(a, [2, n]);
+        defer beside mut&.drop(a);
+        try to_three_diagonals(a, m, values.memory, row_of(beside, 0), row_of(beside, 1), options);
+        try tridiagonal.values_only(values.memory, row_of(beside, 0));
+        for x: in values.memory { x* /= scale }
+        break @undo;
+        return values;
+    };
+
+    // `scale_of` for a matrix that must be square and symmetric.
+    symmetric_scale := proc(m: Matrix(T)) -> Result(Error, T) {
+        if m.shape[0] != m.shape[1] {
+            return .not_square;
+        }
+        scale := try reflections.scale_of(m);
+        if !is_symmetric(m) {
+            return .not_symmetric;
+        }
+        return scale;
+    };
+
+    // The items on and below the diagonal, scaled, in a matrix of their own.
+    lower_copy := proc(a: Allocator, m: Matrix(T), scale: T) -> Result(Error, Matrix(T)) {
+        out := try Matrix(T).new(a, m.shape);
+        for i: in 0..m.shape[0] {
+            to := row_of(out, i);
+            if m.row(i).run()? => from: {
+                for x: in to[..i + 1], y: in from[..i + 1] { x* = y* * scale }
+            } else {
+                for x: in to[..i + 1], j: in 0.. { x* = m.at([i, j]) * scale }
+            }
+        }
+        return out;
+    };
+
+    // Makes `m`, of which only the items on and below the diagonal are there,
+    // one with a diagonal `d` and `e` beside it: m = Q · that · Qᵀ. Row i of `m`
+    // becomes the reflection that took away its items, all but the last,
+    // which is 1; `sizes` has their t. Q is the last one times the one before
+    // it... times the first.
+    to_three_diagonals := proc(a: Allocator, m: Matrix(T), d: *mut []T, e: *mut []T, sizes: *mut []T, options: Options) -> Result(Error) {
+        n := m.shape[0];
+        if n == 0 {
+            return .ok;
+        }
+        // the vectors v of some rows, then the w that belong to them; and the same
+        // two the other way round
+        both := try Matrix(T).new(a, [2 * PANEL, n]);
+        defer both mut&.drop(a);
+        turned := try Matrix(T).new(a, [2 * PANEL, n]);
+        defer turned mut&.drop(a);
+        room := try a.alloc(T, PARTS * n if n >= LARGE else 0);
+        defer a.free(room);
+        end := n;                                // the rows that are left
+        while end > 1 {
+            wide := math.min(PANEL, end - 1);
+            for k: in 0..wide {
+                i := end - 1 - k;
+                row := row_of(m, i);
+                // what the reflections before it do to this row
+                for p: in 0..k {
+                    (v:, w:) = (row_of(both, p), row_of(both, PANEL + p));
+                    (vi:, wi:) = (v[i]*, w[i]*);
+                    for x: in row[..i + 1], y: in v[..i + 1], z: in w[..i + 1] { x* -= vi * z* + wi * y* }
+                }
+                d[i]* = row[i]*;
+                t := reflections.reflection(row[i - 1], row[..i - 1]);
+                sizes[i]* = t;
+                e[i - 1]* = row[i - 1]*;
+                row[i - 1]* = 1.0;
+                (v:, w:) = (row_of(both, k)[..i], row_of(both, PANEL + k)[..i]);
+                v[..] = row[..i];
+                // w = t · (what m is by now) · v, less a part of v
+                try symmetric_by_vector(m, v, w, room, options);
+                for p: in 0..k {
+                    (v2:, w2:) = (row_of(both, p)[..i], row_of(both, PANEL + p)[..i]);
+                    along_w := sums.dot_run(w2.ptr, 1, v.ptr, 1, i);
+                    along_v := sums.dot_run(v2.ptr, 1, v.ptr, 1, i);
+                    for x: in w, y: in v2, z: in w2 { x* -= along_w * y* + along_v * z* }
+                }
+                half := t * sums.dot_run(w.ptr, 1, v.ptr, 1, i) / 2.0;
+                for x: in w, y: in v { x* = t * (x* - half * y*) }
+            }
+            end -= wide;
+            // both products at once: v·wᵀ + w·vᵀ
+            for k: in 0..wide {
+                row_of(turned, k)[..end] = row_of(both, PANEL + k)[..end];
+                row_of(turned, wide + k)[..end] = row_of(both, k)[..end];
+                if wide < PANEL { row_of(both, wide + k)[..end] = row_of(both, PANEL + k)[..end] }
+            }
+            left := both.slice([.{ .to = 2 * wide }, .{ .to = end }]).transpose();
+            right := turned.slice([.{ .to = 2 * wide }, .{ .to = end }]);
+            try multiply.add_below(a, m.slice([.{ .to = end }, .{ .to = end }]), -1.0, left, right, options);
+        }
+        d[0]* = m.at([0, 0]);
+        return .ok;
+    };
+
+    // out = m · v for the first rows and columns of a symmetric `m`, of which only
+    // the items on and below the diagonal are read, each once. `room` is for
+    // PARTS times as many items as `v` has.
+    symmetric_by_vector := proc(m: Matrix(T), v: *[]T, out: *mut []T, room: *mut []T, options: Options) -> Result(Error) {
+        n := v.len;
+        if n < LARGE {
+            for x: in out { x* = 0.0 }
+            add_rows(m, 0, n, v, out, options);
+            return .ok;
+        }
+        // The rows in a few parts with as many items each, which add to vectors of
+        // their own. (With or without threads, for the same last digits.)
+        work: Parts(T) = .{ .m = m, .v = v, .room = room, .options = options };
+        try multiply.share(PARTS, n * n / 2, options, proc(from: usize, to: usize, w: Parts(T)) {
+            n := w.v.len;
+            for part: in from..to {
+                own := w.room[part * n..(part + 1) * n];
+                for x: in own { x* = 0.0 }
+                add_rows(w.m, row_at(part, n), row_at(part + 1, n), w.v, own, w.options);
+            }
+        }, work);
+        out[..] = room[..n];
+        for part: in 1..PARTS { runs.add_scaled_run(out, 1.0, room[part * n..(part + 1) * n]) }
+        return .ok;
+    };
+
+    // out += what the items of the rows from..to do, on both sides of the diagonal.
+    add_rows := proc(m: Matrix(T), from: usize, to: usize, v: *[]T, out: *mut []T, options: Options) {
+        i := from;
+        while i + 4 <= to {
+            // four rows up to their triangle, then that
+            along := runs.four_rows(.both, row_of(m, i).ptr, m.strides[0], i, [v[i]*, v[i + 1]*, v[i + 2]*, v[i + 3]*], v.ptr, out.ptr, options.same_everywhere);
+            for r: in 0..4 {
+                row := row_of(m, i + r)[i..];
+                sum := along[r];
+                for c: in 0..r {
+                    sum += row[c]* * v[i + c]*;
+                    out[i + c]* += row[c]* * v[i + r]*;
+                }
+                out[i + r]* += sum + row[r]* * v[i + r]*;
+            }
+            i += 4;
+        }
+        for k: in i..to {
+            row := row_of(m, k);
+            out[k]* += sums.dot_run(row.ptr, 1, v.ptr, 1, k) + row[k]* * v[k]*;
+            runs.add_scaled_run(out[..k], v[k]*, row[..k]);
+        }
+    };
+}
+
+// From this many rows on, a product with a vector is made in parts.
+LARGE := 256;
+PARTS := 8;
+
+Parts := proc(T: type) -> type {
+    return struct { m: Matrix(T), v: *[]T, room: *mut []T, options: Options };
+};
+
+// The row where a part begins: each has about as many items below the diagonal.
+row_at := proc(part: usize, n: usize) -> usize {
+    return usize.from(f64.from(n) * math.sqrt(f64.from(part) / PARTS)) / 4 * 4 if part < PARTS else n;
+};

@@ -3,10 +3,11 @@
 // same operations in the same order without, so that the results are the same
 // on every processor.
 
-export { add_scaled_run, dot_lanes, largest_run, smallest_run, AT_ONCE }
+export { add_scaled_run, dot_lanes, four_rows, four_wide, largest_run, smallest_run, AT_ONCE, Part }
 
 std := import("std.nox");
 builtin := import("builtin");
+Vec := builtin.Vec;
 
 // A sum of floats is made of as many sums as this many bytes hold, which eight
 // registers of 16 bytes do or four of 32. Fewer would wait for each other: an
@@ -108,6 +109,91 @@ with T: type {
         for x: in p[count * L..] {
             if x* > out if largest else x* < out or x* != x* { out = x* }
         }
+        return out;
+    };
+}
+
+// What `four_rows` does.
+Part := union {
+    add:,                        // y += k · rows
+    dot:,                        // the answer is rows · x
+    both:,
+};
+
+with T: type {
+    // Four rows of a matrix at once, from left to right or from top to bottom, or
+    // both ways: a matrix that is read once for both is read half as often, which
+    // is most of the time where it is larger than the cache.
+    //
+    // (With the instruction that multiplies and adds in one step, where there is
+    // one, unless `same_everywhere`.)
+    four_rows := proc(part: compl Part, p: [*]T, step: isize, n: usize, k: [4]T, x: [*]T, y: [*mut]T, same_everywhere: bool) -> [4]T {
+        out: [4]T = [0].repeat(4);
+        done: usize = 0;
+        if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
+            if n >= 64 / T.size and !same_everywhere and std.cpu.has(.avx512f) {
+                done = n * T.size / 64 * (64 / T.size);
+                out = four_wide(part, p, step, done, k, x, y, true);
+            } else if n >= 32 / T.size and !same_everywhere and std.cpu.has(.avx2) and std.cpu.has(.fma) {
+                done = n * T.size / 32 * (32 / T.size);
+                out = four_wide(part, p, step, done, k, x, y, false);
+            }
+        }
+        (p0:, p1:, p2:, p3:) = (p, p + step, p + 2 * step, p + 3 * step);
+        L := 32 / T.size;
+        V := Vec(L, T);
+        (s0:, s1:, s2:, s3:) = (V.splat(0.0), V.splat(0.0), V.splat(0.0), V.splat(0.0));
+        while done + L <= n {
+            (a0:, a1:, a2:, a3:) = (V.from(p0[done..done + L]), V.from(p1[done..done + L]), V.from(p2[done..done + L]), V.from(p3[done..done + L]));
+            if part != .add {
+                v := V.from(x[done..done + L]);
+                s0 += a0 * v;
+                s1 += a1 * v;
+                s2 += a2 * v;
+                s3 += a3 * v;
+            }
+            if part != .dot {
+                (V.from(y[done..done + L]) + (a0 * k[0] + a1 * k[1]) + (a2 * k[2] + a3 * k[3])).store(y[done..done + L]);
+            }
+            done += L;
+        }
+        for i: in done..n {
+            (a0:, a1:, a2:, a3:) = (p0[i]*, p1[i]*, p2[i]*, p3[i]*);
+            if part != .add {
+                v := x[i]*;
+                out[0] += a0 * v;
+                out[1] += a1 * v;
+                out[2] += a2 * v;
+                out[3] += a3 * v;
+            }
+            if part != .dot { y[i]* += (a0 * k[0] + a1 * k[1]) + (a2 * k[2] + a3 * k[3]) }
+        }
+        return [out[0] + s0.sum(), out[1] + s1.sum(), out[2] + s2.sum(), out[3] + s3.sum()];
+    };
+
+    // The same with registers of 64 bytes, or of 32: `n` is a multiple of what
+    // one holds. (Shared so that the tests can ask for either.)
+    four_wide := proc(part: compl Part, p: [*]T, step: isize, n: usize, k: [4]T, x: [*]T, y: [*mut]T, widest: compl bool) -> [4]T {
+        P := "ps" if T == f32 else "pd";
+        S := "ss" if T == f32 else "sd";
+        R := "%zmm" if widest else "%ymm";
+        W := 64 if widest else 32;
+        B := T.size;
+        L := W / T.size;
+        CLEAR := "vpxorq" if widest else "vpxor";
+        ADD := part != .dot;
+        DOT := part != .add;
+        START := f"{CLEAR} {R}4, {R}4, {R}4\n{CLEAR} {R}5, {R}5, {R}5\n{CLEAR} {R}6, {R}6, {R}6\n{CLEAR} {R}7, {R}7, {R}7\nvbroadcast{S} (%[k]), {R}8\nvbroadcast{S} {B}(%[k]), {R}9\nvbroadcast{S} {2 * B}(%[k]), {R}10\nvbroadcast{S} {3 * B}(%[k]), {R}11\n";
+        ROW_0 := f"vmovu{P} (%[p]), {R}2\n".cat(f"vmul{P} {R}8, {R}2, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}2, {R}4\n" if DOT else "");
+        ROW_1 := f"vmovu{P} (%[p],%[step]), {R}3\n".cat(f"vfmadd231{P} {R}9, {R}3, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}3, {R}5\n" if DOT else "");
+        ROW_2 := f"vmovu{P} (%[p],%[step],2), {R}2\n".cat(f"vfmadd231{P} {R}10, {R}2, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}2, {R}6\n" if DOT else "");
+        ROW_3 := f"vmovu{P} (%[q]), {R}3\n".cat(f"vfmadd231{P} {R}11, {R}3, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}3, {R}7\n" if DOT else "");
+        STORE := f"vadd{P} (%[y]), {R}0, {R}0\nvmovu{P} {R}0, (%[y])\n" if ADD else "";
+        sums: [4][L]T = undefined;
+        times := k;
+        _ = builtin.assemble(f"{START}1:\nvmovu{P} (%[x]), {R}1\n{ROW_0}{ROW_1}{ROW_2}{ROW_3}{STORE}addq ${W}, %[p]\naddq ${W}, %[q]\naddq ${W}, %[x]\naddq ${W}, %[y]\ndecq %[count]\njne 1b\nvmovu{P} {R}4, (%[out])\nvmovu{P} {R}5, {W}(%[out])\nvmovu{P} {R}6, {2 * W}(%[out])\nvmovu{P} {R}7, {3 * W}(%[out])\nvzeroupper", .{ .p = p, .q = p + 3 * step, .step = step * isize.from(T.size), .x = x, .y = y, .count = n / L, .k = times&, .out = sums mut& }, struct { p: [*]T, q: [*]T, x: [*]T, y: [*mut]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true });
+        out: [4]T = undefined;
+        for lanes: in sums, to: in out mut& { to* = Vec(L, T).from(lanes).sum() }
         return out;
     };
 }

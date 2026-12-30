@@ -46,6 +46,12 @@ function main()
     timed(() -> cholesky(p), "Cholesky")
     timed(() -> qr(m), "QR")
     timed(() -> tall \ v, "least squares, 1000 by 100")
+    even = Symmetric(m + m')
+    timed(() -> eigen(even), "eigen, symmetric")
+    timed(() -> eigvals(even), "eigenvalues, symmetric")
+    timed(() -> svd(m), "SVD")
+    timed(() -> svdvals(m), "singular values")
+    timed(() -> svd(tall), "SVD, 1000 by 100")
 end
 
 main()

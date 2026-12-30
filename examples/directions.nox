@@ -1,0 +1,35 @@
+// What a table of measurements is made of: the few directions that hold most of
+// it (its principal components), found with singular values.
+//
+//   nox run examples/directions.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+
+    // height, arm span and weight of six people
+    people := try Matrix(f64).from_rows(a, [[162.0, 160.0, 55.0], [175.0, 176.0, 72.0], [181.0, 183.0, 70.0], [168.0, 167.0, 66.0], [190.0, 193.0, 88.0], [158.0, 157.0, 50.0]]&);
+    defer people mut&.drop(a);
+
+    // each less the average of its column
+    average := try people.mean_axis(a, 0);
+    defer average mut&.drop(a);
+    apart := try people.sub(a, try average.repeat(0, 6));
+    defer apart mut&.drop(a);
+
+    s := try apart.svd(a);
+    defer s mut&.drop(a);
+    whole := try s.values.dot(s.values);
+    for k: in 0..3 {
+        size := s.values.at([k]);
+        println(f"{100.0 * size * size / whole#4.1}% along {s.right.column(k)&.fmt()}");
+    }
+
+    // height and arm span say almost the same: with a tolerance of 2%, two of
+    // the three columns are enough
+    println(f"rank {s.rank()}, or {s.rank(0.02)} with a tolerance of 2%");
+    return .ok;
+};

@@ -80,6 +80,32 @@ test_memory_runs_out := proc() -> Result(Error) {
         return .ok;
     });
     try run_short(proc(l:) -> {
+        e := try square.eigen_symmetric(l);
+        e mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try square.eigenvalues_symmetric(l);
+        x mut&.drop(l);
+        return .ok;
+    });
+    for some: in [m, tall, tall.transpose()] {
+        try run_short(proc(l:) -> {
+            s := try some.svd(l);
+            defer s mut&.drop(l);
+            x := try s.inverse(l);
+            x mut&.drop(l);
+            y := try s.solve(l, some.part(1, 0, 3));
+            y mut&.drop(l);
+            return .ok;
+        });
+        try run_short(proc(l:) -> {
+            x := try some.singular_values(l);
+            x mut&.drop(l);
+            return .ok;
+        });
+    }
+    try run_short(proc(l:) -> {
         x := try m.add(l, m);
         x mut&.drop(l);
         return .ok;

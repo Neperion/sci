@@ -1,0 +1,452 @@
+// The eigenvalues and eigenvectors of a symmetric matrix that has numbers on
+// its diagonal and beside it only, found in halves (Cuppen 1981, Gu and
+// Eisenstat 1994). Most of the work is in products of matrices, and much of it
+// falls away where the halves have eigenvalues in common. (Used inside sci
+// only.)
+
+export { merge_places, put_in_order, rotate, solve, sort_places, swap, values_only }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+joining := import("secular.nox");
+multiply := import("multiply.nox");
+epsilon := import("condition.nox").epsilon;
+math := std.math;
+Vec := builtin.Vec;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+row_of := array.row_of;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+share := multiply.share;
+Kind := joining.Kind;
+Roots := joining.Roots;
+
+// Up to this many rows are done by turning two at a time.
+SMALL := 32;
+// Rounds of that for one eigenvalue at most; two are usual.
+ROUNDS := 60;
+
+// What `solve` works with: the matrix, its vectors, and room.
+Work := proc(T: type) -> type {
+    return struct {
+        a: Allocator,
+        options: Options,
+        // the diagonal; then the eigenvalues
+        d: *mut []T,
+        // beside the diagonal
+        e: *mut []T,
+        // the vectors, each a row
+        rows: Matrix(T),
+        // which row has the smallest eigenvalue, which the next...
+        order: *mut []usize,
+        // numbers below this are nothing beside the whole matrix, whatever the
+        // half they are in looks like
+        nothing: T,
+        // room
+        z: *mut []T,
+        d2: *mut []T,
+        z2: *mut []T,
+        roots: *mut []T,
+        products: *mut []T,
+        kinds: *mut []Kind,
+        kept: *mut []usize,
+        done: *mut []usize,
+        moved: *mut []usize,
+        sorted: *mut []usize,
+        packed: *mut []T,
+        turned: *mut []T,
+    };
+};
+
+// What the threads need to find roots, and then vectors.
+Join := proc(T: type) -> type {
+    return struct {
+        roots: Roots(T),
+        found: *mut []T,
+        turned: Matrix(T),
+        z: *[]T,
+        kept: *[]usize,
+        kinds: *[]Kind,
+        room: *mut []T,
+    };
+};
+
+with T: type {
+    // Makes `d` the eigenvalues, going up, of the matrix with `d` on its
+    // diagonal and `e` beside it, and row k of `rows` (n by n, each row a run)
+    // the vector of the eigenvalue k. `e` is used up.
+    solve := proc(a: Allocator, d: *mut []T, e: *mut []T, rows: Matrix(T), options: Options) -> Result(Error) {
+        n := d.len;
+        rows.fill(0.0);
+        rows.diagonal().fill(1.0);
+        if n == 0 {
+            return .ok;
+        }
+        largest: T = 0.0;
+        for x: in d { largest = math.max(largest, math.abs(x*)) }
+        for x: in e[..n - 1] { largest = math.max(largest, math.abs(x*)) }
+        if largest == 0.0 {
+            return .ok;
+        }
+        numbers := try a.alloc(T, 5 * n + 2 * n * n);
+        defer a.free(numbers);
+        places := try a.alloc(usize, 5 * n);
+        defer a.free(places);
+        kinds := try a.alloc(Kind, n);
+        defer a.free(kinds);
+        work: Work(T) = .{
+            .a = a,
+            .options = options,
+            .d = d,
+            .e = e,
+            .rows = rows,
+            .order = places[..n],
+            .nothing = largest * epsilon(T) * math.sqrt(epsilon(T)),
+            .z = numbers[..n],
+            .d2 = numbers[n..2 * n],
+            .z2 = numbers[2 * n..3 * n],
+            .roots = numbers[3 * n..4 * n],
+            .products = numbers[4 * n..5 * n],
+            .kinds = kinds,
+            .kept = places[n..2 * n],
+            .done = places[2 * n..3 * n],
+            .moved = places[3 * n..4 * n],
+            .sorted = places[4 * n..],
+            .packed = numbers[5 * n..5 * n + n * n],
+            .turned = numbers[5 * n + n * n..],
+        };
+        try halves(work, 0, n);
+        put_in_order(d, rows, work.order, work.packed);
+        return .ok;
+    };
+
+    // Sorts eigenvalues and their vectors: `order` says where each is.
+    // `room` holds as many items as `rows`.
+    put_in_order := proc(d: *mut []T, rows: Matrix(T), order: *[]usize, room: *mut []T) {
+        n := d.len;
+        for from: in order, to: in 0.. { room[to]* = d[from*]* }
+        d[..] = room[..n];
+        sorted := Matrix(T).over(room, rows.shape);
+        for from: in order, to: in 0.. { row_of(sorted, to)[..] = row_of(rows, from*) }
+        for to: in 0..n { row_of(rows, to)[..] = row_of(sorted, to) }
+    };
+
+    // Solves the rows and columns from `at` on, `n` of them.
+    halves := proc(work: Work(T), at: usize, n: usize) -> Result(Error) {
+        if n <= SMALL {
+            d := work.d[at..at + n];
+            part := work.rows.slice([.{ .from = at, .to = at + n }, .{ .from = at, .to = at + n }]);
+            try turn(d, work.e[at..at + n], part, work.nothing);
+            sort_places(work.order[at..at + n], d);
+            return .ok;
+        }
+        // what joins the halves, taken out of both: |joint| · (1, ±1)·(1, ±1)ᵀ
+        half := n / 2;
+        joint := work.e[at + half - 1]*;
+        work.d[at + half - 1]* -= math.abs(joint);
+        work.d[at + half]* -= math.abs(joint);
+        try halves(work, at, half);
+        try halves(work, at + half, n - half);
+        return join(work, at, half, n, joint);
+    };
+
+    // Where the smallest of `d` is, where the next...
+    sort_places := proc(order: *mut []usize, d: *[]T) {
+        for i: in 0..d.len {
+            to := i;
+            while to > 0 and d[order[to - 1]*]* > d[i]* {
+                order[to]* = order[to - 1]*;
+                to -= 1;
+            }
+            order[to]* = i;
+        }
+    };
+
+    // Two such lists as one: the second counts from the end of the first.
+    merge_places := proc(out: *mut []usize, first: *[]usize, second: *[]usize, from: usize, d: *[]T) {
+        (i: usize, j: usize) = (0, 0);
+        for to: in out {
+            if j == second.len or i < first.len and d[first[i]*]* <= d[from + second[j]*]* {
+                to* = first[i]*;
+                i += 1;
+            } else {
+                to* = from + second[j]*;
+                j += 1;
+            }
+        }
+    };
+
+    // Makes one of two halves that are solved, from `at` and `at + half` on.
+    join := proc(work: Work(T), at: usize, half: usize, n: usize, joint: T) -> Result(Error) {
+        d := work.d[at..at + n];
+        rows := work.rows.slice([.{ .from = at, .to = at + n }, .{ .from = at, .to = at + n }]);
+        order := work.order[at..at + n];
+        kinds := work.kinds[..n];
+        // With both halves made diagonal, (1, ±1) is `z`: the last items of the
+        // first one's vectors and the first items of the second's.
+        z := work.z[..n];
+        weight := 2.0 * math.abs(joint);
+        one: T = 0.70710678118654752440;         // (so that |z| is 1)
+        for i: in 0..half {
+            z[i]* = rows.at([i, half - 1]) * one;
+            kinds[i]* = .first;
+        }
+        for i: in half..n {
+            z[i]* = rows.at([i, half]) * math.copysign(one, joint);
+            kinds[i]* = .second;
+        }
+        sorted := work.sorted[..n];
+        merge_places(sorted, order[..half], order[half..], half, d);
+
+        // Rows that `z` leaves alone are done. So is one of two that have the
+        // same eigenvalue: those are turned until it is left alone.
+        largest: T = 0.0;
+        for x: in d { largest = math.max(largest, math.abs(x*)) }
+        tolerance := math.max(8.0 * epsilon(T) * math.max(largest, weight), work.nothing);
+        (k: usize, finished: usize) = (0, 0);
+        before: ?usize = null;
+        for place: in sorted {
+            j := place*;
+            if weight * math.abs(z[j]*) <= tolerance {
+                work.done[finished]* = j;
+                finished += 1;
+                continue;
+            }
+            if before? => i: {
+                size := math.hypot(z[i]*, z[j]*);
+                (c:, s:) = (z[j]* / size, z[i]* / size);
+                if math.abs((d[j]* - d[i]*) * c * s) <= tolerance {
+                    z[j]* = size;
+                    if kinds[i]* != kinds[j]* {
+                        kinds[i]* = .both;
+                        kinds[j]* = .both;
+                    }
+                    rotate(row_of(rows, i), row_of(rows, j), c, -s);
+                    (di:, dj:) = (d[i]*, d[j]*);
+                    d[i]* = di * c * c + dj * s * s;
+                    d[j]* = di * s * s + dj * c * c;
+                    work.done[finished]* = i;
+                    finished += 1;
+                } else {
+                    work.kept[k]* = i;
+                    k += 1;
+                }
+            }
+            before = j;
+        }
+        if before? => i: {
+            work.kept[k]* = i;
+            k += 1;
+        }
+        done := work.done[..finished];
+        kept := work.kept[..k];
+        if k > 0 {
+            for i: in kept, x: in work.d2[..k], y: in work.z2[..k] {
+                x* = d[i*]*;
+                y* = z[i*]*;
+            }
+            turned := Matrix(T).over(work.turned, [k, k]);
+            roots: Roots(T) = .{ .d = work.d2[..k], .squares = false, .z = work.z2[..k], .weight = weight };
+            products := work.products[..k];
+            job: Join(T) = .{ .roots = roots, .found = work.roots[..k], .turned = turned, .z = products, .kept = kept, .kinds = kinds, .room = work.packed };
+            try share(k, k * k, work.options, proc(from: usize, to: usize, w: Join(T)) { find_roots(from, to, w) }, job);
+            for x: in products { x* = 1.0 }
+            for j: in 0..k { roots.include(j, row_of(turned, j), products) }
+            roots.exact(products);
+            try share(k, k * k, work.options, proc(from: usize, to: usize, w: Join(T)) { make_vectors(from, to, w) }, job);
+
+            for i: in done, x: in z { x* = d[i*]* }
+            moved := work.moved[..finished];
+            joining.make_room(kept, done, moved);
+            try joining.combine(work.a, rows, half, kept, kinds, turned, done, moved, work.packed, work.options);
+            d[..k] = work.roots[..k];
+            for i: in done, x: in z { d[i*]* = x* }
+        }
+        // both lists go up already, but for what was turned
+        for i: in 1..finished {
+            j := i;
+            while j > 0 and d[done[j - 1]*]* > d[done[j]*]* {
+                (done[j - 1]*, done[j]*) = (done[j]*, done[j - 1]*);
+                j -= 1;
+            }
+        }
+        for i: in 0..k { kept[i]* = i }
+        merge_places(order, kept, done, 0, d);
+        return .ok;
+    };
+
+    find_roots := proc(from: usize, to: usize, w: Join(T)) {
+        for j: in from..to {
+            (step:, near:) = w.roots.find(j, row_of(w.turned, j));
+            w.found[j]* = w.roots.d[near]* + step;
+        }
+    };
+
+    make_vectors := proc(from: usize, to: usize, w: Join(T)) {
+        k := w.z.len;
+        for j: in from..to {
+            row := row_of(w.turned, j);
+            sum: T = 0.0;
+            for x: in row, y: in w.z {
+                x* = y* / x*;
+                sum += x* * x*;
+            }
+            length := math.sqrt(sum);
+            for x: in row { x* /= length }
+            joining.group(row, w.kept, w.kinds, w.room[j * k..(j + 1) * k]);
+        }
+    };
+
+    // The eigenvalues and vectors of a small one, by rotations of two
+    // neighbours (the implicit QL algorithm): each round makes the first item
+    // beside the diagonal smaller, until it is nothing: `least`, or what the last
+    // digit of the largest is worth.
+    turn := proc(d: *mut []T, e: *mut []T, rows: Matrix(T), least: T) -> Result(Error) {
+        n := d.len;
+        if n == 0 {
+            return .ok;
+        }
+        e[n - 1]* = 0.0;
+        largest: T = 0.0;
+        for x: in d, y: in e { largest = math.max(largest, math.max(math.abs(x*), math.abs(y*))) }
+        nothing := math.max(largest * epsilon(T) / 4.0, least);
+        for first: in 0..n {
+            rounds: usize = 0;
+            while true {
+                last := first;
+                while last + 1 < n and math.abs(e[last]*) > math.max(nothing, (math.abs(d[last]*) + math.abs(d[last + 1]*)) * epsilon(T) / 2.0) {
+                    last += 1;
+                }
+                if last == first {
+                    break;
+                }
+                if rounds == ROUNDS {
+                    return .no_convergence;
+                }
+                if rounds == 0 and math.abs(d[last]*) < math.abs(d[first]*) {
+                    // (small numbers are found first: they must not be behind large
+                    // ones)
+                    d[first..last + 1].reverse();
+                    e[first..last].reverse();
+                    for i: in first..(first + last + 1) / 2 { swap(row_of(rows, i), row_of(rows, first + last - i)) }
+                }
+                rounds += 1;
+                g := (d[first + 1]* - d[first]*) / (2.0 * e[first]*);
+                r := math.hypot(g, 1.0);
+                g = d[last]* - d[first]* + e[first]* / (g + math.copysign(r, g));
+                (c: T, s: T, p: T) = (1.0, 1.0, 0.0);
+                early := false;
+                for i: in first..last by -1 {
+                    f := s * e[i]*;
+                    b := c * e[i]*;
+                    r = math.hypot(f, g);
+                    e[i + 1]* = r;
+                    if r == 0.0 {
+                        d[i + 1]* -= p;
+                        e[last]* = 0.0;
+                        early = true;
+                        break;
+                    }
+                    s = f / r;
+                    c = g / r;
+                    g = d[i + 1]* - p;
+                    r = (d[i]* - g) * s + 2.0 * c * b;
+                    p = s * r;
+                    d[i + 1]* = g + p;
+                    g = c * r - b;
+                    rotate(row_of(rows, i), row_of(rows, i + 1), c, -s);
+                }
+                if !early {
+                    d[first]* -= p;
+                    e[first]* = g;
+                    e[last]* = 0.0;
+                }
+            }
+        }
+        return .ok;
+    };
+
+    swap := proc(x: *mut []T, y: *mut []T) {
+        for p: in x, q: in y { (p*, q*) = (q*, p*) }
+    };
+
+    // Turns two vectors: x becomes c·x + s·y, and y becomes c·y − s·x.
+    rotate := proc(x: *mut []T, y: *mut []T, c: T, s: T) {
+        L := 16;
+        V := Vec(L, T);
+        whole := x.len / L * L;
+        for at: in 0..whole by L {
+            p := V.from(x[at..at + L]);
+            q := V.from(y[at..at + L]);
+            (p * c + q * s).store(x[at..at + L]);
+            (q * c - p * s).store(y[at..at + L]);
+        }
+        for p: in x[whole..], q: in y[whole..] {
+            (px:, qx:) = (p*, q*);
+            p* = c * px + s * qx;
+            q* = c * qx - s * px;
+        }
+    };
+
+    // Makes `d` the eigenvalues alone, going up. `e` is used up. (The same
+    // rotations, without a square root: Pal, Walker and Kahan's.)
+    values_only := proc(d: *mut []T, e: *mut []T) -> Result(Error) {
+        n := d.len;
+        if n == 0 {
+            return .ok;
+        }
+        e[n - 1]* = 0.0;
+        largest: T = 0.0;
+        for x: in d, y: in e { largest = math.max(largest, math.max(math.abs(x*), math.abs(y*))) }
+        nothing := (largest * epsilon(T) / 4.0) * (largest * epsilon(T) / 4.0);
+        half_step := epsilon(T) / 2.0;
+        for y: in e { y* *= y* }
+        for first: in 0..n {
+            rounds: usize = 0;
+            while true {
+                last := first;
+                while last + 1 < n and e[last]* > math.max(nothing, math.abs(d[last]* * d[last + 1]*) * half_step * half_step) {
+                    last += 1;
+                }
+                if last == first {
+                    break;
+                }
+                if rounds == ROUNDS {
+                    return .no_convergence;
+                }
+                if rounds == 0 and math.abs(d[last]*) < math.abs(d[first]*) {
+                    d[first..last + 1].reverse();
+                    e[first..last].reverse();
+                }
+                rounds += 1;
+                beside := math.sqrt(e[first]*);
+                shift := (d[first + 1]* - d[first]*) / (2.0 * beside);
+                shift = d[first]* - beside / (shift + math.copysign(math.hypot(shift, 1.0), shift));
+                (c: T, s: T) = (1.0, 0.0);
+                gamma := d[last]* - shift;
+                p := gamma * gamma;
+                for i: in first..last by -1 {
+                    b := e[i]*;
+                    r := p + b;
+                    if i + 1 != last { e[i + 1]* = s * r }
+                    c_before := c;
+                    c = p / r;
+                    s = b / r;
+                    gamma_before := gamma;
+                    alpha := d[i]*;
+                    gamma = c * (alpha - shift) - s * gamma_before;
+                    d[i + 1]* = gamma_before + (alpha - gamma);
+                    p = gamma * gamma / c if c != 0.0 else c_before * b;
+                }
+                e[first]* = s * p;
+                d[first]* = shift + gamma;
+            }
+        }
+        std.sort.sort(d);
+        return .ok;
+    };
+}

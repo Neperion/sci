@@ -217,6 +217,32 @@ test_cholesky := proc() -> Result(Error) {
     return .ok;
 };
 
+// Columns that rounding leaves almost nothing of, down to the smallest numbers
+// there are: Q's are at right angles all the same.
+test_qr_of_little := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(18);
+    g := r mut&.random();
+    ones := try Matrix(f32).full(a, [150, 40], 1.0);
+    defer ones mut&.drop(a);
+    some := try noise(f32, a, g, 50, 20);
+    defer some mut&.drop(a);
+    few := try some.scale(a, 0x1p-128);
+    defer few mut&.drop(a);
+    for m: in [ones, few] {
+        f := try m.qr(a);
+        defer f mut&.drop(a);
+        q := try f.q(a);
+        defer q mut&.drop(a);
+        one := try q.transpose().mul(a, q);
+        defer one mut&.drop(a);
+        e := try Matrix(f32).identity(a, m.shape[1]);
+        defer e mut&.drop(a);
+        try expect(one.near(e, 1e-5));
+    }
+    return .ok;
+};
+
 test_qr := proc() -> Result(Error) {
     a := testing.allocator;
     r := std.random.Xoshiro256.new(8);

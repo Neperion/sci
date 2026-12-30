@@ -10,7 +10,7 @@
 // they are read, and a small *kernel* multiplies two strips with every number
 // it works on kept in registers. The kernel is chosen in `kernels.nox`.
 
-export { Options, SHARED, add_product, add_below, add_scaled }
+export { Options, SHARED, add_product, add_below, add_scaled, share }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -53,6 +53,21 @@ COLUMNS := 3072;
 // fewer than `SHARED` waking other threads takes longer than they save.
 SMALL := 512;
 SHARED := 1 << 20;
+
+with W: type {
+    // Does `f` for the parts 0..count, on the threads of `options` when the whole
+    // is as much as `work` multiplications and that is worth it. Each part must
+    // leave alone what the others write.
+    share := proc(count: usize, work: usize, options: Options, f: proc(from: usize, to: usize, w: W), w: W) -> Result(Error) {
+        if options.pool? => pool: and work >= SHARED / 4 {
+            size := count / (4 * (pool*&.thread_count() + 1)) + 1;
+            try pool.each(count, size, f, w);
+        } else {
+            f(0, count, w);
+        }
+        return .ok;
+    };
+}
 
 Rows := proc(T: type) -> type {
     return struct { out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1) }

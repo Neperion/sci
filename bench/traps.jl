@@ -10,6 +10,10 @@ singular = [0.1 0.2 0.3; 0.4 0.5 0.6; 0.7 0.8 0.9]
 say(() -> singular \ [1.0, 2.0, 4.0], "solve, singular")
 hilbert = [1 / (i + j - 1) for i in 1:15, j in 1:15]
 say(() -> hilbert \ (hilbert * ones(15)), "solve, Hilbert 15 (all 1)")
+slanted = [1.0 2.0; 3.0 4.0]
+say(() -> eigvals(slanted), "symmetric eigenvalues, it isn't")
+slanted[1, 2] = NaN
+say(() -> eigvals(slanted), "the same with a NaN above")
 say(() -> string(size(ones(3) .+ ones(1, 3))), "column + row")
 say(() -> sum(fill(0.1f0, 2, 10_000_000), dims=2), "sum of 1e7 f32 of 0.1, each row")
 say(() -> sum(fill(0.1f0, 10_000_000, 2), dims=1), "the same, each column")
