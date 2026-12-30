@@ -13,7 +13,7 @@ against_a_loop := proc(T: type, tolerance: T) -> Result(std.Error) {
     DEPTH := 37;
     for kernel: in kernels.all(T, room mut&) {
         (rows:, lane:, registers:) = (kernel*.rows, kernel*.lane, kernel*.registers);
-        for depth: usize in [0, 1, 2, DEPTH] {
+        for depth: usize in [1, 2, DEPTH] {
             for wide: in 1..registers + 1 {
                 columns := wide * lane;
                 x: [DEPTH * 8]T = undefined;

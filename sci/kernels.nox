@@ -21,7 +21,7 @@ Kernel := proc(T: type) -> type {
         // For one register of columns, for two and for three: adds k * (x · y)
         // to the rows by columns at `out`, whose rows are `row_step` items
         // apart. `x` holds `depth` times `rows` items, `y` `depth` times as
-        // many as there are columns.
+        // many as there are columns; `depth` is at least 1.
         run: [3]*Run(T),
     };
 };
