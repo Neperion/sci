@@ -15,6 +15,7 @@ multiply := import("multiply.nox");
 triangular := import("triangular.nox");
 math := std.math;
 require := builtin.require;
+Vec := builtin.Vec;
 Allocator := std.mem.Allocator;
 Array := array.Array;
 Matrix := array.Matrix;
@@ -22,7 +23,6 @@ Result := std.Result;
 Error := errors.Error;
 Options := multiply.Options;
 add_product := multiply.add_product;
-add_scaled := multiply.add_scaled;
 
 // A matrix with at least as many rows as columns taken apart: it is the
 // product of Q, whose columns are of length 1 and at right angles to each
@@ -45,7 +45,9 @@ Qr := proc(T: type) -> type {
 
 // How many columns are worked on one by one, before their reflections are
 // done to all the others at once.
-WIDTH := 32;
+WIDTH := 64;
+// Of those, how many before they are done to the rest of the WIDTH.
+NARROW := 8;
 
 with T: type {
     require(T == f64 or T == f32, "factorizations are for f32 and f64");
@@ -65,7 +67,7 @@ with T: type {
             wide := math.min(WIDTH, columns - left);
             panel := factors.slice([.{ .from = left }, .{ .from = left, .to = left + wide }]);
             block := blocks.slice([.{ .to = wide }, .{ .from = left, .to = left + wide }]);
-            reflect(panel, block);
+            try reflect(a, panel, block, options);
             try turn(a, panel, block, true, factors.slice([.{ .from = left }, .{ .from = left + wide }]), options);
         }
         out: Qr(T) = .{ .factors = factors, .blocks = blocks, .condition = 1.0 };
@@ -75,76 +77,133 @@ with T: type {
         return out;
     };
 
-    // Factors a few columns, one after the other, and makes the block that
-    // does their reflections at once.
-    reflect := proc(m: Matrix(T), block: Matrix(T)) {
+    // Factors a few columns, and makes the block that does their reflections at
+    // once: one half and then the other, with the first one's done to it
+    // between (Elmroth and Gustavson 2000).
+    reflect := proc(a: Allocator, m: Matrix(T), block: Matrix(T), options: Options) -> Result(Error) {
         (rows:, columns:) = (m.shape[0], m.shape[1]);
-        room: [WIDTH]T = undefined;
-        for j: in 0..columns {
-            // the reflection that leaves nothing of the column below row j
-            below := m.column(j).part(0, j + 1, rows);
-            first := m.at([j, j]);
-            length := below.norm();
-            if length == 0.0 {
-                continue;                        // nothing there already: t = 0
-            }
-            length = math.hypot(first, length);
-            r := length if first < 0.0 else -length;
-            t := (r - first) / r;
-            below.update(proc(x:) -> { return x / (first - r) });
-            m.set([j, j], r);
-            // vᵀ times every column: those on the right are reflected with it,
-            // those on the left tell how the reflections go together
-            along := array.Vector(T).over(room mut&[..columns], [columns]);
-            for k: in 0..columns { along.set([k], m.at([j, k])) }
-            for i: in j + 1..rows { add_scaled(along, m.at([i, j]), m.row(i)) }
-            right := along.part(0, j + 1, columns);
-            add_scaled(m.row(j).part(0, j + 1, columns), -t, right);
-            for i: in j + 1..rows { add_scaled(m.row(i).part(0, j + 1, columns), -t * m.at([i, j]), right) }
-            for i: in 0..j {
-                sum: T = 0.0;
-                for k: in i..j { sum += block.at([i, k]) * along.at([k]) }
-                block.set([i, j], -t * sum);
-            }
-            block.set([j, j], t);
+        if columns <= NARROW {
+            for j: in 0..columns { reflect_one(m, block, j) }
+            return .ok;
         }
+        half := (columns / 2 + NARROW - 1) / NARROW * NARROW;
+        left := m.part(1, 0, half);
+        right := m.part(1, half, columns);
+        first := block.slice([.{ .to = half }, .{ .to = half }]);
+        second := block.slice([.{ .from = half }, .{ .from = half }]);
+        try reflect(a, left, first, options);
+        try turn(a, left, first, true, right, options);
+        try reflect(a, right.part(0, half, rows), second, options);
+        // the two blocks together: beside them goes -first · v1ᵀ · v2 · second
+        v2 := try written_out(a, right.part(0, half, rows));
+        defer v2 mut&.drop(a);
+        both := try left.part(0, half, rows).transpose().mul(a, v2, options);
+        defer both mut&.drop(a);
+        some := try first.mul(a, both, options);
+        defer some mut&.drop(a);
+        return add_product(a, block.slice([.{ .to = half }, .{ .from = half }]), -1.0, some, second, options);
+    };
+
+    // Column j: the reflection that leaves nothing of it below row j.
+    reflect_one := proc(m: Matrix(T), block: Matrix(T), j: usize) {
+        (rows:, columns:) = (m.shape[0], m.shape[1]);
+        V := Vec(NARROW, T);
+        // The column below times each column, itself included.
+        sums: [NARROW]T = [0].repeat(NARROW);
+        if columns == NARROW {
+            all := V.splat(0.0);
+            for i: in j + 1..rows {
+                row := row_of(m, i);
+                all += V.from(row) * row[j]*;
+            }
+            sums = ([NARROW]T).from(all);
+        } else {
+            for i: in j + 1..rows {
+                row := row_of(m, i);
+                for sum: in sums mut&[..columns], x: in row { sum* += row[j]* * x* }
+            }
+        }
+        first := m.at([j, j]);
+        square := sums[j];
+        in_range := square > 1e-20 and square < 1e20;
+        length := math.sqrt(square) if in_range else m.column(j).part(0, j + 1, rows).norm();
+        if length == 0.0 {
+            return;                              // nothing there already: t = 0
+        }
+        length = math.hypot(first, length);
+        r := length if first < 0.0 else -length;
+        t := (r - first) / r;
+        apart := first - r;
+        if !in_range {
+            // those sums may have lost everything, too small or too large
+            for sum: in sums mut& { sum* = 0.0 }
+            for i: in j + 1..rows {
+                row := row_of(m, i);
+                for sum: in sums mut&[..columns], x: in row { sum* += row[j]* / apart * x* }
+            }
+        }
+        // vᵀ times every column: those on the right are reflected with it, those
+        // on the left tell how the reflections go together
+        top := row_of(m, j);
+        right: [NARROW]T = [0].repeat(NARROW);   // t times that, of those on the right
+        for sum: in sums mut&[..columns], x: in top { sum* = x* + (sum* / apart if in_range else sum*) }
+        for k: in j + 1..columns {
+            right[k] = t * sums[k];
+            top[k]* -= right[k];
+        }
+        top[j]* = r;
+        beside := V.from(right);
+        for i: in j + 1..rows {
+            row := row_of(m, i);
+            v := row[j]* / apart;
+            if columns == NARROW {
+                (V.from(row) - beside * v).store(row);
+            } else {
+                for x: in row[j + 1..], y: in right[j + 1..columns] { x* -= v * y }
+            }
+            row[j]* = v;
+        }
+        for i: in 0..j {
+            sum: T = 0.0;
+            for k: in i..j { sum += block.at([i, k]) * sums[k] }
+            block.set([i, j], -t * sum);
+        }
+        block.set([j, j], t);
+    };
+
+    // A row of a matrix whose rows lie side by side.
+    row_of := proc(m: Matrix(T), i: usize) -> *mut []T {
+        return (m.data + isize.from(i) * m.strides[0])[0..m.shape[1]];
+    };
+
+    // The vectors below the diagonal of `v`, with the ones and zeros that aren't
+    // kept there: all that is done with them is then products of matrices.
+    written_out := proc(a: Allocator, v: Matrix(T)) -> Result(Error, Matrix(T)) {
+        out := try v.copy(a);
+        for i: in 0..v.shape[1] {
+            out.set([i, i], 1.0);
+            out.row(i).part(0, i + 1, v.shape[1]).fill(0.0);
+        }
+        return out;
     };
 
     // Does the reflections of `block`, whose vectors are below the diagonal of
     // `v`, to `b`: b -= v · block · vᵀ · b, or the way back.
     turn := proc(a: Allocator, v: Matrix(T), block: Matrix(T), back: bool, b: Matrix(T), options: Options) -> Result(Error) {
         n := v.shape[1];
-        if b.shape[1] == 0 or n == 0 {
+        columns := b.shape[1];
+        if columns == 0 or n == 0 {
             return .ok;
         }
-        // v is a triangle on top of a rectangle
-        rows := v.shape[0];
-        low := v.part(0, n, rows);
-        w := try b.part(0, 0, n).copy(a);
-        defer w mut&.drop(a);
-        for i: in 0..n {
-            for k: in i + 1..n { add_scaled(w.row(i), v.at([k, i]), w.row(k)) }
-        }
-        try add_product(a, w, 1.0, low.transpose(), b.part(0, n, rows), options);
-        if back {
-            for i: in 0..n by -1 {
-                k := block.at([i, i]);
-                w.row(i).update(proc(x:) -> { return x * k });
-                for j: in 0..i { add_scaled(w.row(i), block.at([j, i]), w.row(j)) }
-            }
-        } else {
-            for i: in 0..n {
-                k := block.at([i, i]);
-                w.row(i).update(proc(x:) -> { return x * k });
-                for j: in i + 1..n { add_scaled(w.row(i), block.at([i, j]), w.row(j)) }
-            }
-        }
-        try add_product(a, b.part(0, n, rows), -1.0, low, w, options);
-        for i: in 0..n {
-            add_scaled(b.row(i), -1.0, w.row(i));
-            for k: in 0..i { add_scaled(b.row(i), -v.at([i, k]), w.row(k)) }
-        }
-        return .ok;
+        whole := try written_out(a, v);
+        defer whole mut&.drop(a);
+        room := try Matrix(T).full(a, [2 * n, columns], 0.0);
+        defer room mut&.drop(a);
+        along := room.part(0, 0, n);
+        turned := room.part(0, n, 2 * n);
+        try add_product(a, along, 1.0, whole.transpose(), b, options);
+        try add_product(a, turned, 1.0, block.transpose() if back else block, along, options);
+        return add_product(a, b, -1.0, whole, turned, options);
     };
 
     // Makes `b` Q · b, or with `back` Qᵀ · b, for the whole square Q.

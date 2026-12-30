@@ -18,6 +18,7 @@ measuring := import("condition.nox");
 triangular := import("triangular.nox");
 math := std.math;
 require := builtin.require;
+Vec := builtin.Vec;
 Allocator := std.mem.Allocator;
 Array := array.Array;
 Matrix := array.Matrix;
@@ -83,19 +84,20 @@ with T: type {
         }
         // the largest item of each row, then of each column of the rows
         // divided by theirs
-        sizes := try Matrix(T).full(a, [3, n], 0.0);
+        sizes := try Matrix(T).full(a, [4, n], 0.0);
         defer sizes mut&.drop(a);
         rows := sizes.row(0);
         columns := sizes.row(1);
         sums := sizes.row(2);
+        scaled := sizes.row(3);
         for i: in 0..n {
-            row := m.row(i);
-            size := row.max_abs();
+            try scaled.assign(m.row(i));
+            size := scaled.max_abs();
             rows.set([i], size);
-            for j: in 0..n {
-                x := math.abs(row.at([j])) / size;
-                if x > columns.at([j]) { columns.set([j], x) }
-                sums.item([j])* += x;
+            for x: in row_of(sizes, 3), most: in row_of(sizes, 1), sum: in row_of(sizes, 2) {
+                part := math.abs(x*) / size;
+                most* = part if part > most* else most*;
+                sum* += part;
             }
         }
         norm: T = 0.0;
@@ -129,29 +131,43 @@ with T: type {
         rows := m.shape[0];
         columns := m.shape[1];
         if columns <= NARROW {
+            best := 0;                           // where the pivot of column j is
+            for i: in 1..rows {
+                if math.abs(m.at([i, 0])) > math.abs(m.at([best, 0])) { best = i }
+            }
             for j: in 0..columns {
-                // the largest item left in the column (a NaN is kept where it is)
-                best := j;
-                for i: in j + 1..rows {
-                    if math.abs(m.at([i, j])) > math.abs(m.at([best, j])) { best = i }
-                }
                 swaps[j]* = best;
                 if best != j {
                     swap_rows(m, j, best);
                 }
-                pivot := m.at([j, j]);
-                if pivot == 0.0 {
-                    continue;                    // nothing below it either
-                }
+                top := row_of(m, j);
+                pivot := top[j]*;
+                best = j + 1;
+                right: [NARROW]T = [0].repeat(NARROW);
+                for x: in right mut&[j + 1..columns], y: in top[j + 1..] { x* = y* }
+                V := Vec(NARROW, T);
+                beside := V.from(right);
+                size: T = -1.0;                  // of the largest in the next column
                 for i: in j + 1..rows {
-                    times := m.at([i, j]) / pivot;
-                    m.set([i, j], times);
-                    for k: in j + 1..columns { m.item([i, k])* -= times * m.at([j, k]) }
+                    row := row_of(m, i);
+                    if pivot != 0.0 {            // (else there is nothing below it either)
+                        times := row[j]* / pivot;
+                        if columns == NARROW {
+                            (V.from(row) - beside * times).store(row);
+                        } else {
+                            for x: in row[j + 1..], y: in top[j + 1..] { x* -= times * y* }
+                        }
+                        row[j]* = times;
+                    }
+                    if j + 1 < columns and math.abs(row[j + 1]*) > size {
+                        best = i;
+                        size = math.abs(row[j + 1]*);
+                    }
                 }
             }
             return .ok;
         }
-        half := columns / 2;
+        half := (columns / 2 + NARROW - 1) / NARROW * NARROW;
         left := m.part(1, 0, half);
         right := m.part(1, half, columns);
         try factor(a, left, swaps[..half], options);
@@ -165,7 +181,16 @@ with T: type {
         return .ok;
     };
 
+    // A row of a matrix whose rows lie side by side.
+    row_of := proc(m: Matrix(T), i: usize) -> *mut []T {
+        return (m.data + isize.from(i) * m.strides[0])[0..m.shape[1]];
+    };
+
     swap_rows := proc(m: Matrix(T), i: usize, j: usize) {
+        if m.strides[1] == 1 {
+            for x: in row_of(m, i), y: in row_of(m, j) { (x*, y*) = (y*, x*) }
+            return;
+        }
         x := m.row(i);
         y := m.row(j);
         for k: in 0..m.shape[1] {
