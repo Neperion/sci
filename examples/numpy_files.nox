@@ -1,0 +1,29 @@
+// NumPy's files: an array saved here, `np.load("out.npy")` there, and back.
+//
+//   nox run examples/numpy_files.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+npy := sci.npy;
+Matrix := sci.Matrix;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    m := try Matrix(f32).build(a, [3, 4], proc(at:) -> { return f32.from(at[0] * 10 + at[1]) });
+    defer m mut&.drop(a);
+    try npy.save(s, "out.npy"&, m);
+
+    // an f32 fits into an f64; what doesn't fit is an error, never rounded
+    back := try npy.load(f64, 2, s, a, "out.npy"&);
+    defer back mut&.drop(a);
+    println(f"{back&.fmt()}");
+    switch npy.load(i32, 2, s, a, "out.npy"&) {
+        .ok => whole: do {
+            println(f"{whole&.fmt()}");
+            whole mut&.drop(a);
+        }
+        .err => e: do { println(f"as whole numbers: {e.describe()}") }
+    }
+    return .ok;
+};

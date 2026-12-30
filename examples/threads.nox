@@ -1,0 +1,30 @@
+// More threads: a pool the program makes and passes, and the same result with
+// any number of them.
+//
+//   nox run -O fast examples/threads.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+
+main := proc() -> Result(union { std: std.Error, sci: sci.Error }) {
+    a := std.heap.allocator;
+    pool := try std.jobs.Pool.start(a, .{ });
+    defer pool.stop();
+    generator := std.random.Xoshiro256.new(1);
+    random := generator mut&.random();
+    m := try Matrix(f64).build(a, [2000, 2000], proc(at:) -> { return random.float(f64) });
+    defer m mut&.drop(a);
+
+    s := std.Stream.blocking();
+    start := s.now(.monotonic);
+    alone := try m.mul(a, m);
+    defer alone mut&.drop(a);
+    middle := s.now(.monotonic);
+    together := try m.mul(a, m, .{ .pool = pool });
+    defer together mut&.drop(a);
+    end := s.now(.monotonic);
+    println(f"one thread {(middle - start) / 1_000_000} ms, {pool*&.thread_count() + 1} threads {(end - middle) / 1_000_000} ms");
+    println(f"the same to the last bit: {alone.eq(together)}");
+    return .ok;
+};

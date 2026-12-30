@@ -1,0 +1,2 @@
+// sci needs no packages, and this Nox or a newer one.
+nox_version := "0.1.0-dev.1";

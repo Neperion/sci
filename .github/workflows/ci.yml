@@ -1,0 +1,60 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sci
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ matrix.os }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Tests
+        working-directory: sci
+        run: |
+          for mode in debug safe fast; do
+            for t in tests/*_test.nox; do nox test -O $mode $t; done
+          done
+      - name: The reader of .npy files, with damaged ones
+        working-directory: sci
+        run: nox test -O safe --fuzz=20s tests/npy_test.nox
+      - name: Examples, and the program of the README
+        working-directory: sci
+        run: |
+          for e in examples/*.nox; do nox run -O safe $e; done
+          sh tests/readme.sh
+      - name: Built without a C compiler, for three systems
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: sci
+        run: |
+          for t in x86_64-linux x86_64-windows aarch64-macos; do
+            for e in examples/*.nox; do nox build -O fast --cc /none --target $t $e -o /tmp/out; done
+          done
+      - name: Quality bar
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: sci
+        run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target aarch64-linux --target aarch64-macos

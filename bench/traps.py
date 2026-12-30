@@ -1,0 +1,25 @@
+# The mistakes of traps.nox, with NumPy: python3 bench/traps.py
+import numpy as np
+
+def say(what, f):
+    try:
+        print(f"{what:<34}{f()}")
+    except Exception as e:
+        print(f"{what:<34}{type(e).__name__}: {e}")
+
+np.set_printoptions(linewidth=200, precision=4)
+singular = np.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]])
+say("solve, singular", lambda: np.linalg.solve(singular, [1.0, 2.0, 4.0]))
+hilbert = np.array([[1 / (i + j + 1) for j in range(15)] for i in range(15)])
+say("solve, Hilbert 15 (all 1)", lambda: np.linalg.solve(hilbert, hilbert @ np.ones(15)))
+say("column + row", lambda: (np.ones((3, 1)) + np.ones((1, 3))).shape)
+say("sum of 1e7 f32 of 0.1, each row", lambda: np.full((2, 10_000_000), 0.1, np.float32).sum(axis=1))
+say("the same, each column", lambda: np.full((10_000_000, 2), 0.1, np.float32).sum(axis=0))
+say("sum of 100 i8 of 100", lambda: np.full(100, 100, np.int8).sum())
+x = np.array([1.0, 2, 3, 4, 5])
+x[1:5] = x[0:4]
+say("x[1..5] = x[0..4]", lambda: x)
+m = np.array([[(i * 7 + j * 13) % 11 for j in range(300)] for i in range(300)], float)
+right = m[50:250, 50:250] @ m[50:250, 50:250]
+np.matmul(m[50:250, 50:250], m[50:250, 50:250], out=m[:200, :200])
+say("product over its own operand", lambda: "right" if np.array_equal(m[:200, :200], right) else "wrong")

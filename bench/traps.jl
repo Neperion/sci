@@ -1,0 +1,23 @@
+# The mistakes of traps.nox, with Julia: julia bench/traps.jl
+using LinearAlgebra, Printf
+
+function say(f, what)
+    r = try f() catch e; sprint(showerror, e) end
+    println(rpad(what, 34), r isa AbstractArray ? join((@sprintf("%.4g", x) for x in r), " ") : r)
+end
+
+singular = [0.1 0.2 0.3; 0.4 0.5 0.6; 0.7 0.8 0.9]
+say(() -> singular \ [1.0, 2.0, 4.0], "solve, singular")
+hilbert = [1 / (i + j - 1) for i in 1:15, j in 1:15]
+say(() -> hilbert \ (hilbert * ones(15)), "solve, Hilbert 15 (all 1)")
+say(() -> string(size(ones(3) .+ ones(1, 3))), "column + row")
+say(() -> sum(fill(0.1f0, 2, 10_000_000), dims=2), "sum of 1e7 f32 of 0.1, each row")
+say(() -> sum(fill(0.1f0, 10_000_000, 2), dims=1), "the same, each column")
+say(() -> sum(fill(Int8(100), 100)), "sum of 100 i8 of 100")
+x = [1.0, 2, 3, 4, 5]
+copyto!(view(x, 2:5), view(x, 1:4))
+say(() -> x, "x[1..5] = x[0..4]")
+m = [Float64((i * 7 + j * 13) % 11) for i in 0:299, j in 0:299]
+from = view(m, 51:250, 51:250)
+right = copy(from) * copy(from)
+say(() -> (mul!(view(m, 1:200, 1:200), from, copy(from)); view(m, 1:200, 1:200) == right ? "right" : "wrong"), "product over its own operand")

@@ -1,0 +1,49 @@
+// Systems of equations: solved, solved again, and refused when there is no
+// answer to trust.
+//
+//   nox run examples/solve.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+
+    // 2x + y = 5, x + 3y = 10
+    m := try Matrix(f64).from_rows(a, [[2.0, 1.0], [1.0, 3.0]]&);
+    defer m mut&.drop(a);
+    b := try Vector(f64).from(a, [2], [5.0, 10.0]&);
+    defer b mut&.drop(a);
+    x := try m.solve(a, b);
+    defer x mut&.drop(a);
+    println(f"x and y: {x&.fmt()}");
+
+    // several right sides, one after the other: the matrix is taken apart once
+    lu := try m.lu(a);
+    defer lu mut&.drop(a);
+    for right: [2]f64 in [[1.0, 0.0], [0.0, 1.0]] {
+        side := try Vector(f64).from(a, [2], right&);
+        defer side mut&.drop(a);
+        answer := try lu.solve(a, side);
+        defer answer mut&.drop(a);
+        println(f"for {side&.fmt()}: {answer&.fmt()}");
+    }
+    println(f"determinant {lu.determinant()#.1}, condition {lu.condition#.1}");
+
+    // the third row is twice the second less the first: rounding hides it, so
+    // that others answer with numbers that mean nothing
+    bad := try Matrix(f64).from_rows(a, [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]&);
+    defer bad mut&.drop(a);
+    ones := try Vector(f64).full(a, [3], 1.0);
+    defer ones mut&.drop(a);
+    switch bad.solve(a, ones) {
+        .ok => y: do {
+            println(f"solved: {y&.fmt()}");
+            y mut&.drop(a);
+        }
+        .err => e: do { println(f"no answer: {e.describe()}") }
+    }
+    return .ok;
+};

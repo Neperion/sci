@@ -1,0 +1,30 @@
+// A curve through measurements: the least squares fit of a parabola.
+//
+//   nox run examples/fit.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    // the height of a ball thrown up, every tenth of a second (made up)
+    time := try Vector(f64).evenly(a, 0.0, 0.9, 10);
+    defer time mut&.drop(a);
+    height := try Vector(f64).from(a, [10], [1.51, 2.26, 2.95, 3.53, 3.98, 4.38, 4.65, 4.83, 4.93, 4.90]&);
+    defer height mut&.drop(a);
+
+    // height = c0 + c1 t + c2 t²: a row for each measurement
+    terms := try Matrix(f64).build(a, [10, 3], proc(at:) -> { return std.math.pow(time.at([at[0]]), f64.from(at[1])) });
+    defer terms mut&.drop(a);
+    c := try terms.least_squares(a, height);
+    defer c mut&.drop(a);
+    println(f"thrown from {c.at([0])#.2f} m at {c.at([1])#.2f} m/s, gravity {-2.0 * c.at([2])#.2f} m/s²");
+
+    fitted := try terms.mul(a, c);
+    defer fitted mut&.drop(a);
+    try fitted.sub_into(fitted, height);
+    println(f"farthest from the curve: {fitted.max_abs() * 100.0#.1f} cm");
+    return .ok;
+};

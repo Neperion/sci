@@ -1,0 +1,98 @@
+# sci
+
+Scientific computing for [Nox](https://github.com/Neperion/nox), written in Nox:
+arrays, linear algebra, and NumPy's files. No BLAS, no LAPACK, no C compiler.
+
+```nox
+std := import("std.nox");
+using std.prelude;
+sci := import("sci");
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    // 2x + y = 5, x + 3y = 10
+    m := try Matrix(f64).from_rows(a, [[2.0, 1.0], [1.0, 3.0]]&);
+    defer m mut&.drop(a);
+    b := try Vector(f64).from(a, [2], [5.0, 10.0]&);
+    defer b mut&.drop(a);
+    x := try m.solve(a, b);
+    defer x mut&.drop(a);
+    println(f"{x&.fmt()}");                  // [1.0, 3.0]
+    return .ok;
+};
+```
+
+- **As fast as the usual C libraries, or close**, on one thread: a product of
+  two 1000 by 1000 matrices takes 31 ms, with NumPy 29. The program asks the
+  processor for AVX2 and AVX-512 as it runs, so that it is fast on a new one and
+  still runs on an old one. [Every timing](docs/design.md#speed), beside NumPy,
+  Julia and Fortran, the slower ones too.
+- **An answer that means nothing is an error.** `solve` says that a matrix is
+  singular where NumPy and Julia answer with noise.
+- **Nothing is copied, stretched or started that you didn't write**: no hidden
+  copies, no repeated rows, no threads but those you pass.
+- **The same bits** with any number of threads, and on every processor for those
+  who ask.
+
+[Why it is the way it is](docs/design.md) has each choice, what it avoids, and
+the same mistakes made in NumPy, Julia and Fortran.
+
+## Getting started
+
+sci needs a Nox newer than its last release, built from the repository. In a
+folder of your program:
+
+```
+nox fetch --save sci https://github.com/Neperion/sci/archive/main.tar.gz
+nox run program.nox
+```
+
+with the program above as `program.nox`.
+
+## What it does
+
+| To | write | |
+|---|---|---|
+| make an array | `Matrix(f64).from_rows`, `Vector(f64).from`, `Array(f32, 3).full`, `build`, `evenly`, `identity` | [arrays](examples/arrays.nox) |
+| look at a part, without a copy | `m.row(i)`, `m.column(j)`, `m.transpose()`, `m.diagonal()`, `m.slice(...)`, `m.part(axis, from, to)` | [arrays](examples/arrays.nox) |
+| compute with each item | `add`, `sub`, `mul_each`, `div_each`, `scale`, `map`, `zip`, `combine` | [arrays](examples/arrays.nox) |
+| sum up, all or along an axis | `sum`, `mean`, `min`, `max`, `norm`, `dot`, `fold`, `sum_axis`, `index_of_max` | [arrays](examples/arrays.nox) |
+| multiply matrices | `m.mul(a, other)` | [threads](examples/threads.nox) |
+| solve a system | `m.solve(a, b)`, or `m.lu(a)` to solve several; `m.cholesky(a)` for a symmetric one, twice as fast | [solve](examples/solve.nox) |
+| fit a curve | `m.least_squares(a, b)` | [fit](examples/fit.nox) |
+| invert, find a determinant | `m.inverse(a)`, `m.determinant(a)` | [solve](examples/solve.nox) |
+| share arrays with Python | `npy.load`, `npy.save` | [numpy_files](examples/numpy_files.nox) |
+
+Every operation that makes an array has a twin that writes to one that exists:
+`add_into`, `mul_into`, `map_into`.
+
+Three rules hold everywhere:
+
+- What takes an allocator makes new memory, which `drop` frees. What doesn't is a
+  view of the same items.
+- Shapes that don't fit are an error in every build. An index out of range is a
+  bug, and panics in `debug` and `safe` builds as a slice's does.
+- An array prints as `f"{m&.fmt()}"`.
+
+Build programs that compute with `-O fast`.
+
+## Systems
+
+| | |
+|---|---|
+| Linux, x86-64 | tested |
+| Linux, 64-bit Arm | tested in QEMU |
+| Windows, macOS | built, not tested yet |
+
+## What isn't there yet
+
+Eigenvalues, singular values, Fourier transforms and statistics come next. There
+are no complex numbers, no sparse matrices and nothing on the graphics card.
+[The whole list](docs/design.md#what-isnt-there), and what is slower than it
+should be.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

@@ -1,0 +1,57 @@
+// Mistakes that a library can hide or show, the same ones as in traps.py
+// (NumPy), traps.jl (Julia) and traps.f90 (Fortran). docs/design.md has what
+// each of them says.
+//
+//   nox run -O fast bench/traps.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+
+say := proc(what: *str, r: Result(sci.Error, Vector(f64))) {
+    switch r {
+        .ok => x: do { println(f"{what#<34}{x&.fmt()}") }
+        .err => e: do { println(f"{what#<34}{e.describe()}") }
+    }
+};
+
+main := proc() -> Result(sci.Error) {
+    arena := std.heap.ArenaAllocator.new(std.heap.allocator);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+
+    singular := try Matrix(f64).from_rows(a, [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]&);
+    b := try Vector(f64).from(a, [3], [1.0, 2.0, 4.0]&);
+    say("solve, singular"&, singular.solve(a, b));
+
+    hilbert := try Matrix(f64).build(a, [15, 15], proc(at:) -> { return 1.0 / f64.from(at[0] + at[1] + 1) });
+    ones := try Vector(f64).full(a, [15], 1.0);
+    say("solve, Hilbert 15 (all 1)"&, hilbert.solve(a, try hilbert.mul(a, ones)));
+
+    column := try Matrix(f64).full(a, [3, 1], 1.0);
+    row := try Matrix(f64).full(a, [1, 3], 1.0);
+    switch column.add(a, row) {
+        .ok => m: do { println(f"{"column + row"&#<34}{m.shape}") }
+        .err => e: do { println(f"{"column + row"&#<34}{e.describe()}") }
+    }
+
+    tall := try Matrix(f32).full(a, [2, 10_000_000], 0.1);
+    println(f"{"sum of 1e7 f32 of 0.1, each row"&#<34}{(try tall.sum_axis(a, 1))&.fmt()}");
+    bytes := try Vector(i8).full(a, [100], 100);
+    println(f"{"sum of 100 i8 of 100"&#<34}{bytes.sum()}");
+
+    x := try Vector(f64).from(a, [5], [1.0, 2.0, 3.0, 4.0, 5.0]&);
+    switch x.part(0, 1, 5).assign(x.part(0, 0, 4)) {
+        .ok do { println(f"{"x[1..5] = x[0..4]"&#<34}{x&.fmt()}") }
+        .err => e: do { println(f"{"x[1..5] = x[0..4]"&#<34}{e.describe()}") }
+    }
+    m := try Matrix(f64).build(a, [300, 300], proc(at:) -> { return f64.from((at[0] * 7 + at[1] * 13) % 11) });
+    out := m.slice([.{ .to = 200 }, .{ .to = 200 }]);
+    from := m.slice([.{ .from = 50, .to = 250 }, .{ .from = 50, .to = 250 }]);
+    switch out.mul_into(a, from, from) {
+        .ok do { println(f"{"product over its own operand"&#<34}done") }
+        .err => e: do { println(f"{"product over its own operand"&#<34}{e.describe()}") }
+    }
+    return .ok;
+};

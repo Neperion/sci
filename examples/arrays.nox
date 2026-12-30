@@ -1,0 +1,47 @@
+// Arrays: made, looked into through views, and computed with.
+//
+//   nox run examples/arrays.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Matrix := sci.Matrix;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+
+    // the temperature of four days at three places
+    days := try Matrix(f64).from_rows(a, [
+        [12.0, 15.5, 9.0],
+        [13.5, 16.0, 8.5],
+        [11.0, 18.5, 7.0],
+        [14.5, 17.0, 10.5],
+    ]&);
+    defer days mut&.drop(a);
+    println(f"{days&.fmt()}");
+
+    // a row, a column, some of either: the same items, nothing is copied
+    println(f"the second day     {days.row(1)&.fmt()}");
+    println(f"the last place     {days.column(2)&.fmt()}");
+    alternate := days.slice([.{ .step = 2 }, .{ }]);
+    println(f"every other day    {alternate&.fmt()}");
+    days.set([0, 0], 12.5);
+    println(f"after a correction {days.column(0)&.fmt()}");
+
+    // along an axis: 0 goes down the days, 1 across the places
+    means := try days.mean_axis(a, 0);
+    defer means mut&.drop(a);
+    println(f"mean of each place {means&.fmt()}, of all {days.mean()?}");
+    println(f"the warmest is {days.max()?}, at {days.index_of_max()?}");
+
+    // the difference from each place's mean: `repeat` says that the means
+    // stand for every day
+    off := try days.sub(a, try means.repeat(0, 4));
+    defer off mut&.drop(a);
+    println(f"{off&.fmt()}");
+
+    // any formula, in one pass over the items
+    fahrenheit := try days.map(a, proc(c:) -> { return c * 1.8 + 32.0 });
+    defer fahrenheit mut&.drop(a);
+    println(f"{fahrenheit&.fmt()}");
+    return .ok;
+};
