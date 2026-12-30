@@ -1,0 +1,195 @@
+// What a Fourier transform of one length needs, and one transform with it.
+
+export { Plan, fill_pairs, good_length }
+
+std := import("std.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+passes := import("passes.nox");
+shuffles := import("shuffles.nox");
+math := std.math;
+mem := std.mem;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+
+// What transforms of one length need, worked out once: to transform many
+// signals of the same length. (`x.fft(a)` makes one for itself.)
+Plan := proc(T: type) -> type {
+    require(T == f32 or T == f64, "Fourier transforms are for f32 and f64");
+    return struct {
+        // how many numbers a signal has
+        n: usize,
+        // How many are transformed: `n`, or when it has a large prime factor a
+        // length that hasn't, of a transform that this one can be made of
+        // (Bluestein 1970).
+        length: usize,
+        steps: passes.Steps,
+        // what the passes multiply with
+        factors: *mut []T,
+        // for the longer transform: e^(-πi·j²/n), and the transform of its other
+        // direction; the real parts first
+        chirp: *mut []T,
+        spectrum: *mut []T,
+        memory: *mut []T,
+    };
+};
+
+with T: type {
+    // The plan for signals of `n` numbers.
+    Plan(T).new := proc(a: Allocator, n: usize) -> Result(Error, Self) {
+        length := n;
+        steps := passes.factors(math.max(n, 1));
+        if steps == null {
+            if n > usize.max / 8 {
+                return .too_large;
+            }
+            length = good_length(2 * n - 1);
+            steps = passes.factors(length);
+        }
+        out: Self = .{ .n = n, .length = length, .steps = steps?, .factors = mem.empty(T), .chirp = mem.empty(T), .spectrum = mem.empty(T), .memory = mem.empty(T) };
+        count := count_factors(out.steps, length);
+        out.memory = try a.alloc(T, count + (0 if length == n else 2 * n + 2 * length));
+        @undo defer out mut&.drop(a);
+        out.factors = out.memory[..count];
+        try fill_factors(a, out.factors, out.steps, length);
+        if length != n {
+            out.chirp = out.memory[count..count + 2 * n];
+            out.spectrum = out.memory[count + 2 * n..];
+            try out.fill_chirp(a);
+        }
+        break @undo;
+        return out;
+    };
+
+    // Frees the plan, which is undefined afterwards.
+    Plan(T).drop := proc(this: *mut Self, a: Allocator) {
+        a.free(this*.memory);
+        this* = undefined;
+    };
+
+    // For each pass over groups of `r` numbers, the factor of number k of group p,
+    // e^(-2πi · p·k/(r·m)): at [(k - 1) * m + p], the real parts first.
+    fill_factors := proc(a: Allocator, out: *mut []T, steps: passes.Steps, n: usize) -> Result(Error) {
+        // (what 4 divides has quarters and eighths that mirror each other)
+        more: usize = 1 if n % 4 == 0 else 2 if n % 2 == 0 else 4;
+        whole := n * more;
+        eighth := try a.alloc(passes.Turn, whole / 8 + 1);
+        defer a.free(eighth);
+        passes.fill_eighth(eighth, whole);
+        (at: usize, before: usize, left: usize) = (0, more, n);
+        for i: in 0..steps.count {
+            r := usize.from(steps.factor[i]);
+            m := left / r;
+            for k: in 1..r { passes.fill_turns(out[at + (k - 1) * m..][0..m], out[at + (r - 1 + k - 1) * m..][0..m], k * before, whole, eighth) }
+            at += 2 * (r - 1) * m;
+            before *= r;
+            left = m;
+        }
+        return .ok;
+    };
+
+    // The factors of `passes.pair_up` for a transform of `n` = 2 · half real numbers, or
+    // for the way back: ∓i · e^(∓2πi·k/n) for the k up to half/2, the real parts first.
+    fill_pairs := proc(a: Allocator, out: *mut []T, n: usize, back: bool) -> Result(Error) {
+        more: usize = 1 if n % 4 == 0 else 2;
+        eighth := try a.alloc(passes.Turn, n * more / 8 + 1);
+        defer a.free(eighth);
+        passes.fill_eighth(eighth, n * more);
+        (p:, q:) = (out[..out.len / 2], out[out.len / 2..]);
+        passes.fill_turns(q, p, more, n * more, eighth);
+        if !back {
+            for x: in q { x* = -x* }
+        }
+        return .ok;
+    };
+
+    Plan(T).fill_chirp := proc(self: Self, a: Allocator) -> Result(Error) {
+        (n:, m:) = (self.n, self.length);
+        (re:, im:) = (self.chirp[..n], self.chirp[n..]);
+        eighth := try a.alloc(passes.Turn, n / 2 + 1);
+        defer a.free(eighth);
+        passes.fill_eighth(eighth, 4 * n);
+        square: usize = 0;                       // j² mod 2n
+        for x: in re, y: in im, j: in 0.. {
+            t := passes.turn_from(eighth, 2 * square, 4 * n);
+            x* = T.from(t.cos);
+            y* = T.from(-t.sin);
+            square += 2 * j + 1;
+            if square >= 2 * n { square -= 2 * n }
+        }
+        room := try a.alloc(T, 4 * m);
+        defer a.free(room);
+        // (conjugated, and the same backwards from the end)
+        scale := 1.0 / T.from(m);
+        for part: in [re, im], to: in [room[..m], room[m..2 * m]], sign: in [scale, -scale] {
+            for x: in to[..n], from: in part { x* = from* * sign }
+            for x: in to[n..m] { x* = 0.0 }
+            shuffles.backwards(to.ptr + (m - n + 1), to.ptr + 1, n - 1);
+        }
+        (x:, y:) = (room[..2 * m], room[2 * m..]);
+        in_x := passes.run(self.steps&, m, 1, x[..m], x[m..], y[..m], y[m..], self.factors);
+        self.spectrum[..] = x if in_x else y;
+        return .ok;
+    };
+
+    // Transforms `lines` signals in `room`, which has 4 · length · lines items: number
+    // j of signal k is at [j * lines + k], and its imaginary part `length * lines`
+    // further. The answer is the half of `room` that has the results, in the
+    // same places.
+    Plan(T).go := proc(this: *Self, lines: usize, room: *mut []T) -> *mut []T {
+        (n:, m:) = (this*.n, this*.length);
+        whole := m * lines;
+        (x:, y:) = (room[..2 * whole], room[2 * whole..4 * whole]);
+        if n == m {
+            return x if passes.run(this*.steps&, m, lines, x[..whole], x[whole..], y[..whole], y[whole..], this*.factors) else y;
+        }
+        // Σ xⱼ · w^(jk) with jk = (j² + k² - (k - j)²) / 2: products with the
+        // chirp before and after, and a convolution, done by transforms
+        passes.turn_each(x[..n * lines], x[whole..][0..n * lines], lines, this*.chirp[..n], this*.chirp[n..]);
+        for item: in x[n * lines..whole] { item* = 0.0 }
+        for item: in x[whole + n * lines..] { item* = 0.0 }
+        if !passes.run(this*.steps&, m, lines, x[..whole], x[whole..], y[..whole], y[whole..], this*.factors) { (x, y) = (y, x) }
+        passes.turn_each(x[..whole], x[whole..], lines, this*.spectrum[..m], this*.spectrum[m..]);
+        // (back is forth with the two parts exchanged)
+        in_x := passes.run(this*.steps&, m, lines, x[whole..], x[..whole], y[whole..], y[..whole], this*.factors);
+        if !in_x { (x, y) = (y, x) }
+        passes.turn_each(x[..n * lines], x[whole..][0..n * lines], lines, this*.chirp[..n], this*.chirp[n..]);
+        return x;
+    };
+}
+
+// How many items the factors of these passes are.
+count_factors := proc(steps: passes.Steps, n: usize) -> usize {
+    count: usize = 0;
+    left := n;
+    for i: in 0..steps.count {
+        r := usize.from(steps.factor[i]);
+        left /= r;
+        count += 2 * (r - 1) * left;
+    }
+    return count;
+};
+
+// The next number from `n` on that is a product of 2s, 3s and 5s, and quick to
+// transform.
+good_length := proc(n: usize) -> usize {
+    best := usize.max;
+    fives: usize = 1;
+    while true {
+        threes := fives;
+        while true {
+            x := threes;
+            while x < n { x *= 2 }
+            // (4 divides it, so that the first pass is a quick one)
+            while x % 4 != 0 { x *= 2 }
+            best = math.min(best, x);
+            if threes >= n { break }
+            threes *= 3;
+        }
+        if fives >= n { break }
+        fives *= 5;
+    }
+    return best;
+};

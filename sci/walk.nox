@@ -184,7 +184,7 @@ with T: type, N: usize, U: type, M: usize {
             // items of two sizes, or one inside another: compare the ranges
             reach: i128 = 0;
             for k: in 0..used { reach += terms[k].step * terms[k].last }
-            return target > -i128.from(T.size) and target < reach + i128.from(U.size);
+            return target > -i128.from(U.size) and target < reach + i128.from(T.size);
         }
         tries: usize = MOST_TRIES;
         return reaches(terms&[0..used], target, tries mut&);

@@ -1,0 +1,56 @@
+// Which tones a sound is made of, by its Fourier transform; the sound with its hiss
+// smoothed away, by a convolution; and the same transform for sound as it comes in,
+// block after block.
+//
+//   nox run examples/tones.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Complex := sci.Complex;
+Vector := sci.Vector;
+math := std.math;
+
+RATE := 8000.0;                                  // numbers in a second
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    generator := std.random.Xoshiro256.new(1);
+    random := generator mut&.random();
+    // a second of 440 Hz, a fifth above it at half the size, and hiss
+    sound := try Vector(f64).build(a, [8000], proc(at:) -> {
+        t := 2.0 * math.pi * f64.from(at[0]) / RATE;
+        return math.sin(440.0 * t) + 0.5 * math.sin(660.0 * t) + random.float(f64) - 0.5;
+    });
+    defer sound mut&.drop(a);
+
+    // how strong each frequency is, and those that stand out
+    spectrum := try sound.rfft(a);
+    defer spectrum mut&.drop(a);
+    frequencies := try Vector(f64).rfft_frequencies(a, sound.len(), RATE);
+    defer frequencies mut&.drop(a);
+    for k: in 0..spectrum.len() {
+        size := spectrum.at([k]).abs() * 2.0 / f64.from(sound.len());
+        if size > 0.1 { println(f"{frequencies.at([k])} Hz, {size#.2}") }
+    }
+
+    // the mean of each number and the four around it
+    weights := try Vector(f64).full(a, [5], 0.2);
+    defer weights mut&.drop(a);
+    smooth := try sound.convolve(a, weights, .{ .part = .same });
+    defer smooth mut&.drop(a);
+    println(f"{smooth.len()} numbers, the largest {sound.max()?#.2} before and {smooth.max()?#.2} after");
+
+    // one plan for many blocks: no memory is asked for while the sound plays
+    plan := try sci.Fourier(f64).new(a, 256);
+    defer plan mut&.drop(a);
+    block: [129]Complex(f64) = [.{ }].repeat(129);
+    loudest: usize = 0;
+    for i: in 0..sound.len() / 256 {
+        try plan mut&.rfft(sound.run()?[i * 256..(i + 1) * 256], block mut&);
+        for z: in block&, k: in 0.. {
+            if z*.abs_squared() > block[loudest].abs_squared() { loudest = k }
+        }
+    }
+    println(f"loudest at about {f64.from(loudest) * RATE / 256.0} Hz");
+    return .ok;
+};

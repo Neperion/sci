@@ -58,5 +58,10 @@ main := proc() -> Result(sci.Error) {
         .ok do { println(f"{"product over its own operand"&#<34}done") }
         .err => e: do { println(f"{"product over its own operand"&#<34}{e.describe()}") }
     }
+    // (the transform of 5 real numbers doesn't tell that they weren't 4: `irfft` asks)
+    say("irfft of rfft of 5 numbers"&, (try x.rfft(a)).irfft(a, 5));
+    eight := try Vector(f64).full(a, [8], 1.0);
+    say("5 numbers by 8 weights, inside"&, x.convolve(a, eight, .{ .part = .inside }));
+    println(f"{"the same, as many as before"&#<34}{(try x.convolve(a, eight, .{ .part = .same })).len()} numbers");
     return .ok;
 };

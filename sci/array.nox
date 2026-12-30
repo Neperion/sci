@@ -23,7 +23,7 @@
 // `debug` and `safe` builds. Shapes that don't fit each other are an error
 // that the operation returns, in every build.
 
-export { Array, Matrix, Span, Vector, checked, item_count, row_of }
+export { Array, Matrix, Span, Vector, alloc_large, checked, item_count, row_of }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -67,6 +67,25 @@ Span := struct {
     step: isize = 1,
 };
 
+// Arrays of so many bytes are put in large pages: with small ones, looking up
+// where each is takes as long as reading it.
+LARGE := 4 << 20;
+
+// Memory for `n` items, which `a.free` gives back. Linux only gives pages of 2 MiB
+// to those who ask, so this does, as NumPy does.
+alloc_large := proc(a: Allocator, T: type, n: usize) -> Result(std.mem.AllocError, *mut []T) {
+    items := try a.alloc(T, n);
+    if builtin.target.os == .linux {
+        if n * T.size >= LARGE {
+            (page: usize, HUGEPAGE: usize) = (4096, 14);
+            at := usize.from(items.ptr);
+            first := (at + page - 1) / page * page;
+            _ = std.os.linux.madvise(first, (at + n * T.size - first) / page * page, HUGEPAGE);
+        }
+    }
+    return items;
+};
+
 with N: usize {
     // How many items an array of this shape has, or null when they (or one
     // axis alone, beside an empty one) are more than memory can hold.
@@ -97,7 +116,7 @@ with T: type, N: usize {
             return .too_large;
         }
         items := mem.empty(T);
-        if n > 0 { items = try a.alloc(T, n) }
+        if n > 0 { items = try alloc_large(a, T, n) }
         out := Self.over(items, shape);
         out.memory = items;
         return out;

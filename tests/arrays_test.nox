@@ -237,6 +237,15 @@ test_overlaps := proc() -> Result(Error) {
         try expect_equal(truth, going.overlaps(x, y));
     }
     try expect(shared > 200 and shared < 1800);
+
+    // items of two sizes, by the bytes they are in
+    memory: [40]f64 = [0.0].repeat(40);
+    for i: in 0..30 {
+        few := Array(f64, 1).over(memory mut&[i..i + 4], [4]);
+        wide := Array(sci.Complex(f64), 1).over(([*mut]sci.Complex(f64)).from(memory mut&[10..].ptr)[0..4], [4]);
+        try expect_equal(i + 4 > 10 and i < 18, going.overlaps(few, wide));
+        try expect_equal(i + 4 > 10 and i < 18, going.overlaps(wide, few));
+    }
     return .ok;
 };
 

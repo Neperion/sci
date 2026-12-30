@@ -1,0 +1,286 @@
+// The Fourier transform of a signal that is larger than the caches. Passes over
+// all of it would each wait for the memory. So its numbers are taken as a
+// matrix of about as many rows as columns: every column is transformed, a few
+// at a time so that they fit in the first caches, then every row, and the memory
+// is gone over three times only (Bailey 1990). (Used inside sci only.)
+
+export { transform, transform_real, transform_real_back, LONG }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+passes := import("passes.nox");
+shuffles := import("shuffles.nox");
+Complex := import("complex.nox").Complex;
+Plan := import("plan.nox").Plan;
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+share := multiply.share;
+
+// Signals of so many numbers or more are transformed this way.
+LONG := 1 << 15;
+// How many columns or rows are worked on at a time.
+LINES := 16;
+// How many of the short runs that it reads or writes far from each other the
+// memory is told of in advance.
+AHEAD := 16;
+
+Job := proc(T: type) -> type {
+    return struct {
+        out: [*mut]Complex(T),
+        from: [*]Complex(T),
+        // number j of the signal is in row j / columns, number k of the result in
+        // row k % rows of the transformed matrix
+        rows: usize,
+        columns: usize,
+        down: *Plan(T),
+        along: *Plan(T),
+        back: bool,
+        scale: T,
+        // e^(-2πi·k/n), for k below 2^`shift` and for the multiples of that
+        low: *[]passes.Turn,
+        high: *[]passes.Turn,
+        shift: usize,
+        // e^(-2πi·k·c/n) for each row k and c below LINES, the real parts first
+        each: *mut []T,
+        // between the two halves: LINES rows at a time, each such lot with
+        // its columns one after the other; the imaginary parts n further
+        between: *mut []T,
+        room: *mut []T,
+        workers: usize,
+    };
+};
+
+with T: type {
+    // `from` and `out` are runs of `n` numbers, the same one perhaps; `steps` are the
+    // factors of `n`.
+    transform := proc(a: Allocator, out: [*mut]Complex(T), from: [*]Complex(T), n: usize, steps: passes.Steps, back: bool, scale: T, options: Options) -> Result(Error) {
+        rows: usize = 1;
+        for i: in 0..steps.count {
+            r := usize.from(steps.factor[i]);
+            if rows * r * rows * r <= 2 * n { rows *= r }
+        }
+        columns := n / rows;
+        down := try Plan(T).new(a, rows);
+        defer down mut&.drop(a);
+        along := try Plan(T).new(a, columns);
+        defer along mut&.drop(a);
+
+        shift := (64 - usize.from(math.clz(u64.from(n)))) / 2;
+        low := try a.alloc(passes.Turn, usize.from(1) << shift);
+        defer a.free(low);
+        high := try a.alloc(passes.Turn, (n >> shift) + 1);
+        defer a.free(high);
+        for x: in low, k: in 0.. { x* = passes.turn(k, n) }
+        for x: in high, k: in 0.. { x* = passes.turn(k << shift, n) if k << shift < n else passes.turn(0, n) }
+
+        between := try array.alloc_large(a, T, 2 * n);
+        defer a.free(between);
+        workers: usize = 1;
+        if options.pool? => pool: { workers += pool*&.thread_count() }
+        each := try a.alloc(T, 2 * rows * LINES);
+        defer a.free(each);
+        room := try a.alloc(T, workers * (4 * LINES * math.max(rows, columns) + 2 * math.max(rows, LINES * LINES)));
+        defer a.free(room);
+        job: Job(T) = .{
+            .out = out,
+            .from = from,
+            .rows = rows,
+            .columns = columns,
+            .down = down&,
+            .along = along&,
+            .back = back,
+            .scale = scale,
+            .low = low,
+            .high = high,
+            .shift = shift,
+            .each = each,
+            .between = between,
+            .room = room,
+            .workers = workers,
+        };
+        for k: in 0..rows {
+            for c: in 0..LINES {
+                t := turn_at(job&, k * c);
+                (each[k * LINES + c]*, each[(rows + k) * LINES + c]*) = (T.from(t.cos), T.from(-t.sin));
+            }
+        }
+        work := 64 * n;
+        try share(workers, work, options, proc(first: usize, last: usize, w: Job(T)) { each_worker(first, last, w, .columns) }, job);
+        return share(workers, work, options, proc(first: usize, last: usize, w: Job(T)) { each_worker(first, last, w, .rows) }, job);
+    };
+
+    each_worker := proc(first: usize, last: usize, w: Job(T), half: union { columns:, rows: }) {
+        size := w.room.len / w.workers;
+        lots := ((w.columns if half == .columns else w.rows) + LINES - 1) / LINES;
+        for worker: in first..last {
+            room := w.room[worker * size..(worker + 1) * size];
+            for lot: in lots * worker / w.workers..lots * (worker + 1) / w.workers {
+                if half == .columns { some_columns(w&, lot * LINES, room) } else { some_rows(w&, lot * LINES, room) }
+            }
+        }
+    };
+
+    // Transforms the columns from `first` on, LINES of them or those left.
+    some_columns := proc(w: *Job(T), first: usize, room: *mut []T) {
+        (rows:, columns:) = (w*.rows, w*.columns);
+        lines := math.min(LINES, columns - first);
+        whole := rows * lines;
+        (re:, im:) = (room.ptr, room.ptr + whole);
+        if w*.back { (re, im) = (im, re) }
+        size := lines * Complex(T).size;
+        for j: in 0..rows {
+            row := w*.from + j * columns + first;
+            shuffles.soon(usize.from(row) + AHEAD * columns * Complex(T).size, size);
+            shuffles.pairs_apart(re + j * lines, im + j * lines, ([*]T).from(row), lines);
+        }
+        made := w*.down.go(lines, room[..4 * whole]);
+        // number c of row k times e^(-2πi · k·(first + c) / n)
+        each := w*.each.ptr;
+        (by_r:, by_i:) = (room[4 * whole..][0..rows], room[4 * whole + rows..][0..rows]);
+        for x: in by_r, y: in by_i, k: in 0.. {
+            t := turn_at(w, k * first);
+            (x*, y*) = (T.from(t.cos), T.from(-t.sin));
+        }
+        if lines == LINES {
+            passes.turn_rows(made[..whole], made[whole..], lines, by_r, by_i, each[0..whole], (each + whole)[0..whole]);
+        } else {
+            for k: in 0..rows {
+                from := each + k * LINES;
+                passes.turn_rows(made[k * lines..][0..lines], made[whole + k * lines..][0..lines], lines, by_r[k..k + 1], by_i[k..k + 1], from[0..lines], (from + rows * LINES)[0..lines]);
+            }
+        }
+        // to where the second half reads them: columns of LINES rows
+        row: usize = 0;
+        while row < rows {
+            high := math.min(LINES, rows - row);
+            to := w*.between.ptr + (row * columns + first * high);
+            for part: in 0..2 {
+                shuffles.soon_written(usize.from(to + part * rows * columns + 2 * LINES * columns), lines * high * T.size);
+                turn_block((to + part * rows * columns)[0..lines * high], made[part * whole + row * lines..][0..lines * high], lines, high, room[4 * whole..].ptr);
+            }
+            row += LINES;
+        }
+    };
+
+    // The cosine and the sine of 2π·k/n, to the last digit but one.
+    turn_at := proc(w: *Job(T), k: usize) -> passes.Turn {
+        (p:, q:) = (w*.low[k & (w*.low.len - 1)]*, w*.high[k >> w*.shift]*);
+        return .{ .cos = p.cos * q.cos - p.sin * q.sin, .sin = p.cos * q.sin + p.sin * q.cos };
+    };
+
+    // out[c · high + k] = from[k · lines + c]
+    turn_block := proc(out: *mut []T, from: *[]T, lines: usize, high: usize, room: [*mut]T) {
+        if lines == 16 and high == 16 {
+            // (the two digits of each index exchanged, one digit of base 4 at a time)
+            shuffles.fours_together(room, from.ptr, 64);
+            shuffles.fours_together(out.ptr, room, 64);
+            return;
+        }
+        for k: in 0..high {
+            for c: in 0..lines { out[c * high + k]* = from[k * lines + c]* }
+        }
+    };
+
+    // Transforms the rows from `first` on, LINES of them or those left.
+    some_rows := proc(w: *Job(T), first: usize, room: *mut []T) {
+        (rows:, columns:) = (w*.rows, w*.columns);
+        n := rows * columns;
+        lines := math.min(LINES, rows - first);
+        whole := columns * lines;
+        x := w*.between[first * columns..][0..whole];
+        y := w*.between[n + first * columns..][0..whole];
+        (re:, im:) = (x.ptr, y.ptr);
+        if !passes.run(w*.along*.steps&, columns, lines, x, y, room[..whole], room[whole..2 * whole], w*.along*.factors) { (re, im) = (room.ptr, room.ptr + whole) }
+        if w*.back { (re, im) = (im, re) }
+        for k: in 0..columns {
+            row := w*.out + k * rows + first;
+            shuffles.soon_written(usize.from(row) + AHEAD * rows * Complex(T).size, lines * Complex(T).size);
+            shuffles.pairs_together(([*mut]T).from(row), re + k * lines, im + k * lines, w*.scale, lines);
+        }
+    };
+
+    // ------------------------------------------------------ real numbers
+
+    // `n` real numbers to the frequencies 0 to n/2, by way of n/2 complex numbers, whose
+    // factors are `steps` (see `real_forth` in fourier_lines.nox).
+    transform_real := proc(a: Allocator, out: [*mut]Complex(T), from: [*]T, n: usize, steps: passes.Steps, options: Options) -> Result(Error) {
+        half := n / 2;
+        try transform(a, out, ([*]Complex(T)).from(from), half, steps, false, 1.0, options);
+        z := out[0]*;
+        out[0]* = .{ .re = z.re + z.im };
+        out[half]* = .{ .re = z.re - z.im };
+        if half % 2 == 0 { out[half / 2]* = out[half / 2]*.conjugate() }
+        return pairs_up(out, out, half, false, 0.5, options);
+    };
+
+    // The way back, with every number times `scale`.
+    transform_real_back := proc(a: Allocator, out: [*mut]T, from: [*]Complex(T), n: usize, steps: passes.Steps, scale: T, options: Options) -> Result(Error) {
+        half := n / 2;
+        z := ([*mut]Complex(T)).from(out);
+        z[0]* = .{ .re = from[0]*.re + from[half]*.re, .im = from[0]*.re - from[half]*.re };
+        if half % 2 == 0 { z[half / 2]* = from[half / 2]*.conjugate().scale(2.0) }
+        try pairs_up(z, from, half, true, 1.0, options);
+        return transform(a, z, z, half, steps, true, scale, options);
+    };
+
+    // `passes.pair_up` for the numbers 1, 2... and the last ones of `half` + 1, those
+    // of `from` to `out`. The first, the one in the middle and the last are left
+    // alone.
+    pairs_up := proc(out: [*mut]Complex(T), from: [*]Complex(T), half: usize, back: bool, scale: T, options: Options) -> Result(Error) {
+        w: Pairs(T) = .{ .out = out, .from = from, .half = half, .scale = scale, .back = back };
+        for x: in w.re mut&, y: in w.im mut&, k: in 0.. {
+            t := passes.turn(k, 2 * half);
+            (x*, y*) = (-t.sin, t.cos if back else -t.cos);
+        }
+        lots := ((half - 1) / 2 + BLOCK - 1) / BLOCK;
+        return share(lots, 8 * half, options, proc(first: usize, last: usize, w: Pairs(T)) {
+            for lot: in first..last { some_pairs(w&, lot) }
+        }, w);
+    };
+
+    some_pairs := proc(w: *Pairs(T), lot: usize) {
+        k := 1 + lot * BLOCK;
+        count := math.min(BLOCK, (w*.half + 1) / 2 - k);
+        room: [8 * BLOCK]T = undefined;
+        at := room mut&[..].ptr;
+        (ar:, ai:, br:, bi:, p:, q:, r:, i:) = (at, at + BLOCK, at + 2 * BLOCK, at + 3 * BLOCK, at + 4 * BLOCK, at + 5 * BLOCK, at + 6 * BLOCK, at + 7 * BLOCK);
+        // the factors: those of the first lot, turned on by k
+        t := passes.turn(k, 2 * w*.half);
+        sin := t.sin if w*.back else -t.sin;
+        for x: in p[0..BLOCK], y: in q[0..BLOCK], c: in w*.re&, s: in w*.im& {
+            x* = T.from(c* * t.cos - s* * sin);
+            y* = T.from(s* * t.cos + c* * sin);
+        }
+        end := w*.half + 1 - k - count;
+        shuffles.pairs_apart(ar, ai, ([*]T).from(w*.from + k), count);
+        shuffles.pairs_apart(r, i, ([*]T).from(w*.from + end), count);
+        shuffles.backwards(br, r, count);
+        shuffles.backwards(bi, i, count);
+        passes.pair_up(.each, ar[0..count], ai[0..count], br[0..count], bi[0..count], p[0..count], q[0..count], w*.scale);
+        shuffles.backwards(r, br, count);
+        shuffles.backwards(i, bi, count);
+        shuffles.pairs_together(([*mut]T).from(w*.out + k), ar, ai, 1.0, count);
+        shuffles.pairs_together(([*mut]T).from(w*.out + end), r, i, 1.0, count);
+    };
+}
+
+// How many numbers are paired at a time.
+BLOCK := 256;
+
+Pairs := proc(T: type) -> type {
+    return struct {
+        out: [*mut]Complex(T),
+        from: [*]Complex(T),
+        half: usize,
+        scale: T,
+        back: bool,
+        // ∓i · e^(∓2πi·k/n), for the first k
+        re: [BLOCK]f64 = [0.0].repeat(BLOCK),
+        im: [BLOCK]f64 = [0.0].repeat(BLOCK),
+    };
+};

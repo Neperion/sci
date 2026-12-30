@@ -1,0 +1,70 @@
+// Which frequency each number of a Fourier transform is, and the transform with
+// frequency 0 in the middle, as pictures of one are drawn.
+
+export { }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+
+with T: type {
+    // The frequencies that `fft` of `n` numbers gives, in its order: 0 and up, then
+    // those below 0. `rate` is how many numbers there were in a second, or a metre: the
+    // frequencies are per second, or per metre.
+    Array(T, 1).fft_frequencies := proc(a: Allocator, n: usize, rate: T) -> Result(Error, Self) {
+        return Self.build(a, [n], proc(at:) -> T {
+            k := T.from(at[0]);
+            return (k if at[0] < (n + 1) / 2 else k - T.from(n)) * rate / T.from(n);
+        });
+    };
+
+    // The n/2 + 1 frequencies that `rfft` of `n` numbers gives, from 0 to half of
+    // `rate`.
+    Array(T, 1).rfft_frequencies := proc(a: Allocator, n: usize, rate: T) -> Result(Error, Self) {
+        return Self.build(a, [n / 2 + 1], proc(at:) -> T { return T.from(at[0]) * rate / T.from(n) });
+    };
+}
+
+with T: type, N: usize {
+    // The items with those of frequency 0, the first, moved to the middle along every
+    // axis: to number n/2.
+    Array(T, N).fft_shift := proc(self: Self, a: Allocator) -> Result(Error, Self) {
+        moved := self.shape;
+        for n: in moved mut& { n* /= 2 }
+        return turned(a, self, moved);
+    };
+
+    // The way back.
+    Array(T, N).ifft_shift := proc(self: Self, a: Allocator) -> Result(Error, Self) {
+        moved := self.shape;
+        for n: in moved mut& { n* = (n* + 1) / 2 }
+        return turned(a, self, moved);
+    };
+
+    // Every item moved on by so many places along each axis, the last ones to
+    // the front.
+    turned := proc(a: Allocator, m: Array(T, N), moved: [N]usize) -> Result(Error, Array(T, N)) {
+        out := try Array(T, N).new(a, m.shape);
+        @undo defer out mut&.drop(a);
+        // (the end and the start of each axis change places: 2^N blocks)
+        for block: in 0..usize.from(1) << N {
+            (to:, from:) = (out, m);
+            for axis: in 0..N {
+                n := m.shape[axis];
+                stay := n - moved[axis];
+                if block >> axis & 1 == 0 {
+                    (to, from) = (to.part(axis, moved[axis], n), from.part(axis, 0, stay));
+                } else {
+                    (to, from) = (to.part(axis, 0, moved[axis]), from.part(axis, stay, n));
+                }
+            }
+            try to.assign(from);
+        }
+        break @undo;
+        return out;
+    };
+}

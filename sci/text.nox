@@ -12,6 +12,7 @@ export { }
 std := import("std.nox");
 array := import("array.nox");
 builtin := import("builtin");
+Complex := import("complex.nox").Complex;
 Array := array.Array;
 Format := builtin.Format;
 Formatter := std.Formatter;
@@ -40,14 +41,16 @@ with T: type, N: usize {
 
     write := proc(this: *Array(T, N), out: *mut Formatter) {
         style := Style{ .cut = this*.len() > MOST };
-        if T.is.float() {
-            large: T = 0.0;
-            small: T = T.inf;
+        if T.is.float() or T == Complex(f64) or T == Complex(f32) {
+            large := 0.0;
+            small := f64.inf;
             each_shown(this*, style, proc(x:) -> {
-                size := math.abs(x);
-                if size < T.inf {
-                    if size > large { large = size }
-                    if size > 0.0 and size < small { small = size }
+                for part: in parts_of(x) {
+                    size := math.abs(part);
+                    if size < f64.inf {
+                        if size > large { large = size }
+                        if size > 0.0 and size < small { small = size }
+                    }
                 }
             });
             style.exponent = large >= 1e8 or large > 0.0 and large < 1e-3 or large > 0.0 and large / small > 1e8 and large >= 1e4;
@@ -110,8 +113,30 @@ with T: type, N: usize {
 }
 
 with T: type {
+    // The one or two numbers that an item is made of.
+    parts_of := proc(x: T) -> [2]f64 {
+        if T == Complex(f64) or T == Complex(f32) {
+            return [x.re, x.im];
+        } else {
+            return [x, 0.0];
+        }
+    };
+
     // One item, without the spaces that line it up, written in `buffer`.
     item_text := proc(x: T, style: Style, buffer: *mut [64]u8) -> *[]u8 {
+        if T == Complex(f64) or T == Complex(f32) {
+            one: [64]u8;
+            two: [64]u8;
+            re := number_text(x.re, style, one mut&);
+            im := number_text(math.abs(x.im), style, two mut&);
+            sign := "-"& if math.copysign(1.0, x.im) < 0.0 else "+"&;
+            return f"{re#s}{sign}{im#s}i".write_to(buffer).ok orelse "?"&;
+        } else {
+            return number_text(x, style, buffer);
+        }
+    };
+
+    number_text := proc(x: T, style: Style, buffer: *mut [64]u8) -> *[]u8 {
         // (none is as long as the buffer, so writing to it can't fail)
         if !T.is.float() {
             return f"{x}".write_to(buffer).ok orelse "?"&;
@@ -135,13 +160,21 @@ with T: type {
     // How many decimals an item needs, of the six it may have: those before
     // the zeros at the end.
     decimals_of := proc(x: T, exponent: bool) -> usize {
+        if T == Complex(f64) or T == Complex(f32) {
+            return math.max(number_decimals(x.re, exponent), number_decimals(x.im, exponent));
+        } else {
+            return number_decimals(x, exponent);
+        }
+    };
+
+    number_decimals := proc(x: T, exponent: bool) -> usize {
         if !T.is.float() {
             return 0;
         }
         buffer: [64]u8;
         n: usize = 0;
         after: usize = 0;
-        for c: in item_text(x, .{ .decimals = 6, .exponent = exponent }, buffer mut&) {
+        for c: in number_text(x, .{ .decimals = 6, .exponent = exponent }, buffer mut&) {
             if c* == 'e' { break }
             if after > 0 {
                 if c* != '0' { n = after }

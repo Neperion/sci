@@ -175,5 +175,52 @@ run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
         s mut&.drop(a);
         return .ok;
     });
+    for n: usize in [1000, 1024, 1009, 1 << 20] {
+        x := try sci.Vector(f64).build(a, [n], proc(_at:) -> { return g.float(f64) });
+        defer x mut&.drop(a);
+        z := try x.to_complex(a);
+        defer z mut&.drop(a);
+        name: [40]u8;
+        try timed(f"FFT, {n}".write_to(name mut&).ok orelse ""&, proc() -> {
+            y := try z.fft(a, options);
+            y mut&.drop(a);
+            return .ok;
+        });
+        try timed(f"FFT, {n}, real numbers".write_to(name mut&).ok orelse ""&, proc() -> {
+            y := try x.rfft(a, options);
+            y mut&.drop(a);
+            return .ok;
+        });
+    }
+    image := try m.to_complex(a);
+    defer image mut&.drop(a);
+    half := try m.rfft(a);
+    defer half mut&.drop(a);
+    try timed("FFT, 1000 by 1000"&, proc() -> {
+        y := try image.fft(a, options);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("FFT, 1000 by 1000, real"&, proc() -> {
+        y := try m.rfft(a, options);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("and back"&, proc() -> {
+        y := try half.irfft(a, 1000, options);
+        y mut&.drop(a);
+        return .ok;
+    });
+    signal := try sci.Vector(f64).build(a, [100000], proc(_at:) -> { return g.float(f64) });
+    defer signal mut&.drop(a);
+    for count: usize in [31, 1000] {
+        weights := signal.slice([.{ .to = count }]);
+        name: [40]u8;
+        try timed(f"convolve, 100000 by {count}".write_to(name mut&).ok orelse ""&, proc() -> {
+            y := try signal.convolve(a, weights, .{ .pool = options.pool });
+            y mut&.drop(a);
+            return .ok;
+        });
+    }
     return .ok;
 };
