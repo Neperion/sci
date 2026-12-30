@@ -10,7 +10,7 @@
 // they are read, and a small *kernel* multiplies two strips with every number
 // it works on kept in registers. The kernel is chosen in `kernels.nox`.
 
-export { Options, add_product, add_scaled }
+export { Options, SHARED, add_product, add_below, add_scaled }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -54,6 +54,8 @@ COLUMNS := 3072;
 SMALL := 512;
 SHARED := 1 << 20;
 
+Rows := proc(T: type) -> type { return struct { out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1) } };
+
 with T: type, M: usize {
     require(T == f64 or T == f32, "the product of matrices is for f32 and f64");
     require(M == 1 or M == 2, "a matrix is multiplied by a matrix or a vector");
@@ -88,8 +90,7 @@ with T: type, M: usize {
         }
         out.fill(0.0);
         if M == 1 {
-            add_to_vector(out, 1.0, self, other);
-            return .ok;
+            return add_to_vector(out, 1.0, self, other, options);
         } else {
             return add_product(a, out, 1.0, self, other, options);
         }
@@ -98,14 +99,28 @@ with T: type, M: usize {
 
 with T: type {
     // out += k * (m · v)
-    add_to_vector := proc(out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1)) {
+    add_to_vector := proc(out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1), options: Options) -> Result(Error) {
+        rows := m.shape[0];
         if math.abs(m.strides[1]) <= math.abs(m.strides[0]) {
-            for i: in 0..m.shape[0] {
-                row := m.data + isize.from(i) * m.strides[0];
-                out.item([i])* += k * dot_run(row, m.strides[1], v.data, v.strides[0], v.shape[0]);
+            if options.pool? => pool: and rows * m.shape[1] >= SHARED / 4 {
+                // (reading the matrix is most of the work here)
+                share := math.max(parts(rows, pool*&.thread_count() + 1), 16);
+                try pool.each(rows, share, proc(from: usize, to: usize, w: Rows(T)) {
+                    add_rows(w.out.part(0, from, to), w.k, w.m.part(0, from, to), w.v);
+                }, Rows(T){ .out = out, .k = k, .m = m, .v = v });
+            } else {
+                add_rows(out, k, m, v);
             }
         } else {
             for j: in 0..m.shape[1] { add_scaled(out, k * v.at([j]), m.column(j)) }
+        }
+        return .ok;
+    };
+
+    add_rows := proc(out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1)) {
+        for i: in 0..m.shape[0] {
+            row := m.data + isize.from(i) * m.strides[0];
+            out.item([i])* += k * dot_run(row, m.strides[1], v.data, v.strides[0], v.shape[0]);
         }
     };
 
@@ -125,6 +140,17 @@ with T: type {
     // out += k * (x · y), on shapes that fit (the caller has checked) and with
     // `out` apart from both.
     add_product := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), options: Options) -> Result(Error) {
+        return add_part(a, out, k, x, y, false, options);
+    };
+
+    // The same for a square `out` that is symmetric, whose rows lie in memory
+    // one after the other: only the items on and below its diagonal are made,
+    // in half the time, and a few above it get anything.
+    add_below := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), options: Options) -> Result(Error) {
+        return add_part(a, out, k, x, y, true, options);
+    };
+
+    add_part := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), below: bool, options: Options) -> Result(Error) {
         rows := out.shape[0];
         columns := out.shape[1];
         depth := x.shape[1];
@@ -132,10 +158,9 @@ with T: type {
             return .ok;
         }
         if columns == 1 {
-            add_to_vector(out.column(0), k, x, y.column(0));
-            return .ok;
+            return add_to_vector(out.column(0), k, x, y.column(0), options);
         }
-        if rows == 1 or math.abs(out.strides[1]) > math.abs(out.strides[0]) {
+        if !below and (rows == 1 or math.abs(out.strides[1]) > math.abs(out.strides[0])) {
             // the kernel writes rows: of a transposed result, (x·y)ᵀ = yᵀ·xᵀ
             return add_product(a, out.transpose(), k, y.transpose(), x.transpose(), options);
         }
@@ -182,6 +207,7 @@ with T: type {
                     .packed_y = strips,
                     .packed_x = buffer[..block_room * rooms],
                     .room = 0 if rooms == 1 else block_room,
+                    .diagonal = left if below else null,
                 };
                 if pool? => on: {
                     many := parts(n, wide);
@@ -214,6 +240,9 @@ Work := proc(T: type) -> type {
         packed_x: *mut []T,
         // from one block's room in `packed_x` to the next's
         room: usize,
+        // to make only what is on and below the diagonal: the row that has its
+        // item of the diagonal in column 0
+        diagonal: ?usize,
     };
 };
 
@@ -241,13 +270,21 @@ with T: type {
         columns := work.out.shape[1];
         depth := work.x.shape[1];
         step := work.out.strides;
+        end := columns;
         for block: in from..to {
             top := block * work.block;
             count := math.min(work.block, rows - top);
+            if work.diagonal? => first: {
+                if top + count <= first {
+                    continue;
+                }
+                // (the strips stay as they were packed: only their number changes)
+                end = math.min(columns, top + count - first);
+            }
             packed := work.packed_x[block * work.room..];
             for tile: in 0..parts(count, high) { pack(packed[tile * high * depth..][0..high * depth], work.x, top + tile * high, high) }
             j: usize = 0;
-            while j < columns {
+            while j < end {
                 wide := width(work.kernel, columns - j);
                 run := work.kernel.run[wide / work.kernel.lane - 1];
                 strip := work.packed_y[j * depth..].ptr;
@@ -255,6 +292,9 @@ with T: type {
                 for tile_at: in 0..parts(count, high) {
                     i := tile_at * high;
                     m := math.min(high, count - i);
+                    if work.diagonal? => first: and top + i + m <= first + j {
+                        continue;
+                    }
                     from := packed[i * depth..].ptr;
                     to_here := work.out.data + isize.from(top + i) * step[0] + isize.from(j) * step[1];
                     if m == high and n == wide and step[1] == 1 {

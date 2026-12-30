@@ -18,7 +18,7 @@ Matrix := array.Matrix;
 Result := std.Result;
 Error := errors.Error;
 Options := multiply.Options;
-add_product := multiply.add_product;
+add_below := multiply.add_below;
 
 // A symmetric matrix taken apart: it is the product of `lower`, whose items
 // above the diagonal are 0, and `lower` transposed.
@@ -50,7 +50,7 @@ with T: type {
         for i: in 0..n { try lower.row(i).part(0, 0, i + 1).assign(self.row(i).part(0, 0, i + 1)) }
         for i: in 0..n { lower.row(i).part(0, i + 1, n).fill(0.0) }
         try factor(a, lower, options);
-        // (the squares that `take_square` ends in lie across the diagonal)
+        // (`add_below` leaves something above the diagonal too)
         for i: in 0..n { lower.row(i).part(0, i + 1, n).fill(0.0) }
         out: Cholesky(T) = .{ .lower = lower, .condition = 1.0 };
         out.condition = try measure(a, self, out, options);
@@ -111,22 +111,8 @@ with T: type {
         rest := m.slice([.{ .from = half }, .{ .from = half }]);
         try factor(a, corner, options);
         try triangular.solve_lower(a, corner, false, below.transpose(), options);
-        try take_square(a, rest, below, options);
+        try add_below(a, rest, -1.0, below, below.transpose(), options);
         return factor(a, rest, options);
-    };
-
-    // m -= x · xᵀ, on and below the diagonal (and in small squares above it).
-    take_square := proc(a: Allocator, m: Matrix(T), x: Matrix(T), options: Options) -> Result(Error) {
-        n := m.shape[0];
-        if n <= 4 * NARROW {
-            return add_product(a, m, -1.0, x, x.transpose(), options);
-        }
-        half := n / 2;
-        top := x.part(0, 0, half);
-        rest := x.part(0, half, n);
-        try take_square(a, m.slice([.{ .to = half }, .{ .to = half }]), top, options);
-        try add_product(a, m.slice([.{ .from = half }, .{ .to = half }]), -1.0, rest, top.transpose(), options);
-        return take_square(a, m.slice([.{ .from = half }, .{ .from = half }]), rest, options);
     };
 
     // Frees the factor, which is undefined afterwards.

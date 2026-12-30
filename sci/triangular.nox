@@ -27,12 +27,48 @@ FEW := 4;
 // How many right sides are solved at once.
 COLUMNS := 128;
 
+// With threads, how many right sides one of them takes at a time, at least.
+SHARE := 64;
+
+Sides := proc(T: type) -> type {
+    return struct {
+        a: Allocator,
+        l: Matrix(T),
+        ones: bool,
+        b: Matrix(T),
+        options: Options,
+        share: usize,
+        count: usize,
+        failed: *mut std.atomic.Value(bool),
+    };
+};
+
 with T: type {
     // Makes `b` the X of l · X = b. Only the items of `l` on and below the
     // diagonal are read, and with `ones` the diagonal is taken to be 1 and not
     // read either.
     solve_lower := proc(a: Allocator, l: Matrix(T), ones: bool, b: Matrix(T), options: Options) -> Result(Error) {
         n := l.shape[0];
+        if options.pool? => pool: {
+            // each thread solves for some of the right sides
+            some := math.min(b.shape[1] / SHARE, 2 * (pool*&.thread_count() + 1));
+            share := b.shape[1] / math.max(some, 1);
+            if some > 1 and f64.from(n) * f64.from(n) * f64.from(b.shape[1]) >= 2.0 * multiply.SHARED {
+                failed: std.atomic.Value(bool) = .{ .raw = false };
+                work := Sides(T){ .a = a, .l = l, .ones = ones, .b = b, .options = options, .share = share, .count = some, .failed = failed mut& };
+                work.options.pool = null;
+                try pool.each(some, 1, proc(from: usize, to: usize, w: Sides(T)) {
+                    for k: in from..to {
+                        // (the last ones take what is left, so that none has only a few)
+                        right := w.b.shape[1] if k + 1 == w.count else (k + 1) * w.share;
+                        if solve_lower(w.a, w.l, w.ones, w.b.part(1, k * w.share, right), w.options) != .ok {
+                            w.failed.store(true, .relaxed);
+                        }
+                    }
+                }, work);
+                return .ok if !failed&.load(.relaxed) else .out_of_memory;
+            }
+        }
         many := b.shape[1] >= FEW;
         if n > (SMALL if many else LONG) {
             half := (n / 2 + SMALL - 1) / SMALL * SMALL;

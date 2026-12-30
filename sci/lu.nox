@@ -51,6 +51,9 @@ LogDet := proc(T: type) -> type { return struct { sign: T, log: T } };
 // Up to this many columns are worked on one by one; more are split in halves.
 NARROW := 8;
 
+// With threads, how many columns one of them exchanges the items of, at least.
+SHARE := 64;
+
 with T: type {
     require(T == f64 or T == f32, "factorizations are for f32 and f64");
 
@@ -121,7 +124,7 @@ with T: type {
             }
             return .ok;
         }
-        exchange(b, self.swaps);
+        try exchange(b, self.swaps, options);
         try triangular.solve_lower(a, self.factors, true, b, options);
         return triangular.solve_upper(a, self.factors, false, b, options);
     };
@@ -171,12 +174,12 @@ with T: type {
         left := m.part(1, 0, half);
         right := m.part(1, half, columns);
         try factor(a, left, swaps[..half], options);
-        exchange(right, swaps[..half]);
+        try exchange(right, swaps[..half], options);
         top := right.part(0, 0, half);
         try triangular.solve_lower(a, left.part(0, 0, half), true, top, options);
         try add_product(a, right.part(0, half, rows), -1.0, left.part(0, half, rows), top, options);
         try factor(a, right.part(0, half, rows), swaps[half..], options);
-        exchange(left.part(0, half, rows), swaps[half..]);
+        try exchange(left.part(0, half, rows), swaps[half..], options);
         for s: in swaps[half..] { s* += half }
         return .ok;
     };
@@ -200,11 +203,21 @@ with T: type {
     };
 
     // Exchanges the rows of `m` as a factorization did.
-    exchange := proc(m: Matrix(T), swaps: *[]usize) {
+    exchange := proc(m: Matrix(T), swaps: *[]usize, options: Options) -> Result(Error) {
+        if options.pool? => pool: and m.shape[1] >= 2 * SHARE and m.shape[1] * swaps.len >= 1 << 16 {
+            share := math.max(m.shape[1] / (pool*&.thread_count() + 1) + 1, SHARE);
+            try pool.each(m.shape[1], share, proc(from: usize, to: usize, w: (Matrix(T), *[]usize)) {
+                exchange_columns(w.0.part(1, from, to), w.1);
+            }, (m, swaps));
+        } else {
+            exchange_columns(m, swaps);
+        }
+        return .ok;
+    };
+
+    exchange_columns := proc(m: Matrix(T), swaps: *[]usize) {
         for j: in swaps, i: in 0.. {
-            if j* != i {
-                swap_rows(m, i, j*);
-            }
+            if j* != i { swap_rows(m, i, j*) }
         }
     };
 
@@ -268,7 +281,7 @@ with T: type {
         if self.is_singular() {
             return .singular;
         }
-        exchange(b, self.swaps);
+        try exchange(b, self.swaps, options);
         try triangular.solve_lower(a, self.factors, true, b, options);
         return triangular.solve_upper(a, self.factors, false, b, options);
     };

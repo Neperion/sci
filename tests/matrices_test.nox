@@ -269,6 +269,70 @@ test_qr := proc() -> Result(Error) {
     return .ok;
 };
 
+// Every one of them gives the same with other threads, to the last bit, at
+// sizes at which they have something to do.
+test_factorizations_with_threads := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(9);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    shared: sci.Options = .{ .pool = pool };
+    for n: usize in [331, 610] {
+        m := try noise(f64, a, g, n, n);
+        defer m mut&.drop(a);
+        b := try noise(f64, a, g, n, 90);
+        defer b mut&.drop(a);
+
+        lu := try m.lu(a);
+        defer lu mut&.drop(a);
+        lu_shared := try m.lu(a, shared);
+        defer lu_shared mut&.drop(a);
+        x := try lu.solve(a, b);
+        defer x mut&.drop(a);
+        x_shared := try lu_shared.solve(a, b, shared);
+        defer x_shared mut&.drop(a);
+        try expect(x.eq(x_shared) and lu.condition == lu_shared.condition);
+        back := try m.mul(a, x);
+        defer back mut&.drop(a);
+        try expect(back.near(b, 1e-14 * lu.condition));
+
+        inverse := try m.inverse(a);
+        defer inverse mut&.drop(a);
+        inverse_shared := try m.inverse(a, shared);
+        defer inverse_shared mut&.drop(a);
+        try expect(inverse.eq(inverse_shared));
+
+        square := try m.mul(a, m.transpose());
+        defer square mut&.drop(a);
+        for i: in 0..n { square.item([i, i])* += 1.0 }
+        cholesky := try square.cholesky(a);
+        defer cholesky mut&.drop(a);
+        cholesky_shared := try square.cholesky(a, shared);
+        defer cholesky_shared mut&.drop(a);
+        try expect(cholesky.lower.eq(cholesky_shared.lower));
+        again := try cholesky_shared.lower.mul(a, cholesky_shared.lower.transpose());
+        defer again mut&.drop(a);
+        try expect(again.near(square, 1e-13 * f64.from(n)));
+
+        qr := try m.qr(a);
+        defer qr mut&.drop(a);
+        qr_shared := try m.qr(a, shared);
+        defer qr_shared mut&.drop(a);
+        q := try qr.q(a);
+        defer q mut&.drop(a);
+        q_shared := try qr_shared.q(a, shared);
+        defer q_shared mut&.drop(a);
+        try expect(q.eq(q_shared));
+        u := try qr_shared.r(a);
+        defer u mut&.drop(a);
+        made := try q.mul(a, u);
+        defer made mut&.drop(a);
+        try expect(made.near(m, 1e-12));
+    }
+    return .ok;
+};
+
 test_like_numpy := proc() -> Result(Error) {
     a := testing.allocator;
     m := try Matrix(f64).from_rows(a, [[4.0, -5.0, 1.0, -1.0], [-1.0, -0.5, -4.0, -0.5], [-1.5, 6.5, 0.5, -0.5], [-0.5, -1.5, -2.0, -1.0]]&);
