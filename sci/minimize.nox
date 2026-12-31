@@ -160,7 +160,13 @@ search := proc(a: Allocator, start: *[]f64, options: MinimizeOptions, has_slopes
         if has_slopes { try s mut&.begin_with(both) } else { try s mut&.begin(height) }
         s.first = s.value;
         try s mut&.go(has_slopes, height, both);
-    } else { s.value = height(s.x) if !has_slopes else both(s.x, s.slopes) }
+    } else {
+        // (no numbers: one place, and how high it is there)
+        s.value = s mut&.look(has_slopes, height, both);
+        if !(math.abs(s.value) < f64.inf) {
+            return .not_finite;
+        }
+    }
     break @undo;
     return .{ .x = out, .value = s.value, .asked = s.asked };
 };
