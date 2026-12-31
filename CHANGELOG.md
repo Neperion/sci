@@ -17,6 +17,10 @@
 - Histograms, sorted numbers and the order that sorts them, running sums, differences.
 - The real and the imaginary parts of an array of complex numbers
   (`std.math.Complex`), without a copy, and such arrays as text.
+- Differential equations: `solve_ode` for the numbers at given times, `ode_error` for how
+  far off they are, and `Ode` to go on step by step, to the time at which something happens
+  (`until`), or with other numbers from there on. Stiff ones and those whose rates jump
+  need nothing said.
 - NumPy's `.npy` files, read and written.
 - `cholesky` says `.not_symmetric` when the two halves of the matrix differ.
 - QR of f32 matrices whose columns are almost the same: columns that rounding

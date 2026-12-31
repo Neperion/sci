@@ -1,7 +1,8 @@
 # sci
 
 Scientific computing for [Nox](https://github.com/Neperion/nox), written in Nox:
-arrays, linear algebra, eigenvalues, Fourier transforms, and NumPy's files. No BLAS, no
+arrays, linear algebra, eigenvalues, Fourier transforms, differential equations, and NumPy's
+files. No BLAS, no
 LAPACK, no FFTW, no C compiler.
 
 ```nox
@@ -33,6 +34,9 @@ main := proc() -> Result(sci.Error) {
   Julia and Fortran, the slower ones too.
 - **An answer that means nothing is an error.** `solve` says that a matrix is
   singular where NumPy and Julia answer with noise.
+- **Differential equations without choosing a method**: it finds out whether they are
+  stiff, which numbers depend on which, and where the rates jump. A relay that SciPy
+  sends to 848114 comes back to 0.
 - **Nothing is copied, stretched or started that you didn't write**: no hidden
   copies, no repeated rows, no threads but those you pass.
 - **The same bits** with any number of threads, and on every processor for those
@@ -81,6 +85,8 @@ with the program above as `program.nox`.
 | see what goes together | `m.correlation(a)`, `m.covariance(a)` for all columns of a table, `x.correlation(y)` for two | [measurements](examples/measurements.nox) |
 | sort, and pick by place | `x.sorted(a)`, `x.order(a)`, `m.take(a, 0, places)` | [measurements](examples/measurements.nox) |
 | sum up as it grows, take differences | `x.running_sum(a, 0)`, `x.differences(a, 0)` | [measurements](examples/measurements.nox) |
+| see how something changes over time: a differential equation | `sci.solve_ode(a, start, times, rates)`, and `sci.ode_error` for how far off that is | [epidemic](examples/epidemic.nox) |
+| the same until something happens, or with changes on the way | `sci.Ode.new(a, t, start)`, then `until`, `go_to`, `step` | [ball](examples/ball.nox) |
 | compute with complex numbers | `std.math.Complex(f64)`, and of an array of them `z.real()`, `z.imaginary()`, without a copy | [tones](examples/tones.nox) |
 | share arrays with Python | `npy.load`, `npy.save` | [numpy_files](examples/numpy_files.nox) |
 
@@ -107,7 +113,7 @@ Build programs that compute with `-O fast`.
 
 ## What isn't there yet
 
-Equations step by step, sparse matrices and what follows from them come next. There
+Finding minima and sparse matrices come next. There
 are no systems of equations with complex numbers, and nothing on the graphics card.
 [The whole list](docs/design.md#what-isnt-there), and what is slower than it
 should be.

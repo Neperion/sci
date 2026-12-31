@@ -83,5 +83,23 @@ main := proc() -> Result(sci.Error) {
         .err => e: do { println(f"{"correlation with 0.1 everywhere"&#<34}{e.describe()}") }
     }
     println(f"{"covariance of 1000 days, 3 sensors"&#<34}{(try (try Matrix(f64).build(a, [1000, 3], proc(at:) -> { return waves.at([at[0]]) * f64.from(at[1]) })).covariance(a)).shape}");
+
+    // differential equations, all but the relay as they come
+    turns := 200.0 * math.pi;
+    ode("spring after 100 turns, 1"&, [1.0, 0.0]&, turns, .{ }, proc(_t: f64, y: *[]f64, r: *mut []f64) { (r[0]*, r[1]*) = (y[1]*, -y[0]*) });
+    ode("1e-9 dying away, 6.738e-12"&, [1e-9]&, 5.0, .{ }, proc(_t: f64, y: *[]f64, r: *mut []f64) { r[0]* = -y[0]* });
+    ode("y' = y² until 2, ends at 1"&, [1.0]&, 2.0, .{ }, proc(_t: f64, y: *[]f64, r: *mut []f64) { r[0]* = y[0]* * y[0]* });
+    ode("relay by a stiff method, 0"&, [0.0, 1.0]&, 40.0, .{ .tolerance = 1e-6, .steps = .stiff }, proc(_t: f64, y: *[]f64, r: *mut []f64) { (r[0]*, r[1]*) = (y[1]*, -1.0 if y[0]* > 0.0 else 1.0) });
     return .ok;
+};
+
+// What the first number is at the time `end`.
+ode := proc(what: *str, start: *[]f64, end: f64, options: sci.OdeOptions, rates: proc(t: f64, y: *[]f64, r: *mut []f64)) {
+    a := std.heap.allocator;
+    o := sci.Ode.new(a, 0.0, start, options).ok orelse return;
+    defer o mut&.drop(a);
+    switch o mut&.go_to(a, end, rates) {
+        .ok do { println(f"{what#<34}{o.y[0]*}") }
+        .err => e: do { println(f"{what#<34}{e.describe()}, at {o.t}") }
+    }
 };

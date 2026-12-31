@@ -1,0 +1,466 @@
+// How the rates of a differential equation change with each of its numbers (the
+// Jacobian), measured by moving the numbers a little. (Used inside sci only.)
+//
+// Most rates depend on a few numbers only: which ones is found out once, by moving halves
+// of the numbers, then halves of those, and so on. Later those that no rate has in common
+// are moved together (Curtis, Powell and Reid 1974), and the numbers are put in an order
+// that brings those that belong together near each other (Cuthill and McKee 1969), so that
+// what is solved in each step has most of its zeros in the corners.
+
+export { Slopes }
+
+std := import("std.nox");
+errors := import("errors.nox");
+math := std.math;
+List := std.List;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+
+// The rates at a time, for the numbers there.
+Rates := proc(t: f64, y: *[]f64, rates: *mut []f64);
+
+Slopes := struct {
+    n: usize = 0,
+    // The rates that number j has a part in, `rows[starts[j]..starts[j + 1]]`, and how much
+    // each changes with it.
+    starts: *mut []usize = []mut&,
+    rows: List(u32) = .{ },
+    values: List(f64) = .{ },
+    // which numbers are moved together, and in how many goes that makes
+    group: *mut []u32 = []mut&,
+    groups: usize = 0,
+    // where each number goes in the system of equations, and how far from the diagonal
+    // that puts what isn't 0
+    place: *mut []u32 = []mut&,
+    below: usize = 0,
+    above: usize = 0,
+    // for the numbers that are moved, how far, and the rates then
+    moved: *mut []f64 = []mut&,
+    then: *mut []f64 = []mut&,
+    distance: *mut []f64 = []mut&,
+    is_known: bool = false,
+};
+
+Slopes.new := proc(a: Allocator, n: usize) -> Result(Error, Self) {
+    if n >= u32.max {
+        return .too_large;
+    }
+    out: Self = .{ .n = n };
+    @undo defer out mut&.drop(a);
+    out.starts = try a.alloc(usize, n + 1);
+    for s: in out.starts { s* = 0 }
+    out.group = try a.alloc(u32, n);
+    out.place = try a.alloc(u32, n);
+    out.moved = try a.alloc(f64, n);
+    out.then = try a.alloc(f64, n);
+    out.distance = try a.alloc(f64, n);
+    break @undo;
+    return out;
+};
+
+Slopes.drop := proc(self: *mut Self, a: Allocator) {
+    // (what `new` didn't come to is empty, and no memory of the allocator's)
+    if self*.starts.len > 0 { a.free(self*.starts) }
+    for x: in [self*.group, self*.place] {
+        if x.len > 0 { a.free(x) }
+    }
+    for x: in [self*.moved, self*.then, self*.distance] {
+        if x.len > 0 { a.free(x) }
+    }
+    self*.rows mut&.drop(a);
+    self*.values mut&.drop(a);
+    self* = .{ };
+};
+
+// Measures as `measure` does, and once more in the other direction. Where the rates jump at a line
+// just beside `y`, the slopes over it are huge and mean nothing: of two that differ much the
+// smaller one is right.
+Slopes.measure_both := proc(self: *mut Self, a: Allocator, rates: Rates, t: f64, y: *[]f64, now: *[]f64, sizes: *[]f64) -> Result(Error, usize) {
+    asked := try self.measure(a, rates, t, y, now, sizes);
+    std.mem.copy(self*.moved, y);
+    for g: in 0..self*.groups {
+        for x: in self*.moved, d: in self*.distance, of: in self*.group {
+            if of* == g { x* -= d* }
+        }
+        rates(t, self*.moved, self*.then);
+        asked += 1;
+        for j: in 0..self*.n {
+            if self*.group[j]* != g { continue }
+            // (a float may not hold what is left)
+            back := y[j]* - self*.moved[j]*;
+            self*.moved[j]* = y[j]*;
+            for at: in self*.starts[j]*..self*.starts[j + 1]* {
+                i := self*.rows.elems[at]*;
+                p := self*.values.elems[at]*;
+                q := (now[i]* - self*.then[i]*) / back;
+                (less:, more:) = (math.min(math.abs(p), math.abs(q)), math.max(math.abs(p), math.abs(q)));
+                self*.values.elems[at]* = 0.5 * (p + q) if math.abs(p - q) <= 0.5 * more else (p if less == math.abs(p) else q);
+            }
+        }
+    }
+    return asked;
+};
+
+// Measures at `t`, `y`, where the rates are `now`. `sizes` is how large each number has
+// been. The answer is how often the rates were asked for.
+Slopes.measure := proc(self: *mut Self, a: Allocator, rates: Rates, t: f64, y: *[]f64, now: *[]f64, sizes: *[]f64) -> Result(Error, usize) {
+    n := self*.n;
+    // a distance that loses as many digits by its size as by the rounding of the rates
+    largest := 0.0;
+    for x: in sizes { largest = math.max(largest, x*) }
+    if largest == 0.0 { largest = 1.0 }
+    for x: in y, r: in now, size: in sizes, d: in self*.distance {
+        least := math.max(size*, 0x1p-26 * largest);
+        // (to where it goes: the rates may be others on the side that it comes from)
+        d* = math.copysign(0x1p-26 * math.max(math.abs(x*), least), r* if r* != 0.0 else x*);
+        // (what is added is a number that a float can hold)
+        d* = x* + d* - x*;
+    }
+    asked: usize = 0;
+    if self*.is_known and self.together(rates, t, y, now, asked mut&) {
+        return asked;
+    }
+    // (With few numbers one after the other is as good. And if all rates should depend on
+    // all of the numbers it is better: then it finds so soon.)
+    if n >= 400 and (try self.find(a, rates, t, y, now, asked mut&)) and self.together(rates, t, y, now, asked mut&) {
+        return asked;
+    }
+
+    // one after the other
+    old_rows := self*.rows;
+    old_starts := try a.dupe(self*.starts);
+    defer a.free(old_starts);
+    self*.rows = .{ };
+    defer old_rows mut&.drop(a);
+    self*.values mut&.clear();
+    std.mem.copy(self*.moved, y);
+    for j: in 0..n {
+        self*.starts[j]* = self*.rows.elems.len;
+        self*.moved[j]* = y[j]* + self*.distance[j]*;
+        rates(t, self*.moved, self*.then);
+        asked += 1;
+        self*.moved[j]* = y[j]*;
+        old := old_rows.elems[old_starts[j]*..old_starts[j + 1]*];
+        next: usize = 0;
+        for i: in 0..n {
+            was := next < old.len and old[next]* == i;
+            if was { next += 1 }
+            if self*.then[i]* != now[i]* or was or i == j {
+                try self*.rows mut&.append(a, u32.from(i));
+                try self*.values mut&.append(a, (self*.then[i]* - now[i]*) / self*.distance[j]*);
+            }
+        }
+    }
+    self*.starts[n]* = self*.rows.elems.len;
+    try self.is_found(a);
+    return asked;
+};
+
+// Which rates each number has a part in is known now.
+Slopes.is_found := proc(self: *mut Self, a: Allocator) -> Result(Error) {
+    self*.groups = try apart(a, self*.starts, self*.rows.elems, self*.n, self*.group);
+    try self.make_order(a);
+    self*.is_known = true;
+    return .ok;
+};
+
+// Measures by moving the numbers of each group together. False if a rate changed that none of
+// them should have a part in.
+Slopes.together := proc(self: *mut Self, rates: Rates, t: f64, y: *[]f64, now: *[]f64, asked: *mut usize) -> bool {
+    std.mem.copy(self*.moved, y);
+    for turn: in 0..self*.groups {
+        for x: in self*.moved, d: in self*.distance, g: in self*.group {
+            if g* == turn { x* += d* }
+        }
+        rates(t, self*.moved, self*.then);
+        asked* += 1;
+        for j: in 0..self*.n {
+            if self*.group[j]* != turn { continue }
+            self*.moved[j]* = y[j]*;
+            for at: in self*.starts[j]*..self*.starts[j + 1]* {
+                i := self*.rows.elems[at]*;
+                self*.values.elems[at]* = (self*.then[i]* - now[i]*) / self*.distance[j]*;
+                // (what is left has changed without a reason)
+                self*.then[i]* = now[i]*;
+            }
+        }
+        for x: in self*.then, p: in now {
+            if x* != p* {
+                self*.is_known = false;
+                return false;
+            }
+        }
+    }
+    return true;
+};
+
+// Finds which rates each number has a part in without moving each by itself, which would take
+// long for many. All numbers are moved, to begin with, then each half, then each quarter: a
+// part can only change the rates that the one it is a half of did, so that all those can be
+// moved together that have none of these in common. In a grid or a chain that is about as many
+// in each round, and there are 17 rounds for 100,000 numbers. False if it isn't worth it: if
+// all rates should have to do with all numbers.
+Slopes.find := proc(self: *mut Self, a: Allocator, rates: Rates, t: f64, y: *[]f64, now: *[]f64, asked: *mut usize) -> Result(Error, bool) {
+    n := self*.n;
+    // (the last round has a part for each number, and some empty ones)
+    room := try a.alloc(usize, 4 * n + 4);
+    defer a.free(room);
+    group := try a.alloc(u32, 2 * n);
+    defer a.free(group);
+    (starts:, halved:) = (room[..2 * n + 2], room[2 * n + 2..]);
+    (rows: List(u32), more: List(u32)) = (.{ }, .{ });
+    defer rows mut&.drop(a);
+    defer more mut&.drop(a);
+    for i: in 0..n { try rows mut&.append(a, u32.from(i)) }
+    (starts[0]*, starts[1]*) = (0, n);
+    before := asked*;
+    // part k of `parts` is the numbers from k · n / parts on
+    parts: usize = 1;
+    while parts < n {
+        more mut&.clear();
+        for k: in 0..2 * parts {
+            halved[k]* = more.elems.len;
+            if (k + 1) * n / (2 * parts) > k * n / (2 * parts) { try more mut&.extend(a, rows.elems[starts[k / 2]*..starts[k / 2 + 1]*]) }
+        }
+        halved[2 * parts]* = more.elems.len;
+        parts *= 2;
+        std.mem.swap(starts mut&, halved mut&);
+        std.mem.swap(rows mut&, more mut&);
+        groups := try apart(a, starts[..parts + 1], rows.elems, n, group[..parts]);
+        if asked* - before + groups > n / 4 {
+            return false;
+        }
+        for turn: in 0..groups {
+            std.mem.copy(self*.moved, y);
+            for k: in 0..parts {
+                if group[k]* != turn { continue }
+                for j: in k * n / parts..(k + 1) * n / parts {
+                    // (each by another part of its distance: a difference of two would stay as it is)
+                    part := 0.6180339887498949 * f64.from(j);
+                    self*.moved[j]* += self*.distance[j]* * (0.5 + 0.5 * (part - math.floor(part)));
+                }
+            }
+            rates(t, self*.moved, self*.then);
+            asked* += 1;
+            for k: in 0..parts {
+                if group[k]* != turn { continue }
+                for i: in rows.elems[starts[k]*..starts[k + 1]*] {
+                    if self*.then[i*]* == now[i*]* { i* = u32.max }
+                }
+            }
+        }
+        // only what changed stays
+        end: usize = 0;
+        for k: in 0..parts {
+            (from:, to:) = (starts[k]*, starts[k + 1]*);
+            starts[k]* = end;
+            for at: in from..to {
+                i := rows.elems[at]*;
+                if i == u32.max { continue }
+                rows.elems[end]* = i;
+                end += 1;
+            }
+        }
+        starts[parts]* = end;
+        rows mut&.truncate(end);
+    }
+    // and those that did at an earlier time, and each its own
+    more mut&.clear();
+    j: u32 = 0;
+    for k: in 0..parts {
+        if (k + 1) * n / parts == k * n / parts { continue }
+        new := rows.elems[starts[k]*..starts[k + 1]*];
+        old := self*.rows.elems[self*.starts[j]*..self*.starts[j + 1]*];
+        halved[j]* = more.elems.len;
+        own := j;
+        (at: usize, was: usize) = (0, 0);
+        while true {
+            i := math.min(own, math.min(new[at]* if at < new.len else u32.max, old[was]* if was < old.len else u32.max));
+            if i == u32.max { break }
+            try more mut&.append(a, i);
+            if i == own { own = u32.max }
+            if at < new.len and new[at]* == i { at += 1 }
+            if was < old.len and old[was]* == i { was += 1 }
+        }
+        j += 1;
+    }
+    halved[n]* = more.elems.len;
+    std.mem.copy(self*.starts, halved[..n + 1]);
+    std.mem.swap(self*.rows mut&, more mut&);
+    self*.values mut&.clear();
+    for _ in self*.rows.elems { try self*.values mut&.append(a, 0.0) }
+    try self.is_found(a);
+    return true;
+};
+
+// Puts each part in the first group that has none with a rate in common, and says how many groups
+// that makes. Part k has the rates `rows[starts[k]..starts[k + 1]]`, of `n`.
+apart := proc(a: Allocator, starts: *[]usize, rows: *[]u32, n: usize, group: *mut []u32) -> Result(Error, usize) {
+    parts := group.len;
+    // in how many parts a rate is at most: those are all in different groups
+    times := try a.alloc(u32, n);
+    defer a.free(times);
+    for x: in times { x* = 0 }
+    for i: in rows { times[i*]* += 1 }
+    least: usize = 1;
+    for x: in times { least = math.max(least, usize.from(x*)) }
+    if least == parts {
+        for g: in group, k: in 0.. { g* = u32.from(k) }
+        return parts;
+    }
+    // for each rate the groups that it is in, one bit for each, in so many words
+    words := (least + 63) / 64;
+    while true {
+        taken := try a.alloc(u64, n * words);
+        defer a.free(taken);
+        all := try a.alloc(u64, words);
+        defer a.free(all);
+        for x: in taken { x* = 0 }
+        count: usize = 0;
+        for g: in group, k: in 0.. {
+            for x: in all { x* = 0 }
+            for i: in rows[starts[k]*..starts[k + 1]*] {
+                for x: in all, y: in taken[i* * words..(i* + 1) * words] { x* |= y* }
+            }
+            word: usize = 0;
+            while word < words and all[word]* == u64.max { word += 1 }
+            if word == words {
+                count = u64.max;
+                break;
+            }
+            bit := math.ctz(~all[word]*);
+            for i: in rows[starts[k]*..starts[k + 1]*] { taken[i* * words + word]* |= u64.from(1) << bit }
+            g* = u32.from(64 * word + bit);
+            count = math.max(count, usize.from(g*) + 1);
+        }
+        if count != u64.max {
+            return count;
+        }
+        words *= 2;
+    }
+};
+
+// The numbers of each rate, `numbers[ends[i]..ends[i + 1]]`, from the rates of each number. (`ends`
+// has two items more than there are rates.)
+turn_round := proc(starts: *[]usize, rows: *[]u32, ends: *mut []usize, numbers: *mut []u32) {
+    for s: in ends { s* = 0 }
+    for i: in rows { ends[i* + 2]* += 1 }
+    for i: in 2..ends.len { ends[i]* += ends[i - 1]* }
+    for j: in 0..starts.len - 1 {
+        for i: in rows[starts[j]*..starts[j + 1]*] {
+            numbers[ends[i* + 1]*]* = u32.from(j);
+            ends[i* + 1]* += 1;
+        }
+    }
+};
+
+// Finds the order.
+Slopes.make_order := proc(self: *mut Self, a: Allocator) -> Result(Error) {
+    n := self*.n;
+    for p: in self*.place, i: in 0.. { p* = u32.from(i) }
+    (self*.below, self*.above) = self.spread();
+    if n < 16 or 2 * self*.below + self*.above < 4 {
+        return .ok;
+    }
+    starts := try a.alloc(usize, n + 2);
+    defer a.free(starts);
+    numbers := try a.alloc(u32, self*.rows.elems.len);
+    defer a.free(numbers);
+    turn_round(self*.starts, self*.rows.elems, starts, numbers);
+    // how many others each one has to do with, about
+    degree := try a.alloc(u32, n);
+    defer a.free(degree);
+    for i: in 0..n { degree[i]* = u32.from(starts[i + 1]* - starts[i]* + self*.starts[i + 1]* - self*.starts[i]*) }
+    queue := try a.alloc(u32, n);
+    defer a.free(queue);
+    mark := try a.alloc(u32, n);
+    defer a.free(mark);
+    old := self*.place;
+    place := try a.alloc(u32, n);
+    @undo defer a.free(place);
+    for m: in mark { m* = 0 }
+    done: usize = 0;
+    turn: u32 = 0;
+    for from: in 0..n {
+        if mark[from]* == u32.max { continue }
+        // One at an end of what belongs together: the last that is reached from
+        // anywhere, then the last from there.
+        first := u32.from(from);
+        end := done;
+        for round: in 0..3 {
+            turn += 1;
+            queue[done]* = first;
+            mark[first]* = turn if round < 2 else u32.max;
+            here := done;
+            end = done + 1;
+            while here < end {
+                // (those of one layer by how many neighbours they have)
+                i := queue[here]*;
+                here += 1;
+                before := end;
+                reach(numbers[starts[i]*..starts[i + 1]*], queue, end mut&, mark, turn, round == 2);
+                reach(self*.rows.elems[self*.starts[i]*..self*.starts[i + 1]*], queue, end mut&, mark, turn, round == 2);
+                std.sort.sort_by(queue[before..end], proc(p:, q:) -> { return degree[p]* < degree[q]* });
+            }
+            first = queue[end - 1]*;
+        }
+        done = end;
+    }
+    // the other way round there is less to compute between the lines
+    for i: in queue, at: in 0.. { place[i*]* = u32.from(n - 1 - at) }
+    self*.place = place;
+    (below:, above:) = self.spread();
+    if 2 * below + above < 2 * self*.below + self*.above {
+        (self*.below, self*.above) = (below, above);
+        a.free(old);
+        break @undo;
+        return .ok;
+    }
+    self*.place = old;
+    return .ok;
+};
+
+// Adds those of `near` that weren't there yet.
+reach := proc(near: *[]u32, queue: *mut []u32, end: *mut usize, mark: *mut []u32, turn: u32, is_last: bool) {
+    for k: in near {
+        if mark[k*]* == u32.max or mark[k*]* == turn { continue }
+        mark[k*]* = u32.max if is_last else turn;
+        queue[end*]* = k*;
+        end* += 1;
+    }
+};
+
+// How far what isn't 0 is from the diagonal, below and above.
+Slopes.spread := proc(self: *Self) -> (usize, usize) {
+    (below: usize, above: usize) = (0, 0);
+    for j: in 0..self*.n {
+        q := usize.from(self*.place[j]*);
+        for at: in self*.starts[j]*..self*.starts[j + 1]* {
+            p := usize.from(self*.place[self*.rows.elems[at]*]*);
+            if p > q { below = math.max(below, p - q) } else { above = math.max(above, q - p) }
+        }
+    }
+    return (below, above);
+};
+
+// The largest rate at which anything can die away or grow, or somewhat more, with the
+// numbers counted in their own `sizes`: the smaller one of two norms.
+Slopes.bound := proc(self: *Self, sizes: *[]f64, room: *mut []f64) -> f64 {
+    for x: in room { x* = 0.0 }
+    most := 0.0;
+    for j: in 0..self*.n {
+        sum := 0.0;
+        for at: in self*.starts[j]*..self*.starts[j + 1]* {
+            i := self*.rows.elems[at]*;
+            if sizes[i]* == 0.0 { continue }
+            x := math.abs(self*.values.elems[at]*) * (sizes[j]* / sizes[i]*);
+            sum += x;
+            room[i]* += x;
+        }
+        most = math.max(most, sum);
+    }
+    other := 0.0;
+    for x: in room { other = math.max(other, x*) }
+    return math.min(most, other);
+};

@@ -41,3 +41,14 @@ say(() -> fit(Histogram, [1, 2, NaN, 9], 0:1:4).weights, "1, 2, NaN, 9 between 0
 waves = sin.(0:999)
 say(() -> cor(fill(0.1, 1000), waves), "correlation with 0.1 everywhere")
 say(() -> string(size(cov(waves * [0 1 2]))), "covariance of 1000 days, 3 sensors")
+# (with the packages of equations.jl)
+using OrdinaryDiffEqTsit5, OrdinaryDiffEqFIRK
+function ode(f, start, t, method; options...)
+    s = solve(ODEProblem(f, start, (0.0, t)), method; options...)
+    string(s.u[end][1], s.retcode == ReturnCode.Success ? "" : ", retcode is $(s.retcode)")
+end
+say(() -> ode((d, y, p, t) -> (d[1] = y[2]; d[2] = -y[1]), [1.0, 0.0], 200pi, Tsit5()), "spring after 100 turns, 1")
+say(() -> ode((d, y, p, t) -> (d[1] = -y[1]), [1e-9], 5.0, Tsit5()), "1e-9 dying away, 6.738e-12")
+say(() -> ode((d, y, p, t) -> (d[1] = y[1]^2), [1.0], 2.0, Tsit5()), "y' = y² until 2, ends at 1")
+relay(d, y, p, t) = (d[1] = y[2]; d[2] = y[1] > 0 ? -1 : 1)
+say(() -> ode(relay, [0.0, 1.0], 40.0, RadauIIA5(), abstol=1e-6, reltol=1e-6), "relay by a stiff method, 0")

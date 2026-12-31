@@ -1,0 +1,127 @@
+// Where a number that depends on a place crosses 0, and where it comes closest to it.
+// (Used inside sci only.)
+//
+// Both searches ask for the places where they want to know the number, one after the other:
+//
+//   search := Crossing.new(a, height_at_a, b, height_at_b);
+//   while search mut&.next()? => x: { search mut&.tell(height(x)) }
+//   search&.place()
+
+export { Crossing, Lowest, is_same_side }
+
+std := import("std.nox");
+math := std.math;
+
+is_same_side := proc(p: f64, q: f64) -> bool {
+    return p > 0.0 and q > 0.0 or p < 0.0 and q < 0.0;
+};
+
+// The place between `a` and `b` where the sign changes (Chandrupatla 1997): never more than a
+// few times as many questions as halving takes, and mostly about ten.
+Crossing := struct {
+    // the last two places on two sides, the last of all first, and the one before
+    x1: f64,
+    f1: f64,
+    x2: f64,
+    f2: f64,
+    x3: f64,
+    f3: f64,
+    // on this side are those that count as behind it
+    behind: f64,
+    asked: f64 = f64.nan,
+    t: f64 = 0.5,
+    is_done: bool = false,
+};
+
+Crossing.new := proc(a: f64, fa: f64, b: f64, fb: f64) -> Self {
+    return .{ .x1 = b, .f1 = fb, .x2 = a, .f2 = fa, .x3 = a, .f3 = fa, .behind = fb, .is_done = fb == 0.0 };
+};
+
+Crossing.next := proc(self: *mut Self) -> ?f64 {
+    if self*.is_done {
+        return null;
+    }
+    self*.asked = self*.x1 + self*.t * (self*.x2 - self*.x1);
+    if self*.asked == self*.x1 or self*.asked == self*.x2 {
+        self*.is_done = true;
+        return null;
+    }
+    return self*.asked;
+};
+
+Crossing.tell := proc(self: *mut Self, f: f64) {
+    s := self*;
+    if is_same_side(f, s.f1) { (s.x3, s.f3) = (s.x1, s.f1) } else { (s.x3, s.f3, s.x2, s.f2) = (s.x2, s.f2, s.x1, s.f1) }
+    (s.x1, s.f1) = (s.asked, f);
+    near := 0x1p-52 * math.max(math.abs(s.x1), math.abs(s.x2)) / math.abs(s.x2 - s.x1);
+    s.t = 0.5;
+    (xi:, phi:) = ((s.x1 - s.x2) / (s.x3 - s.x2), (s.f1 - s.f2) / (s.f3 - s.f2));
+    if phi * phi < xi and (1.0 - phi) * (1.0 - phi) < 1.0 - xi {
+        // a parabola through the three, on its side
+        s.t = s.f1 / (s.f2 - s.f1) * (s.f3 / (s.f2 - s.f3)) + (s.x3 - s.x1) / (s.x2 - s.x1) * (s.f1 / (s.f3 - s.f1)) * (s.f2 / (s.f3 - s.f2));
+    }
+    s.t = math.min(math.max(s.t, near), 1.0 - near);
+    s.is_done = f == 0.0 or f != f or near >= 0.5;
+    self* = s;
+};
+
+// A place where it is 0, or else the closest one behind.
+Crossing.place := proc(self: *Self) -> f64 {
+    return self*.x1 if self*.f1 == 0.0 or is_same_side(self*.f1, self*.behind) else self*.x2;
+};
+
+// Where between `a` and `c` it is closest to 0, or a place found on the other side of 0. At `b`
+// it is closer to 0 than at both ends. (Parabolas, as Brent 1973 does.)
+Lowest := struct {
+    // three places, and how far from 0 it is there
+    x0: f64,
+    f0: f64,
+    x1: f64,
+    f1: f64,
+    x2: f64,
+    f2: f64,
+    side: f64,
+    size: f64,
+    asked: f64 = f64.nan,
+    turn: usize = 0,
+    is_done: bool = false,
+};
+
+Lowest.new := proc(a: f64, fa: f64, b: f64, fb: f64, c: f64, fc: f64) -> Self {
+    return .{ .x0 = a, .f0 = math.abs(fa), .x1 = b, .f1 = math.abs(fb), .x2 = c, .f2 = math.abs(fc), .side = math.copysign(1.0, fb), .size = c - a };
+};
+
+Lowest.next := proc(self: *mut Self) -> ?f64 {
+    if self*.is_done {
+        return null;
+    }
+    s := self*;
+    // the lowest place of the parabola through the three
+    (p:, q:) = ((s.x1 - s.x0) * (s.f1 - s.f2), (s.x1 - s.x2) * (s.f1 - s.f0));
+    x := s.x1 - 0.5 * ((s.x1 - s.x0) * p - (s.x1 - s.x2) * q) / (p - q);
+    // (every third time into the larger part, so that both ends come closer)
+    is_right := s.x2 - s.x1 > s.x1 - s.x0;
+    if !(x > s.x0 and x < s.x2) or s.turn % 3 == 2 { x = s.x1 + 0.4 * (s.x2 - s.x1) if is_right else s.x1 - 0.4 * (s.x1 - s.x0) }
+    if math.abs(x - s.x1) < 1e-9 * s.size { x = s.x1 + 1e-9 * s.size if is_right else s.x1 - 1e-9 * s.size }
+    self*.asked = x;
+    self*.turn += 1;
+    return x;
+};
+
+Lowest.tell := proc(self: *mut Self, height: f64) {
+    s := self*;
+    (x:, f:) = (s.asked, s.side * height);
+    before := s.f1;
+    if f <= s.f1 or f != f {
+        if x > s.x1 { (s.x0, s.f0) = (s.x1, s.f1) } else { (s.x2, s.f2) = (s.x1, s.f1) }
+        (s.x1, s.f1) = (x, f);
+    } else if x > s.x1 { (s.x2, s.f2) = (x, f) } else { (s.x0, s.f0) = (x, f) }
+    // on the other side; or as close as it gets
+    s.is_done = !(f > 0.0) or s.x2 - s.x0 < 1e-7 * s.size or s.turn > 3 and f <= before and before - f < 1e-3 * f or s.turn > 40;
+    self* = s;
+};
+
+// What it is at the place `x1`.
+Lowest.height := proc(self: *Self) -> f64 {
+    return self*.side * self*.f1;
+};

@@ -1,0 +1,37 @@
+// A ball that is thrown and bounces: an equation that is stopped where something happens, and
+// goes on with other numbers.
+//
+//   nox run examples/ball.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+
+// Where it is and how fast, to the side and up. The air slows it down by its speed.
+flight := proc(_t: f64, ball: *[]f64, change: *mut []f64) {
+    (vx:, vy:) = (ball[2]*, ball[3]*);
+    drag := 0.01 * math.sqrt(vx * vx + vy * vy);
+    change[0]* = vx;
+    change[1]* = vy;
+    change[2]* = -drag * vx;
+    change[3]* = -9.81 - drag * vy;
+};
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    ball := try sci.Ode.new(a, 0.0, [0.0, 1.5, 8.0, 5.0]&);
+    defer ball mut&.drop(a);
+
+    // It hits the ground when its height is 0. The numbers may be changed there: it flies up
+    // again with 7 tenths of its speed.
+    for bounce: in 1..6 {
+        if !(try ball mut&.until(a, 10.0, flight, proc(_t:, at:) -> { return at[1]* })) { break }
+        println(f"bounce {bounce} after {ball.t#.3} s, {ball.y[0]*#.2} m away, with {-ball.y[3]*#.2} m/s");
+        ball.y[3]* *= -0.7;
+    }
+
+    // and where it is a tenth of a second later
+    try ball mut&.go_to(a, ball.t + 0.1, flight);
+    println(f"then at {ball.y[0]*#.2} m, {ball.y[1]*#.2} m high");
+    return .ok;
+};

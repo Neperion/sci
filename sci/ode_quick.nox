@@ -1,0 +1,243 @@
+// Steps for a differential equation whose rates change about as fast as its answer does:
+// Verner's most efficient pair of orders 8 and 7 (Numerical Algorithms 53, 2010). Each
+// step asks for the rates 13 times. (Used inside sci only.)
+
+export { INSIDE_COUNT, MADE, REACH, ROWS, begin_inside, blend, fastest, how_far, make, mix, mix_in, weights_at }
+
+std := import("std.nox");
+builtin := import("builtin");
+cpu := std.cpu;
+math := std.math;
+Vec := builtin.Vec;
+
+// How many rows of rates are kept.
+ROWS := 16;
+// The stages that make a step; the rest are for the numbers inside of it.
+MADE := 13;
+INSIDE_COUNT := 8;
+// Where `STAGES` has what follows from them.
+RESULT := 21;
+ERROR := 22;
+APART := 23;
+// Something that dies away at a rate r is followed as long as the size of the step times r
+// is below this. (At 5.15 to 5.87, by how much it swings, it grows instead.)
+REACH := 5.0;
+
+// When each stage is, as a part of the step.
+WHEN: [21]f64 = [0.0, 0.05, 0.1065625, 0.15984375, 0.39, 0.465, 0.155, 0.943, 0.901802041735857, 0.909, 0.94, 1.0, 1.0, 1.0, 0.3110177634953864, 0.1725, 0.7846, 0.37, 0.5, 0.7, 0.9];
+// The row its rates are kept in: the last five use those of stages that are not
+// needed any more.
+PLACE: [21]usize = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 12];
+// What each stage adds up: the weight of the rates in each row.
+STAGES: [24][ROWS]f64 = [
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [-0.0069931640625, 0.1135556640625, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0399609375, 0.0, 0.1198828125, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.36139756280045754, 0.0, -1.3415240667004928, 1.3701265039000352, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.049047202797202795, 0.0, 0.0, 0.23509720422144048, 0.18085559298135673, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.06169289044289044, 0.0, 0.0, 0.11236568314640277, -0.03885046071451367, 0.01979188712522046, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [-1.767630240222327, 0.0, 0.0, -62.5, -6.061889377376669, 5.6508231982227635, 65.62169641937624, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [-1.1809450665549708, 0.0, 0.0, -41.50473441114321, -4.434438319103725, 4.260408188586133, 43.75364022446172, 0.00787142548991231, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [-1.2814059994414884, 0.0, 0.0, -45.047139960139866, -4.731362069449577, 4.514967016593808, 47.44909557172985, 0.010592282971116612, -0.0057468422638446166, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [-1.7244701342624853, 0.0, 0.0, -60.92349008483054, -5.951518376222393, 5.556523730698456, 63.98301198033305, 0.014642028250414961, 0.06460408772358203, -0.0793032316900888, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [-3.301622667747079, 0.0, 0.0, -118.01127235975251, -10.141422388456112, 9.139311332232058, 123.37594282840426, 4.62324437887458, -3.3832777380682018, 4.527592100324618, -5.828495485811623, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [-3.039515033766309, 0.0, 0.0, -109.26086808941763, -9.290642497400293, 8.43050498176491, 114.20100103783314, -0.9637271342145479, -5.0348840888021895, 5.958130824002923, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.04427989419007951, 0.0, 0.0, 0.0, 0.0, 0.3541049391724449, 0.2479692154956438, -15.694202038838084, 25.084064965558564, -31.738367786260277, 22.938283273988784, -0.2361324633071542, 0.0, 0.0, 0.0, 0.0],
+    [0.04620700646754963, 0.0, 0.0, 0.0, 0.0, 0.045039041608424805, 0.23368166977134244, 37.83901368421068, -15.949113289454246, 23.028368351816102, -44.85578507769412, -0.06379858768647444, 0.0, -0.012595035543861663, 0.0, 0.0],
+    [0.05037946855482041, 0.0, 0.0, 0.0, 0.0, 0.041098361310460796, 0.17180541533481958, 4.614105319981519, -1.7916678830853965, 2.531658930485041, -5.324977860205731, -0.03065532595385635, 0.0, -0.005254479979429613, -0.08399194644224793, 0.0],
+    [0.0408289713299708, 0.0, 0.0, 0.0, 0.0, 0.4244479514247632, 0.23260915312752345, 2.677982520711806, 0.7420826657338945, 0.1460377847941461, -3.579344509890565, 0.11388443896001738, 0.0, 0.012677906510331901, -0.07443436349946675, 0.047827480797578516],
+    [0.052126823936684136, -0.08241072501152899, 0.0, 0.0, 0.0, 0.053925083967447975, 0.01660758097434641, -4.45448575792678, 6.835218278632146, -8.711334822181994, 6.491635839232917, -0.07072551809844346, 0.0, -0.018540314919932164, 0.023504021054353848, 0.2344795103407822],
+    [0.05020102870355714, -0.11792133064519794, 0.0, 0.0, 0.0, 0.1552209034795498, 0.1264268424089235, -5.149206303539847, 8.46834099903693, -10.662130681081495, 7.541833224959729, -0.07436968113832143, 0.0, -0.020558876866183826, 0.07753795264710298, 0.10462592203525443],
+    [0.03737341446457826, 0.09429503961738067, 0.0, 0.0, 0.0, 0.35049307053383166, 0.49226528193730257, 8.553695439359313, -10.353172990305913, 13.83320427252915, -12.280924330784618, 0.17191515956565098, 0.0, 0.036415831143144964, 0.02961920580288763, -0.2651793938627067],
+    [0.039390583455282506, 0.17736142719246029, 0.0, 0.0, 0.0, 0.3558516141234424, 0.419738222595261, 0.8720449778071941, 0.8989520834876595, -0.6305806161059884, -1.1218872205954835, 0.04298219512400197, 0.0, 0.013325575668739157, 0.018762270539641482, -0.18594111329221055],
+    // the step itself, and how far it is from one of order 7
+    [0.04427989419007951, 0.0, 0.0, 0.0, 0.0, 0.3541049391724449, 0.2479692154956438, -15.694202038838084, 25.084064965558564, -31.738367786260277, 22.938283273988784, -0.2361324633071542, 0.0, 0.0, 0.0, 0.0],
+    [-3.2721039010281375e-05, 0.0, 0.0, 0.0, 0.0, -0.0005046250618777704, 0.0001211723589784759, -20.142336771313868, 5.2371785994398286, -8.156744408794658, 22.938283273988784, -0.2361324633071542, 0.36016794372897754, 0.0, 0.0, 0.0],
+    // the last stage without the one before it, which is at the same time
+    [0.26210763398076997, 0.0, 0.0, 8.750404270334883, 0.8507798910558191, -0.7088063504671468, -9.174941790571138, -5.586971513089129, -1.6516063507339878, 1.430538723678305, 5.828495485811623, 0.0, 0.0, 0.0, 0.0, 0.0],
+];
+// The weight of each row inside of a step: for a part x of it, the sum of item i
+// times (8 over i + 1) · x^(i + 1) · (1 - x)^(7 - i). (As powers of x they would be a
+// thousand times as large, and lose three digits.)
+INSIDE: [ROWS][8]f64 = [
+    [0.125, -0.10854123751980425, 0.2599495902731464, -0.166924295553549, 0.177371254007409, 0.0054685802223220096, 0.04427989419007951, 0.04427989419007951],
+    [0.0, -1.361859397602312, 3.0463051255722227, -3.5400334048396918, 2.398674437959171, -0.7142287099892604, 0.0, 0.0],
+    [0.0, -2.370814136810567, 3.5273748822131257, -2.9332879373265452, 1.598809324609851, -0.4422485792072923, 0.0, 0.0],
+    [0.0, -3.229245561847521, 6.954234535971997, -9.420422452357688, 7.015183546186938, -2.1473374292053187, 0.0, 0.0],
+    [0.0, -2.13353012965674, 3.329534873336432, -3.743970799089732, 1.5498349515343846, -0.35383020785469244, 0.0, 0.0],
+    [0.0, 5.649916925434915, -10.620988816900434, 12.779382434485631, -7.974676054327426, 2.826551693275684, 0.3541049391724449, 0.3541049391724449],
+    [0.0, 3.9564697145706362, -7.437564330138407, 8.9490235414508, -5.584429772837654, 1.9793505495220611, 0.2479692154956438, 0.2479692154956438],
+    [0.0, -250.40864422183265, 470.7303567530874, -566.392014545509, 353.4437488598519, -125.27493530917809, -15.694202038838084, -15.694202038838084],
+    [0.0, 400.22848463743384, -752.3689844717453, 905.2651452857798, -564.9096358088855, 200.22710349179476, 25.084064965558564, 25.084064965558564],
+    [0.0, -506.4011300162744, 951.9574906589575, -1145.4139576106236, 714.7689105383208, -253.34336600250762, -31.738367786260277, -31.738367786260277],
+    [0.0, 365.9914917114909, -688.0086188611043, 827.8254887772507, -516.5852212622631, 183.0989524756553, 22.938283273988784, 22.938283273988784],
+    [0.0, -3.76760856316106, 7.0825339458795025, -8.521844007179242, 5.317858330882741, -1.8848667165107216, -0.2361324633071542, -0.2361324633071542],
+    [0.0, -2.114304915958549, 3.867192673942367, -4.830393586270104, 3.1979510033213727, -1.4450632453375545, 0.0, 0.0],
+    [0.0, -0.5308433347595511, 1.0103913108811442, -1.1684562670637075, 0.6627320521058618, -0.12961264741284018, -0.125, 0.0],
+    [0.0, 0.5124887768894808, -1.146371784477389, 1.3321693803254024, -0.902658329508943, 0.26877532192103465, 0.0, 0.0],
+    [0.0, -3.662330250396572, 8.19216391425101, -9.51990451347954, 6.4505469290422095, -1.9207132651877716, 0.0, 0.0],
+];
+
+// The rates at a time, for the numbers there.
+Rates := proc(t: f64, y: *[]f64, out: *mut []f64);
+
+// (A loop over the fields of a type is unrolled while compiling. This one is for that.)
+Each := struct { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8, m: u8, n: u8, o: u8, p: u8 };
+
+with L: compl usize {
+    // The rows, each times its weight. (Those with a weight of 0 leave nothing behind.)
+    add_up := proc.inline(zero: Vec(L, f64), row: compl usize, rows: [*]f64, n: usize) -> Vec(L, f64) {
+        V := Vec(L, f64);
+        sum := zero;
+        for _f: in Each.fields, j: in 0.. {
+            if STAGES[row][j] != 0.0 { sum += V.splat(STAGES[row][j]) * V.from((rows + j * n)[0..L]) }
+        }
+        return sum;
+    };
+}
+
+// out = from + h · (the rows, each times its weight).
+mix := proc(row: compl usize, out: *mut []f64, from: *[]f64, h: f64, rows: *[]f64) {
+    if out.len < 16 {
+        mix_in(cpu.common, 2, row, out, from, h, rows);
+        return;
+    }
+    switch cpu.best() {
+        .common => on: do { mix_in(on, 2, row, out, from, h, rows) }
+        .avx2 => on: do { mix_in(on, 4, row, out, from, h, rows) }
+        .avx512 => on: do { mix_in(on, 8, row, out, from, h, rows) }
+    }
+};
+
+with level: compl cpu.Level {
+    mix_in := proc.noinline(_on: cpu.On(level), L: compl usize, row: compl usize, out: *mut []f64, from: *[]f64, h: f64, rows: *[]f64) {
+        n := out.len;
+        V := Vec(L, f64);
+        at: usize = 0;
+        while at + L <= n {
+            (V.from(from[at..at + L]) + V.splat(h) * add_up(V.splat(0.0), row, rows.ptr + at, n)).store(out[at..at + L]);
+            at += L;
+        }
+        One := Vec(1, f64);
+        while at < n {
+            (One.from(from[at..at + 1]) + One.splat(h) * add_up(One.splat(0.0), row, rows.ptr + at, n)).store(out[at..at + 1]);
+            at += 1;
+        }
+    };
+}
+
+// The stages from `s` to `end`, one after the other: the first one's rates are there. `last` is
+// the time of those at the end of the step.
+stages := proc(s: compl usize, end: compl usize, rates: Rates, t: f64, h: f64, last: f64, y: *[]f64, rows: *mut []f64, work: *mut []f64) {
+    if s < end {
+        n := y.len;
+        mix(s, work, y, h, rows);
+        rates(last if WHEN[s] == 1.0 else t + WHEN[s] * h, work, rows[PLACE[s] * n..(PLACE[s] + 1) * n]);
+        stages(s + 1, end, rates, t, h, last, y, rows, work);
+    }
+};
+
+// A step from `y` at `t`: `new` is where it leads, `off` how far that may be off.
+make := proc(rates: Rates, t: f64, h: f64, last: f64, y: *[]f64, rows: *mut []f64, new: *mut []f64, off: *mut []f64) {
+    stages(1, MADE, rates, t, h, last, y, rows, new);
+    mix(RESULT, new, y, h, rows);
+    for x: in off { x* = 0.0 }
+    mix(ERROR, off, off, h, rows);
+};
+
+// The most that a step is off, for what is `allowed` of each number.
+//
+// The pair of methods sees a jump of the rates in the first half of a step as a ten
+// thousandth of what it does to the numbers: any 8 rates at its 8 times would do. So they are also
+// looked at as a curve: one of the fifth power goes through 6 of them. What it takes of the
+// fifth power times the square of what that is of the fourth is of the order that the pair has.
+// Where the rates jump the ratio is 1, and where they are smooth this is about what the pair says.
+how_far := proc(h: f64, rows: *[]f64, off: *[]f64, allowed: *[]f64) -> f64 {
+    n := off.len;
+    worst := 0.0;
+    for d: in off, ok: in allowed {
+        if d* == 0.0 { continue }
+        part := math.abs(d*) / ok*;
+        if !(part < f64.inf) {
+            return f64.inf;
+        }
+        worst = math.max(worst, part);
+    }
+    // (divided differences: of all six, and of the first and the last five and four)
+    PLACES: [6]usize = [0, 6, 5, 8, 7, 12];
+    FIFTH: [6]f64 = [-16.315201502777, 41.852189679348, -62.103920173422, 840.27313401282, -1198.9018882064, 395.19568619041];
+    FOURTH: [2][6]f64 = [[16.315201502777, -35.365100279049, 33.225597292781, -82.513106144272, 68.337407627764, 0.0], [0.0, 6.487089400299, -28.878322880641, 757.76002786855, -1130.5644805786, 395.19568619041]];
+    THIRD: [2][6]f64 = [[-15.385235017118, 27.867699019891, -15.881835505949, 3.3993715031765, 0.0, 0.0], [0.0, 0.0, -8.9522800929988, 565.89673595805, -890.88481069596, 333.9403548309]];
+    for i: in 0..n {
+        (p:, q0:, q1:, r0:, r1:) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for k: in 0..6 {
+            x := rows[PLACES[k] * n + i]*;
+            p += FIFTH[k] * x;
+            q0 += FOURTH[0][k] * x;
+            q1 += FOURTH[1][k] * x;
+            r0 += THIRD[0][k] * x;
+            r1 += THIRD[1][k] * x;
+        }
+        if p == 0.0 { continue }
+        (fifth:, fourth:, third:) = (math.abs(p), math.max(math.abs(q0), math.abs(q1)), math.max(math.abs(r0), math.abs(r1)));
+        // (either of the others may be 0 by chance, but not both)
+        ratio := math.min(1.0, math.min(fifth / fourth, math.sqrt(fifth / third)));
+        worst = math.max(worst, 3e-4 * math.abs(h) * fifth / allowed[i]* * ratio * ratio);
+    }
+    return worst;
+};
+
+// The size of the step times the fastest rate at which something dies away, about: how
+// much the rates differ between the last two stages, which are at the same time, for
+// how much the numbers do. (Hairer and Wanner 1996, IV.2)
+fastest := proc(h: f64, rows: *[]f64, sizes: *[]f64, work: *mut []f64) -> f64 {
+    n := work.len;
+    for x: in work { x* = 0.0 }
+    mix(APART, work, work, h, rows);
+    (rates: f64, numbers: f64) = (0.0, 0.0);
+    for x: in work, p: in rows[11 * n..12 * n], q: in rows[12 * n..13 * n], size: in sizes {
+        if size* > 0.0 {
+            (r:, d:) = ((q* - p*) / size*, x* / size*);
+            rates += r * r;
+            numbers += d * d;
+        }
+    }
+    return math.abs(h) * math.sqrt(rates / numbers) if numbers > 0.0 else 0.0;
+};
+
+// The stages for the numbers inside of the step.
+begin_inside := proc(rates: Rates, t: f64, h: f64, last: f64, y: *[]f64, rows: *mut []f64, work: *mut []f64) {
+    stages(MADE, MADE + INSIDE_COUNT, rates, t, h, last, y, rows, work);
+};
+
+// The weight of each row for the numbers at a part `x` of the step.
+weights_at := proc(x: f64) -> [ROWS]f64 {
+    many: [8]f64 = [8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0];
+    terms: [8]f64 = [0.0].repeat(8);
+    power := x;
+    for i: in 0..8 {
+        terms[i] = many[i] * power;
+        power *= x;
+    }
+    power = 1.0;
+    for i: in 0..8 by -1 {
+        terms[i] *= power;
+        power *= 1.0 - x;
+    }
+    out: [ROWS]f64 = [0.0].repeat(ROWS);
+    for j: in 0..ROWS {
+        for i: in 0..8 { out[j] += INSIDE[j][i] * terms[i] }
+    }
+    return out;
+};
+
+// out = from + h · (the rows, each times its weight).
+blend := proc(weights: *[]f64, out: *mut []f64, from: *[]f64, h: f64, rows: *[]f64) {
+    n := out.len;
+    for i: in 0..n {
+        sum: f64 = 0.0;
+        for w: in weights, j: in 0.. { sum += w* * rows[j * n + i]* }
+        out[i]* = from[i]* + h * sum;
+    }
+};

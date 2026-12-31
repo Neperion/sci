@@ -3,10 +3,12 @@
 std := import("std.nox");
 builtin := import("builtin");
 using std.prelude;
+band := import("../sci/band.nox");
 kernels := import("../sci/kernels.nox");
 multiply := import("../sci/multiply.nox");
 sci := import("../sci.nox");
 passes := import("../sci/passes.nox");
+quick := import("../sci/ode_quick.nox");
 runs := import("../sci/runs.nox");
 schur := import("../sci/schur.nox");
 shuffles := import("../sci/shuffles.nox");
@@ -448,6 +450,107 @@ test_product_in_place := proc() -> Result(sci.Error) {
             }
             // (and nothing else was touched)
             if room.at([0, 0]) != 7.0 or room.at([1, 2]) != 7.0 { return .no_convergence }
+        }
+    }
+    return .ok;
+};
+
+// Adding up the rates of the stages, against a plain loop.
+test_mix := proc() -> Result(std.Error) {
+    r := std.random.Xoshiro256.new(12);
+    g := r mut&.random();
+    N := 43;
+    ROWS := quick.ROWS;
+    rows: [N * ROWS]f64 = undefined;
+    for x: in rows mut& { x* = g.float(f64) - 0.5 }
+    from: [N]f64 = undefined;
+    for x: in from mut& { x* = g.float(f64) - 0.5 }
+    // (the weights of the row are found by adding up rows of which one is 1)
+    ROW: usize = 21;
+    weights: [ROWS]f64 = undefined;
+    for i: in 0..ROWS {
+        one: [ROWS]f64 = [0.0].repeat(ROWS);
+        one[i] = 1.0;
+        zero: [1]f64 = [0.0];
+        quick.mix_in(cpu.common, 2, ROW, weights mut&[i..i + 1], zero&, 1.0, one&);
+    }
+    for n: usize in [1, 2, 3, 8, 15, 16, 31, N] {
+        for level: in cpu.all() {
+            out: [N]f64 = [7.0].repeat(N);
+            switch level* {
+                .common => on: do { quick.mix_in(on, 2, ROW, out mut&[..n], from&[..n], 0.25, rows&[..n * ROWS]) }
+                .avx2 => on: do { quick.mix_in(on, 4, ROW, out mut&[..n], from&[..n], 0.25, rows&[..n * ROWS]) }
+                .avx512 => on: do { quick.mix_in(on, 8, ROW, out mut&[..n], from&[..n], 0.25, rows&[..n * ROWS]) }
+            }
+            for i: in 0..N {
+                right := 7.0;
+                if i < n {
+                    right = 0.0;
+                    for k: in 0..ROWS { right += weights[k] * rows[k * n + i] }
+                    right = from[i] + 0.25 * right;
+                }
+                try expect(std.math.abs(out[i] - right) < 1e-14);
+            }
+        }
+    }
+    return .ok;
+};
+
+// Systems whose numbers are near the diagonal, and full ones, real and complex: what comes out
+// is multiplied back.
+test_bands := proc() -> Result(sci.Error) {
+    a := std.testing.allocator;
+    r := std.random.Xoshiro256.new(13);
+    g := r mut&.random();
+    N := 37;
+    for level: in cpu.all() {
+        for shape: (usize, usize) in [(1, 1), (0, 3), (4, 2), (9, 9), (36, 36)] {
+            for is_complex: in [false, true] {
+                (below:, above:) = shape;
+                m := try band.Band.new(a, N, below, above, is_complex);
+                defer m mut&.drop(a);
+                m.clear();
+                (re:, im:) = ([0.0].repeat(N * N), [0.0].repeat(N * N));
+                for i: in 0..N {
+                    for j: in 0..N {
+                        if j + below < i or i + above < j { continue }
+                        re[i * N + j] = g.float(f64) - 0.5;
+                        m.re[m.place(i, j)]* = re[i * N + j];
+                        if is_complex {
+                            im[i * N + j] = g.float(f64) - 0.5;
+                            m.im[m.place(i, j)]* = im[i * N + j];
+                        }
+                    }
+                }
+                is_good := false;
+                switch level* {
+                    .common => on: do { is_good = band.factor_on(on, m) }
+                    .avx2 => on: do { is_good = band.factor_on(on, m) }
+                    .avx512 => on: do { is_good = band.factor_on(on, m) }
+                }
+                assert(is_good);
+                (p: [N]f64, q: [N]f64) = ([0.0].repeat(N), [0.0].repeat(N));
+                for i: in 0..N {
+                    p[i] = f64.from(i % 7) - 3.0;
+                    if is_complex { q[i] = f64.from(i % 5) - 2.0 }
+                }
+                switch level* {
+                    .common => on: do { band.solve_on(on, m, p mut&, q mut&[..(N if is_complex else 0)]) }
+                    .avx2 => on: do { band.solve_on(on, m, p mut&, q mut&[..(N if is_complex else 0)]) }
+                    .avx512 => on: do { band.solve_on(on, m, p mut&, q mut&[..(N if is_complex else 0)]) }
+                }
+                largest := 0.0;
+                for i: in 0..N { largest = std.math.max(largest, std.math.max(std.math.abs(p[i]), std.math.abs(q[i]))) }
+                for i: in 0..N {
+                    (x:, y:) = (0.0, 0.0);
+                    for j: in 0..N {
+                        x += re[i * N + j] * p[j] - im[i * N + j] * q[j];
+                        y += re[i * N + j] * q[j] + im[i * N + j] * p[j];
+                    }
+                    assert(std.math.abs(x - f64.from(i % 7) + 3.0) < 1e-13 * largest);
+                    if is_complex { assert(std.math.abs(y - f64.from(i % 5) + 2.0) < 1e-13 * largest) }
+                }
+            }
         }
     }
     return .ok;

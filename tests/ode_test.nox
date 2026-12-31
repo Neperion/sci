@@ -1,0 +1,502 @@
+// Differential equations: held against answers that are known, on equations that can be
+// followed at once and on stiff ones, forwards and backwards.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+testing := std.testing;
+expect := testing.expect;
+Ode := sci.Ode;
+OdeOptions := sci.OdeOptions;
+Error := union { std: std.Error, sci: sci.Error };
+
+expect_near := proc(found: f64, right: f64, off: f64) -> Result(Error) {
+    if !(math.abs(found - right) <= off) {
+        println(f"{found} instead of {right}, off by {math.abs(found - right)#.3e} and not {off#.1e}");
+        return .{ .err = .{ .std = testing.fail() } };
+    }
+    return .ok;
+};
+
+with T: type {
+    // The error that must come out.
+    expect_error := proc(result: Result(sci.Error, T), right: sci.Error) -> Result(Error) {
+        switch result {
+            .ok do { return .{ .err = .{ .std = testing.fail() } } }
+            .err => e: do { try expect(e == right) }
+        }
+        return .ok;
+    };
+}
+
+spring := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    r[0]* = y[1]*;
+    r[1]* = -y[0]*;
+};
+
+// Weather in three numbers (Lorenz 1963).
+weather := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    r[0]* = 10.0 * (y[1]* - y[0]*);
+    r[1]* = y[0]* * (28.0 - y[2]*) - y[1]*;
+    r[2]* = y[0]* * y[1]* - 8.0 / 3.0 * y[2]*;
+};
+
+// Three substances, one of which reacts within a few millionths of a second (Robertson 1966).
+reaction := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    (a:, b:, c:) = (0.04 * y[0]*, 1e4 * y[1]* * y[2]*, 3e7 * y[1]* * y[1]*);
+    r[0]* = b - a;
+    r[1]* = a - b - c;
+    r[2]* = c;
+};
+
+// A circuit that swings by jumps (van der Pol 1926).
+jumps := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    r[0]* = y[1]*;
+    r[1]* = 1e6 * ((1.0 - y[0]* * y[0]*) * y[1]* - y[0]*);
+};
+
+// Eight substances in a plant that is lit (Schäfer 1975).
+plant := proc(_t: f64, u: *[]f64, d: *mut []f64) {
+    y: [8]f64 = [u[0]*, u[1]*, u[2]*, u[3]*, u[4]*, u[5]*, u[6]*, u[7]*];
+    d[0]* = -1.71 * y[0] + 0.43 * y[1] + 8.32 * y[2] + 0.0007;
+    d[1]* = 1.71 * y[0] - 8.75 * y[1];
+    d[2]* = -10.03 * y[2] + 0.43 * y[3] + 0.035 * y[4];
+    d[3]* = 8.32 * y[1] + 1.71 * y[2] - 1.12 * y[3];
+    d[4]* = -1.745 * y[4] + 0.43 * y[5] + 0.43 * y[6];
+    d[5]* = -280.0 * y[5] * y[7] + 0.69 * y[3] + 1.71 * y[4] - 0.43 * y[5] + 0.69 * y[6];
+    d[6]* = 280.0 * y[5] * y[7] - 1.81 * y[6];
+    d[7]* = -280.0 * y[5] * y[7] + 1.81 * y[6];
+};
+
+every_way: [3]OdeOptions = [.{ }, .{ .steps = .quick }, .{ .steps = .stiff }];
+
+test_spring := proc() -> Result(Error) {
+    a := testing.allocator;
+    times := try sci.Vector(f64).evenly(a, 0.0, 20.0, 201);
+    defer times mut&.drop(a);
+    for options: in every_way {
+        for tolerance: f64 in [1e-3, 1e-5, 1e-8, 1e-11] {
+            o := options;
+            o.tolerance = tolerance;
+            y := try sci.solve_ode(a, [0.0, 1.0]&, times.memory, spring, o);
+            defer y mut&.drop(a);
+            try expect(y.shape[0] == 201 and y.shape[1] == 2);
+            for i: in 0..201 {
+                t := times.at([i]);
+                // (what the steps are off adds up over three times round)
+                try expect_near(y.at([i, 0]), math.sin(t), 20.0 * tolerance);
+                try expect_near(y.at([i, 1]), math.cos(t), 20.0 * tolerance);
+            }
+            off := try sci.ode_error(a, y, times.memory, spring, o);
+            defer off mut&.drop(a);
+            for i: in 0..201 {
+                right := math.abs(y.at([i, 0]) - math.sin(times.at([i])));
+                try expect_near(off.at([i, 0]), right, 0.1 * right + 0.2 * tolerance + 1e-12);
+            }
+        }
+    }
+    return .ok;
+};
+
+test_there_and_back := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        o := try Ode.new(a, 1.0, [1.0, 2.0, 3.0]&, options);
+        defer o mut&.drop(a);
+        try o mut&.go_to(a, 1.2, weather);
+        try expect(o.t == 1.2 and math.abs(o.y[0]* - 1.0) > 0.1);
+        try o mut&.go_to(a, 1.0, weather);
+        try expect(o.t == 1.0);
+        for x: in o.y, i: in 0.. { try expect_near(x*, f64.from(i + 1), 1e-3) }
+        // nowhere to go
+        steps := o.steps;
+        try o mut&.go_to(a, 1.0, weather);
+        try expect(o.steps == steps);
+    }
+    return .ok;
+};
+
+test_stiff := proc() -> Result(Error) {
+    a := testing.allocator;
+    // (Hairer and Wanner's answers, to all their digits)
+    for options: in [every_way[0], every_way[2]] {
+        r := try sci.solve_ode(a, [1.0, 0.0, 0.0]&, [0.0, 0.4, 40.0, 4e5, 1e11]&, reaction, options);
+        defer r mut&.drop(a);
+        try expect_near(r.at([1, 0]), 0.98517211386, 1e-8);
+        try expect_near(r.at([1, 1]), 3.3863953790e-5, 1e-11);
+        try expect_near(r.at([2, 0]), 0.7158270687, 2e-8);
+        try expect_near(r.at([3, 0]), 4.9382774e-3, 1e-8);
+        try expect_near(r.at([4, 0]), 0.2083340149701255e-7, 1e-8);
+        try expect_near(r.at([4, 2]), 0.9999999791665050, 2e-8);
+
+        o := try Ode.new(a, 0.0, [2.0, 0.0]&, options);
+        defer o mut&.drop(a);
+        try o mut&.go_to(a, 2.0, jumps);
+        try expect_near(o.y[0]*, 1.706167732170483, 1e-6);
+        try expect_near(o.y[1]*, -0.8928097010247975, 1e-5);
+        try expect(o.is_stiff and o.steps < 400);
+
+        p := try Ode.new(a, 0.0, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0057]&, options);
+        defer p mut&.drop(a);
+        try p mut&.go_to(a, 321.8122, plant);
+        right: [8]f64 = [0.7371312573325668e-3, 0.1442485726316185e-3, 0.5888729740967575e-4, 0.1175651343283149e-2, 0.2386356198831331e-2, 0.6238968252742796e-2, 0.2849998395185769e-2, 0.2850001604814231e-2];
+        for x: in p.y, y: in right { try expect_near(x*, y, 1e-7) }
+    }
+    return .ok;
+};
+
+// Which way it goes is found while going, and may change.
+test_the_way_fits := proc() -> Result(Error) {
+    a := testing.allocator;
+    o := try Ode.new(a, 0.0, [1.0, 1.0, 1.0]&);
+    defer o mut&.drop(a);
+    try o mut&.go_to(a, 30.0, weather);
+    try expect(!o.is_stiff);
+
+    // stiff from 10 to 20
+    changing := proc(t: f64, y: *[]f64, r: *mut []f64) {
+        k := 1.0 + 1e5 * math.exp(-math.pow((t - 15.0) / 3.0, 8.0));
+        r[0]* = k * (math.cos(t) - y[0]*) - math.sin(t);
+    };
+    p := try Ode.new(a, 0.0, [1.0]&);
+    defer p mut&.drop(a);
+    (was_quick:, was_stiff:) = (false, false);
+    while p.t < 40.0 {
+        try p mut&.step(a, 40.0, changing);
+        try expect_near(p.y[0]*, math.cos(p.t), 1e-6);
+        if p.t > 14.0 and p.t < 16.0 and p.is_stiff { was_stiff = true }
+        if p.t > 30.0 and !p.is_stiff { was_quick = true }
+    }
+    try expect(was_stiff and was_quick and p.steps < 2000);
+    return .ok;
+};
+
+// Heat in a rod: each place has to do with its neighbours only, which is found out.
+test_heat := proc() -> Result(Error) {
+    a := testing.allocator;
+    n: usize = 300;
+    start := try sci.Vector(f64).build(a, [n], proc(at:) -> {
+        x := math.pi * f64.from(at[0] + 1) / f64.from(n + 1);
+        return math.sin(x) + 0.5 * math.sin(20.0 * x);
+    });
+    defer start mut&.drop(a);
+    heat := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+        many := y.len;
+        c := f64.from((many + 1) * (many + 1));
+        for i: in 0..many {
+            left := y[i - 1]* if i > 0 else 0.0;
+            right := y[i + 1]* if i + 1 < many else 0.0;
+            r[i]* = c * (left - 2.0 * y[i]* + right);
+        }
+    };
+    rate := proc(k: f64) -> f64 { return -4.0 * math.pow(301.0 * math.sin(0.5 * k * math.pi / 301.0), 2.0) };
+    o := try Ode.new(a, 0.0, start.memory);
+    defer o mut&.drop(a);
+    for t: f64 in [0.001, 0.01, 0.1] {
+        try o mut&.go_to(a, t, heat);
+        for i: in 0..n {
+            x := math.pi * f64.from(i + 1) / 301.0;
+            try expect_near(o.y[i]*, math.exp(rate(1.0) * t) * math.sin(x) + 0.5 * math.exp(rate(20.0) * t) * math.sin(20.0 * x), 2e-7);
+        }
+    }
+    // (each measuring of the slopes takes 3 calls, after the first with 300)
+    try expect(o.is_stiff and o.asked < 3000);
+    return .ok;
+};
+
+// The same in other units takes the same steps.
+test_units := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        o := try Ode.new(a, 0.0, [1.0, 0.0]&, options);
+        defer o mut&.drop(a);
+        try o mut&.go_to(a, 10.0, proc(_t:, y:, r:) -> {
+            r[0]* = y[1]* - 20.0 * (y[0]* * y[0]* + y[1]* * y[1]* - 1.0) * y[0]*;
+            r[1]* = -y[0]*;
+        });
+        p := try Ode.new(a, 0.0, [0x1p-90, 0.0]&, options);
+        defer p mut&.drop(a);
+        try p mut&.go_to(a, 10.0, proc(_t:, y:, r:) -> {
+            (u:, v:) = (0x1p90 * y[0]*, 0x1p90 * y[1]*);
+            r[0]* = 0x1p-90 * (v - 20.0 * (u * u + v * v - 1.0) * u);
+            r[1]* = 0x1p-90 * -u;
+        });
+        try expect(o.steps == p.steps and o.asked == p.asked);
+        try expect(o.y[0]* == 0x1p90 * p.y[0]* and o.y[1]* == 0x1p90 * p.y[1]*);
+    }
+    return .ok;
+};
+
+// A lamp that is lit at 1 and goes out at 2.
+lamp := proc(t: f64, y: *[]f64, r: *mut []f64) { r[0]* = (1.0 if t >= 1.0 and t < 2.0 else 0.0) - 0.0 * y[0]* };
+
+test_jumps := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        // known: right to the last digits, in few steps
+        o := options;
+        o.jumps = [2.0, 1.0]&;
+        p := try Ode.new(a, 0.0, [0.0]&, o);
+        defer p mut&.drop(a);
+        try p mut&.go_to(a, 1.0, lamp);
+        try expect(p.y[0]* == 0.0);
+        try p mut&.go_to(a, 3.0, lamp);
+        try expect_near(p.y[0]*, 1.0, 1e-14);
+        try expect(p.steps < 40 and p.again == 0);
+        // and back
+        try p mut&.go_to(a, 0.0, lamp);
+        try expect_near(p.y[0]*, 0.0, 1e-14);
+        // gone to one after the other, without saying so
+        q := try Ode.new(a, 0.0, [0.0]&, options);
+        defer q mut&.drop(a);
+        for t: f64 in [1.0, 2.0, 3.0] { try q mut&.go_to(a, t, lamp) }
+        try expect_near(q.y[0]*, 1.0, 1e-14);
+        // found by the way
+        o = options;
+        o.longest = 0.5;
+        r := try Ode.new(a, 0.0, [0.0]&, o);
+        defer r mut&.drop(a);
+        try r mut&.go_to(a, 3.0, lamp);
+        try expect_near(r.y[0]*, 1.0, 1e-7);
+    }
+    return .ok;
+};
+
+test_no_answer := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        // infinite at the time 1
+        o := try Ode.new(a, 0.0, [1.0]&, options);
+        defer o mut&.drop(a);
+        try expect_error(o mut&.go_to(a, 2.0, proc(_t:, y:, r:) -> { r[0]* = y[0]* * y[0]* }), .too_steep);
+        try expect(o.t > 0.999 and o.t < 1.001);
+        // the root of a number below 0
+        p := try Ode.new(a, 0.0, [-1.0]&, options);
+        defer p mut&.drop(a);
+        try expect_error(p mut&.go_to(a, 2.0, proc(_t:, y:, r:) -> { r[0]* = math.sqrt(y[0]*) }), .not_finite);
+        // times that go up and down
+        try expect_error(sci.solve_ode(a, [0.0, 1.0]&, [0.0, 2.0, 1.0]&, spring, options), .unordered);
+        try expect_error(sci.solve_ode(a, [0.0, 1.0]&, [0.0, 2.0, f64.nan]&, spring, options), .unordered);
+        try expect_error(p mut&.go_to(a, f64.nan, spring), .not_finite);
+        try expect_error(Ode.new(a, 0.0, [0.0, f64.nan]&, options), .not_finite);
+    }
+    return .ok;
+};
+
+test_small_things := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        // the same time twice, one time, none; no numbers
+        y := try sci.solve_ode(a, [0.0, 1.0]&, [0.0, 0.0, 1.0, 1.0]&, spring, options);
+        defer y mut&.drop(a);
+        try expect(y.at([1, 1]) == 1.0 and y.at([2, 0]) == y.at([3, 0]));
+        one := try sci.solve_ode(a, [0.0, 1.0]&, [5.0]&, spring, options);
+        defer one mut&.drop(a);
+        try expect(one.at([0, 1]) == 1.0);
+        none := try sci.solve_ode(a, [0.0, 1.0]&, []&, spring, options);
+        defer none mut&.drop(a);
+        try expect(none.shape[0] == 0);
+        empty := try sci.solve_ode(a, []&, [0.0, 1.0]&, proc(_t:, _y:, _r:) -> { }, options);
+        defer empty mut&.drop(a);
+        try expect(empty.shape[1] == 0);
+        // nothing changes, or only the time counts
+        o := try Ode.new(a, 0.0, [0.0, 3.0]&, options);
+        defer o mut&.drop(a);
+        try o mut&.go_to(a, 100.0, proc(t:, _y:, r:) -> {
+            r[0]* = 2.0 * t;
+            r[1]* = 0.0;
+        });
+        try expect_near(o.y[0]*, 10000.0, 1e-7);
+        try expect(o.y[1]* == 3.0);
+    }
+    return .ok;
+};
+
+// The numbers inside of a step are as exact as those at its end.
+test_at := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        o := try Ode.new(a, 0.0, [1.0, 0.0, 0.0]&, options);
+        defer o mut&.drop(a);
+        out: [3]f64 = undefined;
+        while o.t < 100.0 {
+            try o mut&.step(a, 100.0 if options.steps != .quick else 0.05, reaction);
+            for x: f64 in [0.0, 0.3, 0.6, 1.0] {
+                t := o.from + x * (o.to - o.from) if x < 1.0 else o.to;
+                o mut&.at(t, out mut&, reaction);
+                exact := try Ode.new(a, o.from, o.before, .{ .tolerance = 1e-12, .steps = .stiff });
+                defer exact mut&.drop(a);
+                try exact mut&.go_to(a, t, reaction);
+                for y: in out, z: in exact.y, size: in [1.0, 3.65e-5, 1.0] { try expect_near(y, z*, 5e-8 * size) }
+            }
+            if options.steps == .quick and o.t == 0.05 { break }
+        }
+    }
+    return .ok;
+};
+
+test_until := proc() -> Result(Error) {
+    a := testing.allocator;
+    fall := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+        r[0]* = y[1]*;
+        r[1]* = -9.81;
+    };
+    first := math.sqrt(20.0 / 9.81);
+    for options: in every_way {
+        // from a height of 10, with half of its speed after each time on the floor
+        o := try Ode.new(a, 0.0, [10.0, 0.0]&, options);
+        defer o mut&.drop(a);
+        count: usize = 0;
+        while true {
+            switch o mut&.until(a, 100.0, fall, proc(_t:, y:) -> { return y[0]* }) {
+                .ok => is_there: do { try expect(is_there) }
+                .err => e: do {
+                    // it lies still in the end, and doesn't fall through
+                    try expect(e == .endless);
+                    break;
+                }
+            }
+            try expect_near(o.t, first * (3.0 - 2.0 * math.pow(0.5, f64.from(count))), 1e-8);
+            try expect_near(o.y[0]*, 0.0, 1e-9);
+            count += 1;
+            o.y[1]* *= -0.5;
+        }
+        try expect_near(o.t, 3.0 * first, 1e-8);
+        try expect(count > 30);
+
+        // above 0.999999 for a very short time in each round, or almost
+        s := try Ode.new(a, 0.0, [0.0, 1.0]&, options);
+        defer s mut&.drop(a);
+        s.options.tolerance = 1e-10;
+        count = 0;
+        while try s mut&.until(a, 100.0, spring, proc(_t:, y:) -> { return y[0]* - 0.999999 }) { count += 1 }
+        try expect(count == 32 and s.t == 100.0);
+        // the other way
+        try expect(!try s mut&.until(a, 0.0, spring, proc(_t:, y:) -> { return y[0]* - 1.000001 }));
+        try expect(s.t == 0.0);
+
+        // something else after that; the time itself; and on from there
+        s.y[0]* = 0.0;
+        s.y[1]* = 1.0;
+        try expect(try s mut&.until(a, 10.0, spring, proc(_t:, y:) -> { return y[1]* }));
+        try expect_near(s.t, math.pi / 2.0, 1e-9);
+        try expect(try s mut&.until(a, 10.0, spring, proc(t:, _y:) -> { return t - 2.0 }));
+        try expect_near(s.t, 2.0, 1e-15);
+        try expect(try s mut&.until(a, 10.0, spring, proc(_t:, y:) -> { return y[0]* }));
+        try expect_near(s.t, math.pi, 1e-9);
+        try expect(try s mut&.until(a, 10.0, spring, proc(_t:, y:) -> { return y[0]* }));
+        try expect_near(s.t, 2.0 * math.pi, 1e-9);
+        try s mut&.go_to(a, 10.0, spring);
+        try expect_near(s.y[0]*, math.sin(10.0), 1e-8);
+    }
+    return .ok;
+};
+
+// Numbers changed between two steps.
+test_changed := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        o := try Ode.new(a, 0.0, [0.0, 1.0]&, options);
+        defer o mut&.drop(a);
+        try o mut&.go_to(a, 1.0, spring);
+        (o.y[0]*, o.y[1]*) = (0.0, 5.0);
+        try o mut&.go_to(a, 3.0, spring);
+        try expect_near(o.y[0]*, 5.0 * math.sin(2.0), 1e-6);
+    }
+    return .ok;
+};
+
+// Systems of all kinds of speeds at once, whose answers are known: seen from
+// another side, each is a few numbers that die away or swing alone.
+test_mixed := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(11);
+    g := r mut&.random();
+    for round: in 0..40 {
+        n := 2 + round % 7;
+        // the mirror that turns the parts into the system
+        mirror: [8]f64 = undefined;
+        length := 0.0;
+        for i: in 0..n {
+            mirror[i] = g.float(f64) - 0.5;
+            length += mirror[i] * mirror[i];
+        }
+        speeds: [8]f64 = undefined;
+        for i: in 0..n { speeds[i] = -math.pow(10.0, 7.0 * g.float(f64) - 2.0) }
+        rates := proc(t: f64, y: *[]f64, out: *mut []f64) {
+            // y seen from the side of the parts, each driven to cos t
+            dot := 0.0;
+            for i: in 0..n { dot += mirror[i] * y[i]* }
+            for i: in 0..n {
+                part := y[i]* - 2.0 * dot / length * mirror[i];
+                out[i]* = speeds[i] * (part - math.cos(t)) - math.sin(t);
+            }
+            dot = 0.0;
+            for i: in 0..n { dot += mirror[i] * out[i]* }
+            for i: in 0..n { out[i]* -= 2.0 * dot / length * mirror[i] }
+        };
+        start: [8]f64 = undefined;
+        sum := 0.0;
+        for i: in 0..n { sum += 2.0 * mirror[i] / length }
+        // all parts at 2, and going to cos t
+        for i: in 0..n { start[i] = 2.0 * (1.0 - sum * mirror[i]) }
+        o := try Ode.new(a, 0.0, start[..n]&);
+        defer o mut&.drop(a);
+        for t: f64 in [0.01, 1.0, 5.0] {
+            try o mut&.go_to(a, t, rates);
+            dot := 0.0;
+            for i: in 0..n { dot += mirror[i] * o.y[i]* }
+            for i: in 0..n { try expect_near(o.y[i]* - 2.0 * dot / length * mirror[i], math.cos(t) + math.exp(speeds[i] * t), 3e-7) }
+        }
+        try expect(o.asked < 1500);
+    }
+    return .ok;
+};
+
+// A chemical clock: three substances that swing between extremes (Field and Noyes 1974).
+clock := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    r[0]* = 77.27 * (y[1]* + y[0]* * (1.0 - 8.375e-6 * y[0]* - y[1]*));
+    r[1]* = (y[2]* - (1.0 + y[0]*) * y[1]*) / 77.27;
+    r[2]* = 0.161 * (y[0]* - y[2]*);
+};
+
+// Every step for stiff equations by itself, against a much more exact way from where it began.
+// (A method of order 9 reaches that order only where nothing is driven back about as fast as
+// the steps are long: what is off by more there has to be seen.)
+test_every_step := proc() -> Result(Error) {
+    a := testing.allocator;
+    for tolerance: f64 in [1e-5, 1e-8, 1e-10] {
+        o := try Ode.new(a, 0.0, [1.0, 2.0, 3.0]&, .{ .tolerance = tolerance, .steps = .stiff });
+        defer o mut&.drop(a);
+        (count:, far:) = (0, 0);
+        while o.t < 360.0 {
+            try o mut&.step(a, 360.0, clock);
+            exact := try Ode.new(a, o.from, o.before, .{ .tolerance = 1e-13, .steps = .stiff });
+            defer exact mut&.drop(a);
+            std.mem.copy(exact.sizes, o.sizes);
+            try exact mut&.go_to(a, o.t, clock);
+            off := 0.0;
+            for y: in o.y, z: in exact.y, size: in o.sizes { off = math.max(off, math.abs(y* - z*) / size* / tolerance) }
+            try expect(off < 50.0);
+            count += 1;
+            if off > 3.0 { far += 1 }
+        }
+        try expect(far * 10 < count);
+    }
+    return .ok;
+};
+
+// How far off an answer is, where little grows large.
+test_error := proc() -> Result(Error) {
+    a := testing.allocator;
+    times: [3]f64 = [0.0, 5.0, 60.0];
+    y := try sci.solve_ode(a, [1.0, 0.0, 0.0]&, times&, weather);
+    defer y mut&.drop(a);
+    off := try sci.ode_error(a, y, times&, weather);
+    defer off mut&.drop(a);
+    try expect(off.at([0, 0]) == 0.0 and off.at([1, 0]) > 0.0 and off.at([1, 0]) < 1e-5);
+    // no digit is right after a minute
+    try expect(off.at([2, 0]) > 0.1);
+    try expect_error(sci.ode_error(a, y, times[..2]&, weather), .shape_mismatch);
+    return .ok;
+};

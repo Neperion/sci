@@ -1,0 +1,41 @@
+// How a flu goes through a town: a differential equation, which says how fast each number
+// changes, and the answer at the days that are wanted.
+//
+//   nox run examples/epidemic.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+
+// Each day a sick one meets 0.5 others who could catch it, and one of four sick ones gets well.
+rates := proc(_day: f64, people: *[]f64, change: *mut []f64) {
+    (healthy:, sick:) = (people[0]*, people[1]*);
+    caught := 0.5 * healthy * sick / 10_000.0;
+    recovered := 0.25 * sick;
+    change[0]* = -caught;
+    change[1]* = caught - recovered;
+    change[2]* = recovered;
+};
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    days: [7]f64 = [0.0, 15.0, 30.0, 45.0, 60.0, 90.0, 120.0];
+
+    // one row for each day: the healthy, the sick, and those who had it
+    people := try sci.solve_ode(a, [9_990.0, 10.0, 0.0]&, days&, rates);
+    defer people mut&.drop(a);
+    println(" day   healthy      sick    had it");
+    for day: in days, i: in 0.. { println(f"{day#4}{people.at([i, 0])#10.1}{people.at([i, 1])#10.1}{people.at([i, 2])#10.1}") }
+
+    // how far off all that is: the equation once more, a hundred times as exact
+    off := try sci.ode_error(a, people, days&, rates);
+    defer off mut&.drop(a);
+    println(f"off by {off.max()?#.1e} people at most");
+
+    // The day with the most sick ones: when their number stops growing. `until` finds it.
+    town := try sci.Ode.new(a, 0.0, [9_990.0, 10.0, 0.0]&);
+    defer town mut&.drop(a);
+    if try town mut&.until(a, 365.0, rates, proc(_day:, now:) -> { return 0.5 * now[0]* / 10_000.0 - 0.25 }) {
+        println(f"the most are sick on day {town.t#.1}: {town.y[1]*#.0}");
+    }
+    return .ok;
+};

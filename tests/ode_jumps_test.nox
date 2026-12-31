@@ -1,0 +1,142 @@
+// Rates that jump where a number crosses a line, without a word about it: a relay, a heater that
+// goes on and off, a box that friction holds.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+testing := std.testing;
+expect := testing.expect;
+Ode := sci.Ode;
+OdeOptions := sci.OdeOptions;
+Error := union { std: std.Error, sci: sci.Error };
+
+every_way: [3]OdeOptions = [.{ }, .{ .steps = .quick }, .{ .steps = .stiff }];
+
+// Slow below 1, fast above it.
+two_speeds := proc(_t: f64, y: *[]f64, r: *mut []f64) { r[0]* = 1.0 if y[0]* < 1.0 else 3.0 };
+
+// Pulled back to the middle, always as hard: halves of parabolas, each of which takes 2 seconds.
+relay := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    r[0]* = y[1]*;
+    r[1]* = -1.0 if y[0]* > 0.0 else 1.0;
+};
+
+test_lines := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        for tolerance: f64 in [1e-3, 1e-6, 1e-8, 1e-11] {
+            o := options;
+            o.tolerance = tolerance;
+            p := try Ode.new(a, 0.0, [0.0]&, o);
+            defer p mut&.drop(a);
+            try p mut&.go_to(a, 5.0, two_speeds);
+            try expect(math.abs(p.y[0]* - 13.0) < math.max(0.1 * tolerance, 1e-12) and p.asked < 600);
+            // and back over it
+            try p mut&.go_to(a, 0.0, two_speeds);
+            try expect(math.abs(p.y[0]*) < 13.0 * tolerance);
+
+            // begins on the line, and crosses it 19 times (each time what it is off grows)
+            q := try Ode.new(a, 0.0, [0.0, 1.0]&, o);
+            defer q mut&.drop(a);
+            try q mut&.go_to(a, 39.0, relay);
+            try expect(math.abs(q.y[0]* + 0.5) < 1e2 * tolerance + 1e-8);
+            try expect(q.asked < 8000);
+        }
+    }
+    return .ok;
+};
+
+// A box on a table that is slowed down until it stands: from then on the rates on both sides of
+// the line lead back to it. That is an error at the time when it does, not steps without end.
+test_held := proc() -> Result(Error) {
+    a := testing.allocator;
+    for options: in every_way {
+        o := try Ode.new(a, 0.0, [0.0, 2.0]&, options);
+        defer o mut&.drop(a);
+        result := o mut&.go_to(a, 10.0, proc(_t:, y:, r:) -> {
+            r[0]* = y[1]*;
+            r[1]* = -4.0 if y[1]* > 0.0 else 4.0;
+        });
+        switch result {
+            .ok do { return .{ .err = .{ .std = testing.fail() } } }
+            .err => e: do { try expect(e == .endless) }
+        }
+        try expect(math.abs(o.t - 0.5) < 0.01 and math.abs(o.y[0]* - 0.5) < 1e-6);
+        try expect(o.steps < 500);
+    }
+    return .ok;
+};
+
+// Random systems whose rates jump at a line through their numbers and at a time. What is right
+// is found by stopping at each line with `until` and changing the side by hand. (What isn't seen:
+// a number that is over the line for a moment only, inside of one step. That is one crossing in
+// a few thousand here, and none with this start.)
+test_random := proc() -> Result(Error) {
+    a := testing.allocator;
+    random := std.random.Xoshiro256.new(5);
+    g := random mut&.random();
+    around := proc(size: f64) -> f64 { return 2.0 * size * (g.float(f64) - 0.5) };
+    (crossed:, held:) = (0, 0);
+    for round: in 0..60 {
+        n := 1 + round % 4;
+        m: [16]f64 = undefined;
+        for i: in 0..n * n { m[i] = around(1.0) }
+        for i: in 0..n { m[i * n + i] -= 1.0 }
+        zeros: [4]f64 = [0.0].repeat(4);
+        (line:, low:, high:, start:) = (zeros, zeros, zeros, zeros);
+        for i: in 0..4 { (line[i], low[i], high[i], start[i]) = (around(0.5), around(2.0), around(2.0), around(1.0)) }
+        (level:, when:, speed:) = (around(0.25), 2.5 + around(1.5), 2.0 + around(1.5));
+        height := proc(_t: f64, y: *[]f64) -> f64 {
+            sum := -level;
+            for i: in 0..n { sum += line[i] * y[i]* }
+            return sum;
+        };
+        (by_hand:, is_above:) = (true, false);
+        rates := proc(t: f64, y: *[]f64, r: *mut []f64) {
+            h := -level;
+            for i: in 0..n { h += line[i] * y[i]* }
+            above := is_above if by_hand else h > 0.0;
+            for i: in 0..n {
+                sum := (high[i] if above else low[i]) + math.sin(speed * t) + (1.0 if t >= when else 0.0);
+                for j: in 0..n { sum += m[i * n + j] * y[j]* }
+                r[i]* = sum;
+            }
+        };
+        right := try Ode.new(a, 0.0, start[..n]&, .{ .tolerance = 1e-12, .jumps = [when]& });
+        defer right mut&.drop(a);
+        is_above = height(0.0, start[..n]&) > 0.0;
+        is_held := false;
+        while try right mut&.until(a, 8.0, rates, height) {
+            crossed += 1;
+            // how fast it goes up, below the line and above it
+            up: [2]f64 = [0.0, 0.0];
+            was := is_above;
+            for side: in [false, true], k: in 0.. {
+                r: [4]f64 = undefined;
+                is_above = side;
+                rates(right.t, right.y, r[..n] mut&);
+                for i: in 0..n { up[k] += line[i] * r[i] }
+            }
+            is_above = !was;
+            if up[0] > 0.0 and up[1] < 0.0 {
+                is_held = true;
+                held += 1;
+                break;
+            }
+        }
+        by_hand = false;
+        for options: in every_way {
+            o := try Ode.new(a, 0.0, start[..n]&, options);
+            defer o mut&.drop(a);
+            switch o mut&.go_to(a, 8.0, rates) {
+                .ok do {
+                    try expect(!is_held);
+                    for y: in o.y, z: in right.y, size: in right.sizes { try expect(math.abs(y* - z*) < 1e-6 * size*) }
+                }
+                .err => e: do { try expect(is_held and e == .endless and math.abs(o.t - right.t) < 0.05) }
+            }
+        }
+    }
+    try expect(crossed > 40 and held > 5);
+    return .ok;
+};

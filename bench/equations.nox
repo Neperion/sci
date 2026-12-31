@@ -1,0 +1,121 @@
+// How long it takes until the answer of a differential equation has 4 right digits, and 8,
+// for four of the usual test problems:
+//
+//   nox run -O fast bench/equations.nox
+//
+// The tolerance is made stricter in small steps; what counts is the fastest run that is as
+// exact as that, as are all stricter ones. equations.py, equations.jl and equations.f90 do
+// the same with SciPy, Julia and Fortran.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+
+Rates := proc(t: f64, y: *[]f64, r: *mut []f64);
+
+// A satellite of earth and moon, back where it began after 17 days (Arenstorf 1963).
+orbit := proc(_t: f64, u: *[]f64, r: *mut []f64) {
+    m := 0.012277471;
+    k := 1.0 - m;
+    (x:, y:, a:, b:) = (u[0]*, u[1]*, u[2]*, u[3]*);
+    p := (x + m) * (x + m) + y * y;
+    q := (x - k) * (x - k) + y * y;
+    (one:, two:) = (p * math.sqrt(p), q * math.sqrt(q));
+    r[0]* = a;
+    r[1]* = b;
+    r[2]* = x + 2.0 * b - k * (x + m) / one - m * (x - k) / two;
+    r[3]* = y - 2.0 * a - k * y / one - m * y / two;
+};
+
+// Seven stars that pull each other, in a plane (the Pleiades of Hairer, Nørsett and Wanner).
+stars := proc(_t: f64, u: *[]f64, r: *mut []f64) {
+    for i: in 0..7 {
+        r[i]* = u[14 + i]*;
+        r[7 + i]* = u[21 + i]*;
+        (ax:, ay:) = (0.0, 0.0);
+        for j: in 0..7 {
+            if j == i { continue }
+            (x:, y:) = (u[j]* - u[i]*, u[7 + j]* - u[7 + i]*);
+            d := x * x + y * y;
+            pull := f64.from(j + 1) / (d * math.sqrt(d));
+            ax += pull * x;
+            ay += pull * y;
+        }
+        r[14 + i]* = ax;
+        r[21 + i]* = ay;
+    }
+};
+
+// A chemical clock, three substances (the Oregonator of Field and Noyes 1974). Stiff.
+clock := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    r[0]* = 77.27 * (y[1]* + y[0]* * (1.0 - 8.375e-6 * y[0]* - y[1]*));
+    r[1]* = (y[2]* - (1.0 + y[0]*) * y[1]*) / 77.27;
+    r[2]* = 0.161 * (y[0]* - y[2]*);
+};
+
+// Two substances that react and spread along a tube, at 500 places (the Brusselator of Lefever
+// and Nicolis 1971): first all of the one, then all of the other. Stiff.
+tube := proc(_t: f64, u: *[]f64, r: *mut []f64) {
+    n := u.len / 2;
+    c := f64.from((n + 1) * (n + 1)) / 50.0;
+    for i: in 0..n {
+        (x:, y:) = (u[i]*, u[n + i]*);
+        (left_x:, left_y:) = (u[i - 1]*, u[n + i - 1]*) if i > 0 else (1.0, 3.0);
+        (right_x:, right_y:) = (u[i + 1]*, u[n + i + 1]*) if i + 1 < n else (1.0, 3.0);
+        r[i]* = 1.0 + x * x * y - 4.0 * x + c * (left_x - 2.0 * x + right_x);
+        r[n + i]* = 3.0 * x - x * x * y + c * (left_y - 2.0 * y + right_y);
+    }
+};
+
+Run := struct { off: f64, time: f64, asked: usize };
+
+// `right` are some of the numbers at the time `end`, at `places`; `least` is what they are
+// compared with where they are smaller.
+solve := proc(name: *str, start: *[]f64, end: f64, rates: Rates, places: *[]usize, right: *[]f64, least: f64) -> Result(sci.Error) {
+    a := std.heap.allocator;
+    stream := std.Stream.blocking();
+    runs: [22]Run = undefined;
+    for i: in 0..22 {
+        tolerance := math.pow(10.0, -2.0 - 0.5 * f64.from(i));
+        run: Run = .{ .off = 0.0, .time = f64.inf, .asked = 0 };
+        began := stream.now(.monotonic);
+        while stream.now(.monotonic) - began < 30_000_000 or run.time == f64.inf {
+            from := stream.now(.monotonic);
+            o := try sci.Ode.new(a, 0.0, start, .{ .tolerance = tolerance });
+            defer o mut&.drop(a);
+            try o mut&.go_to(a, end, rates);
+            run.time = math.min(run.time, f64.from(stream.now(.monotonic) - from) / 1e6);
+            run.asked = o.asked;
+            run.off = 0.0;
+            for p: in places, x: in right { run.off = math.max(run.off, math.abs(o.y[p*]* - x*) / math.max(math.abs(x*), least)) }
+        }
+        runs[i] = run;
+    }
+    print(f"{name#<8}");
+    for goal: f64 in [1e-4, 1e-8] {
+        first: usize = 22;
+        while first > 0 and runs[first - 1].off <= goal { first -= 1 }
+        if first == 22 { print(f"{"-"&#>12}{""&#9}") } else { print(f"{runs[first].time#12.3}{runs[first].asked#9}") }
+    }
+    println("");
+    return .ok;
+};
+
+main := proc() -> Result(sci.Error) {
+    println("          4 digits: ms   rates     8: ms   rates");
+    try solve("orbit"&, [0.994, 0.0, 0.0, -2.00158510637908252]&, 17.0652165601579625, orbit, [0, 1]&, [0.99399999999990885, -3.0309430229977433e-13]&, 1.0);
+    try solve(
+        "stars"&,
+        [3.0, 3.0, -1.0, -3.0, 2.0, -2.0, 2.0, 3.0, -3.0, 2.0, 0.0, 0.0, -4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.75, -1.5, 0.0, 0.0, 0.0, -1.25, 1.0, 0.0, 0.0]&,
+        3.0,
+        stars,
+        [0, 1, 2, 3, 4, 5, 6]&,
+        [0.37061391439705127, 3.2372840920572332, -3.2225590324183235, 0.6597091455775308, 0.34255817071565797, 1.5621721014006311, -0.70030929222124949]&,
+        1.0,
+    );
+    try solve("clock"&, [1.0, 2.0, 3.0]&, 360.0, clock, [0, 1, 2]&, [1.0008148703185231, 1228.1785215511607, 132.0554942827215]&, 0.0);
+    start: [1000]f64 = undefined;
+    for i: in 0..500 { (start[i], start[500 + i]) = (1.0 + math.sin(2.0 * math.pi * f64.from(i + 1) / 501.0), 3.0) }
+    try solve("tube"&, start&, 10.0, tube, [0, 500, 249, 749]&, [0.99482519789693113, 3.0065248703015621, 0.42985550808965706, 3.6881025887871055]&, 0.0);
+    return .ok;
+};

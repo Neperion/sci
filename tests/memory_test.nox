@@ -3,6 +3,7 @@
 std := import("std.nox");
 using std.prelude;
 sci := import("../sci.nox");
+math := std.math;
 testing := std.testing;
 Allocator := std.mem.Allocator;
 Matrix := sci.Matrix;
@@ -23,6 +24,24 @@ run_short := proc(work: proc(a: Allocator) -> Result(sci.Error)) -> Result(Error
         }
     }
     return .{ .err = .{ .std = testing.fail() } };
+};
+
+test_equations := proc() -> Result(Error) {
+    decay := proc(t: f64, y: *[]f64, r: *mut []f64) {
+        r[0]* = y[1]*;
+        r[1]* = -1e4 * (y[1]* - math.cos(t)) - y[0]*;
+        r[2]* = y[0]*;
+    };
+    for options: sci.OdeOptions in [.{ }, .{ .steps = .quick }, .{ .steps = .stiff }] {
+        try run_short(proc(l:) -> {
+            y := try sci.solve_ode(l, [1.0, 0.0, 0.0]&, [0.0, 0.01, 0.02]&, decay, options);
+            defer y mut&.drop(l);
+            off := try sci.ode_error(l, y, [0.0, 0.01, 0.02]&, decay, options);
+            off mut&.drop(l);
+            return .ok;
+        });
+    }
+    return .ok;
 };
 
 test_memory_runs_out := proc() -> Result(Error) {

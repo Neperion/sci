@@ -1,0 +1,799 @@
+// Differential equations: numbers that change over time, at rates that follow from
+// the time and the numbers themselves.
+//
+//   // a weight on a spring: where it is, and how fast
+//   m := try sci.solve_ode(a, [1.0, 0.0]&, times, proc(_t:, y:, rates:) -> {
+//       rates[0]* = y[1]*;
+//       rates[1]* = -y[0]*;
+//   });
+//   // one row for each of the times
+//
+// `Ode` goes on step by step, for what `solve_ode` doesn't do: stopping where something
+// happens, or changing the numbers on the way.
+
+export { Ode, OdeOptions, ode_error, solve_ode }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+cross := import("cross.nox");
+quick := import("ode_quick.nox");
+stiff_steps := import("ode_stiff.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+Inside := stiff_steps.Inside;
+Stiff := stiff_steps.Stiff;
+Tried := stiff_steps.Tried;
+
+// The rates at a time, for the numbers there.
+Rates := proc(t: f64, y: *[]f64, rates: *mut []f64);
+// Something that becomes 0 when what `until` waits for happens.
+Crossing := proc(t: f64, y: *[]f64) -> f64;
+
+// Which way of making steps.
+Steps := union {
+    // the one that fits, which may change on the way
+    fitting:,
+    // for rates that change about as fast as the answer does
+    quick:,
+    // for rates that would drive back at once what is a little off the answer, as in
+    // chemistry, circuits and heat
+    stiff:,
+};
+
+OdeOptions := struct {
+    // How far a step may be off, for each of the numbers, as a part of the largest that
+    // number has been lately. (What isn't: how far the answer may be off. That depends on
+    // the equation, and `ode_error` says it.)
+    tolerance: f64 = 1e-8,
+    // The longest step. Rates that are 0 for long, and then not for a short time, may go
+    // unseen without it.
+    longest: f64 = f64.inf,
+    // The times at which the rates jump, if it is known that they do: a step ends at each,
+    // and the next one begins behind it. (Without it the steps get short around them.)
+    jumps: *[]f64 = []&,
+    steps: Steps = .fitting,
+};
+
+// A number isn't asked to be more exact than this part of the largest of all so far.
+LAST_DIGITS := 100.0 * 0x1p-52;
+// What each step keeps of how large a number was before it. (One that falls from 100,000 to 1
+// is soon as exact as one that was 1 all the time; one that swings through 0 isn't asked for
+// more there than elsewhere.)
+KEPT := 0.9;
+
+SEARCH_AT := 2;
+
+// A place where the rates jump: the first time after it, and whether it is the time alone that
+// makes them jump; which of them changes most, from what to what; and how fast that would
+// change the numbers, as a part of them.
+Jump := struct {
+    at: f64 = f64.nan,
+    is_time: bool = false,
+    which: usize = 0,
+    before: f64 = 0.0,
+    after: f64 = 0.0,
+    size: f64 = 0.0,
+};
+
+Kind := union { quick:, stiff:, line: };
+
+// The numbers at a time, on their way to another.
+Ode := struct {
+    t: f64,
+    // The numbers at `t`. They may be changed between two steps.
+    y: *mut []f64,
+    options: OdeOptions,
+    // how many steps there were, how many of them were made again shorter, and how often the
+    // rates were asked for
+    steps: usize = 0,
+    again: usize = 0,
+    asked: usize = 0,
+    // whether the next step is one for stiff equations
+    is_stiff: bool,
+
+    // where the last step began, where it ended, and the numbers there
+    from: f64,
+    to: f64,
+    before: *mut []f64,
+    after: *mut []f64,
+    // the largest that each number has been lately, and the largest of all so far
+    sizes: *mut []f64,
+    largest: f64 = 0.0,
+    rows: *mut []f64,
+    off: *mut []f64,
+    memory: *mut []f64,
+    // the size of the next step: 0 before the first; and at most so long if the numbers
+    // inside of it are asked for
+    next: f64 = 0.0,
+    next_inside: f64 = f64.inf,
+    // how far off the last quick step was, for what is allowed: 0 for none
+    worst: f64 = 0.0,
+    // what the last step was, and whether the stages for the numbers inside of it are there
+    was: Kind = .quick,
+    inside: bool = false,
+    // from where to where the last step was tried that would have led beyond all before it
+    tried_from: f64 = f64.nan,
+    tried_to: f64 = f64.nan,
+    // how many steps in a row had to be made again, and at how many to look for a jump
+    fails: usize = 0,
+    search_at: usize = SEARCH_AT,
+    // a jump ahead, which comes when the numbers cross a line: about when, what the rate that
+    // changes most is before and after it, by what part of the numbers they change in all, and
+    // the size of the steps before it was seen
+    jump: Jump = .{ },
+    rest: f64 = 0.0,
+    // the longest step tried so far
+    usual: f64 = 0.0,
+    // how many steps in a row were far shorter
+    short: usize = 0,
+    // where the last one was, and how many there were one right after the other
+    jumped: f64 = f64.nan,
+    jumps_at_once: usize = 0,
+    // for how many steps the other way would have been the better one
+    doubts: usize = 0,
+    // how many it takes to change to steps for stiff equations, and at which step it last did
+    enough_doubts: usize = 30,
+    switched: usize = 0,
+    // where `until` stopped, what `crossing` was there, and how many times it did so again
+    // at once
+    stopped: f64 = f64.nan,
+    left: f64 = 0.0,
+    at_once: usize = 0,
+    stiff: Stiff = .{ },
+};
+
+// The float next to `t`, on the way to `end`.
+next_float := proc(t: f64, end: f64) -> f64 {
+    if t == end or t != t or end != end {
+        return t;
+    }
+    if t == 0.0 {
+        return math.copysign(0x1p-1074, end);
+    }
+    bits := u64.bitcast(t);
+    return f64.bitcast(bits + 1 if (end > t) == (t > 0.0) else bits - 1);
+};
+
+// Beginning at the time `t` with the numbers `y`, of which a copy is made.
+Ode.new := proc(a: Allocator, t: f64, y: *[]f64, options: OdeOptions = .{ }) -> Result(Error, Self) {
+    n := y.len;
+    for x: in y {
+        if !(math.abs(x*) < f64.inf) {
+            return .not_finite;
+        }
+    }
+    memory := try a.alloc(f64, n * (quick.ROWS + 5));
+    for x: in memory { x* = 0.0 }
+    out: Self = .{
+        .t = t,
+        .y = memory[..n],
+        .options = options,
+        .is_stiff = options.steps == .stiff,
+        .from = t,
+        .to = t,
+        .before = memory[n..2 * n],
+        .after = memory[2 * n..3 * n],
+        .sizes = memory[3 * n..4 * n],
+        .off = memory[4 * n..5 * n],
+        .rows = memory[5 * n..],
+        .memory = memory,
+    };
+    std.mem.copy(out.y, y);
+    std.mem.copy(out.after, y);
+    out.options.tolerance = math.max(options.tolerance, 1e-13);
+    return out;
+};
+
+Ode.drop := proc(self: *mut Self, a: Allocator) {
+    self*.stiff mut&.drop(a);
+    a.free(self*.memory);
+    self* = undefined;
+};
+
+// One step, but not beyond the time `end` (`f64.inf` for none).
+Ode.step := proc(self: *mut Self, a: Allocator, end: f64, rates: Rates) -> Result(Error) {
+    self*.stopped = f64.nan;
+    return self.advance(a, end, rates, .needed);
+};
+
+// Goes on to the time `end`, which may be earlier than now.
+Ode.go_to := proc(self: *mut Self, a: Allocator, end: f64, rates: Rates) -> Result(Error) {
+    self*.stopped = f64.nan;
+    while self*.t != end { try self.advance(a, end, rates, .no) }
+    return .ok;
+};
+
+// Goes on to the first time at which `crossing` is 0 or has another sign than before, and to
+// `end` at most. True if it stopped before `end`; then the numbers may be changed (a ball
+// that hits the floor flies up again), and the next `until` begins with what `crossing` is
+// after that. The rates are asked for a little beyond that time too.
+Ode.until := proc(self: *mut Self, a: Allocator, end: f64, rates: Rates, crossing: Crossing) -> Result(Error, bool) {
+    // Seven places inside of each step, and more around those where it comes close to 0:
+    // what crosses twice between two of them is seen too.
+    PLACES: [7]f64 = [1e-5, 0.2, 0.4, 0.6, 0.8, 0.99999, 1.0];
+    start := self*.t;
+    was: f64 = f64.nan;
+    while self*.t != end {
+        // (where it stopped the last time this is 0 but for the last digits)
+        if was != was { was = crossing(self*.t, self*.y) }
+        is_at_zero := was == 0.0 or self*.t == self*.stopped and was == self*.left;
+        try self.advance(a, end, rates, .needed);
+        // the last two places, both on the side where it began
+        (x0: f64, f0: f64, x1: f64, f1: f64) = (0.0, was, 0.0, was);
+        found := f64.inf;
+        // (the first is a later time also after a step of a few last digits)
+        soon := 0x1p-50 * math.abs(self*.to) / math.abs(self*.to - self*.from);
+        for place: in PLACES {
+            x := math.max(place, math.min(soon, 0.1));
+            f := self.height(x, rates, crossing);
+            if is_at_zero {
+                // on the side that it goes to
+                (x0, f0, x1, f1) = (x, f - was, x, f - was);
+                is_at_zero = f == was;
+                continue;
+            }
+            is_other := !cross.is_same_side(f, f1);
+            if !is_other and x1 > x0 and math.abs(f1) < math.abs(f0) and math.abs(f1) <= math.abs(f) {
+                // it came closer to 0 and went away again: perhaps it was on the other side in between
+                low := cross.Lowest.new(x0, f0, x1, f1, x, f);
+                while low mut&.next()? => p: { low mut&.tell(self.height(p, rates, crossing)) }
+                if !cross.is_same_side(low&.height(), f1) { (is_other, x1, f1, x, f) = (true, x0, f0, low.x1, low&.height()) }
+            }
+            if is_other {
+                search := cross.Crossing.new(x1, f1, x, f);
+                while search mut&.next()? => p: { search mut&.tell(self.height(p, rates, crossing)) }
+                found = search&.place();
+                break;
+            }
+            (x0, f0, x1, f1) = (x1, f1, x, f);
+        }
+        if found > 1.0 {
+            was = f1;
+            continue;
+        }
+        t := self*.from + found * (self*.to - self*.from) if found < 1.0 else self*.to;
+        self.at(t, self*.y, rates);
+        since := math.abs(t - (self*.stopped if self*.stopped == self*.stopped else start));
+        (self*.t, self*.stopped, self*.left) = (t, t, crossing(t, self*.y));
+        self*.next = math.min(self*.next, math.max(4.0 * since, 0x1p-40 * math.abs(t)));
+        // again at once: a ball that flies less and less high, until it rests
+        self*.at_once = self*.at_once + 1 if since <= 0x1p-40 * math.abs(t) else 0;
+        if self*.at_once > 2 {
+            return .endless;
+        }
+        return true;
+    }
+    return false;
+};
+
+// What `crossing` is at a part `x` of the last step.
+Ode.height := proc(self: *mut Self, x: f64, rates: Rates, crossing: Crossing) -> f64 {
+    t := self*.from + x * (self*.to - self*.from) if x < 1.0 else self*.to;
+    self.at(t, self*.off, rates);
+    return crossing(t, self*.off);
+};
+
+// One step, not beyond `end`.
+Ode.advance := proc(self: *mut Self, a: Allocator, end: f64, rates: Rates, inside: Inside) -> Result(Error) {
+    n := self*.y.len;
+    t := self*.t;
+    if end != end {
+        return .not_finite;
+    }
+    if t == end {
+        return .ok;
+    }
+    if n == 0 {
+        self*.t = end;
+        return .ok;
+    }
+    way := 1.0 if end > t else -1.0;
+    // the end of this step at most: a jump may come first
+    limit := end;
+    for j: in self*.options.jumps {
+        if (j* - t) * way > 0.0 and (limit - j*) * way > 0.0 { limit = j* }
+    }
+    left := math.abs(limit - t);
+
+    (y:, now:, new:, sizes:, off:) = (self*.y, self*.rows[..n], self*.after, self*.sizes, self*.off);
+    is_same := true;
+    for x: in y, p: in new {
+        if x* != p* { is_same = false }
+    }
+    if !is_same or (self*.to - self*.from) * way < 0.0 {
+        self*.stiff mut&.forget();
+        self*.worst = 0.0;
+    }
+    // (A little later, so that both `t < 1` and `t <= 1` give the rates after a jump at 1.)
+    just_after := next_float(t, limit);
+    rates(just_after, y, now);
+    self*.asked += 1;
+    for x: in now {
+        if !(math.abs(x*) < f64.inf) {
+            return .not_finite;
+        }
+    }
+    for x: in y, size: in sizes { size* = math.max(KEPT * size*, math.abs(x*)) }
+    for size: in sizes { self*.largest = math.max(self*.largest, size*) }
+    if self*.next == 0.0 { self*.next = self.first_step(rates, way, left) }
+    if (!is_same or self*.from == self*.to) and self.leave_line(rates, way * math.min(self*.next, left)) {
+        return .ok;
+    }
+
+    wanted := math.min(self*.next, self*.options.longest);
+    if inside == .needed and self*.is_stiff { wanted = math.min(wanted, self*.next_inside) }
+    if self*.jump.at == self*.jump.at {
+        was := self*.jump.at;
+        ahead := self.to_jump(rates);
+        // (not to the end of it: what is near the end of a step counts already)
+        short := math.min(0.01 * ahead, math.max(1e-4 * ahead, 10.0 * math.abs(self*.jump.at - was)));
+        if ahead != ahead {
+            // (it is behind already: what the steps learned before it is of no use here)
+            self*.stiff mut&.forget();
+            self*.worst = 0.0;
+            if self.is_held(t) {
+                return .endless;
+            }
+            self*.next = math.min(self*.next, self*.rest);
+            wanted = math.min(wanted, self*.rest);
+            self*.jump = .{ };
+        } else if ahead * self*.jump.size <= 0.1 * self*.options.tolerance or ahead <= 0x1p-50 * math.abs(t) {
+            if try self.cross(rates, way * ahead, limit) {
+                return .ok;
+            }
+        } else if ahead - short < left {
+            left = ahead - short;
+            limit = t + way * left;
+        }
+        wanted = math.max(wanted, math.min(self*.rest, self*.options.longest));
+    }
+    self*.usual = math.max(self*.usual, wanted);
+    // (Steps can be so short that each hops over a line and back within the tolerance: none
+    // fails then, and there would be millions of them.)
+    self*.short = self*.short + 1 if wanted < 1e-3 * self*.usual else 0;
+    if self*.short % 32 == 31 and self*.jump.at != self*.jump.at {
+        ahead := self.find_jump(rates, t, way * math.min(4.0 * wanted, left), true);
+        if (ahead.at == ahead.at and !ahead.is_time or ahead.size > 0.0) and self.is_held(t) {
+            return .endless;
+        }
+    }
+    if (t + way * wanted - self*.tried_to) * way > 0.0 or !((t - self*.tried_from) * way >= 0.0) { (self*.tried_from, self*.tried_to) = (t, t + way * wanted) }
+    h := wanted;
+    is_shorter := false;
+    while true {
+        // to the end, or so that no tiny step is left before it
+        is_last := 1.01 * h >= left;
+        if is_last { h = left } else if 2.0 * h > left { h = left / 2.0 }
+        if !is_last and h <= 0x1p-50 * math.abs(t) or h < 0x1p-1000 {
+            return .too_steep;
+        }
+        to := limit if is_last else t + way * h;
+        size := to - t;
+        // (A little earlier, for the same reason.)
+        last := next_float(to, t) if is_last else to;
+        tried: Tried = .{ .is_good = false, .next = 0.0 };
+        if self*.is_stiff {
+            self*.worst = 0.0;
+            if self*.stiff.n != n { self*.stiff = try Stiff.new(a, n) }
+            // The size of a step follows from how far a method of order 5 would be off (Hairer
+            // and Wanner 1999), and from how far this one is.
+            looser := 0.1 * math.pow(self*.options.tolerance, 0.6);
+            self.allow(off, y, looser);
+            enough := math.max(1e-15, 0.03 * self*.options.tolerance) / looser;
+            // (Where a step fails something may jump: orders mean nothing there, so that every
+            // number has to be right.)
+            tried = try self*.stiff mut&.step(a, rates, just_after, self*.jump.at == self*.jump.at, t, size, last, y, now, sizes, off, enough, self*.options.tolerance / looser, inside if !is_shorter else .needed, new, self*.asked mut&);
+        } else {
+            quick.make(rates, t, size, last, y, self*.rows, new, off);
+            self*.asked += 12;
+            allowed := self*.rows[quick.MADE * n..(quick.MADE + 1) * n];
+            self.allow(allowed, new, self*.options.tolerance);
+            worst := math.max(quick.how_far(size, self*.rows, off, allowed), 1e-10) if self.is_finite(new) else f64.inf;
+            tried.is_good = worst <= 1.0;
+            factor := 0.2 if worst == f64.inf else math.min(6.0, math.max(0.2, 0.9 * math.pow(worst, -0.125)));
+            if tried.is_good {
+                // (Gustafsson 1991: the steps so far say how the next one will be)
+                trend := 0.9 * math.abs(size / (self*.to - self*.from)) * math.pow(self*.worst / (worst * worst), 0.125);
+                if self*.worst != 0.0 and trend < factor { factor = math.max(trend, 0.2) }
+                self*.worst = math.max(worst, 1e-3);
+            }
+            tried.next = h * (math.min(factor, 1.0) if is_shorter else factor);
+        }
+        if tried.is_good {
+            self*.steps += 1;
+            if !is_shorter { (self*.fails, self*.search_at) = (0, SEARCH_AT) }
+            std.mem.copy(self*.before, y);
+            std.mem.copy(y, new);
+            (self*.from, self*.to, self*.t) = (t, to, to);
+            self*.was = .stiff if self*.is_stiff else .quick;
+            self*.inside = false;
+            // (a step cut short at its end says little about how long the next may be)
+            self*.next = math.max(tried.next, wanted) if h < wanted and !is_shorter else tried.next;
+            self*.next_inside = tried.inside;
+            if self*.options.steps == .fitting { self.choose(math.abs(size)) }
+            return .ok;
+        }
+        self*.again += 1;
+        self*.fails += 1;
+        if self*.fails >= self*.search_at {
+            // steps that fail one after the other: is there a jump?
+            // (the numbers of stiff equations turn off soon: first those of now)
+            jump := self.find_jump(rates, t, size, !self*.is_stiff);
+            if self*.is_stiff and jump.at != jump.at { jump = self.find_jump(rates, t, size, true) }
+            if jump.at != jump.at and jump.size > 0.0 and self.is_held(t) {
+                return .endless;
+            }
+            if jump.at == jump.at {
+                left = math.abs(jump.at - t);
+                if !jump.is_time {
+                    (self*.jump, self*.rest) = (jump, wanted);
+                    left *= 0.99;
+                }
+                limit = jump.at if jump.is_time else t + way * left;
+                (self*.fails, self*.search_at, is_shorter, h) = (0, SEARCH_AT, false, left);
+                continue;
+            }
+            self*.search_at *= 2;
+        }
+        is_shorter = true;
+        h = math.min(tried.next, h);
+    }
+};
+
+// Where it begins just on a line at which the rates jump, it makes a tiny step off it. (Those
+// on the line itself would count for the first of the stages only, or for how the rates change
+// with the numbers.)
+Ode.leave_line := proc(self: *mut Self, rates: Rates, size: f64) -> bool {
+    n := self*.y.len;
+    (now:, soon:, sooner:) = (self*.rows[..n], self*.rows[n..2 * n], self*.rows[2 * n..3 * n]);
+    for b: in self*.rows[5 * n..6 * n] { b* = 0.0 }
+    to := self*.t + math.copysign(math.max(0x1p-30 * math.abs(size), 0x1p-50 * math.abs(self*.t)), size);
+    self.go_along(rates, self*.t + 0x1p-20 * size, soon, true);
+    self.go_along(rates, to, sooner, true);
+    is_jump := false;
+    for p: in now, q: in soon, r: in sooner, known: in self*.sizes {
+        // (what is smooth changes a thousandth as much in a thousandth of the time)
+        far := math.abs(q* - p*);
+        if math.abs(r* - p*) > 0.5 * far and far * math.abs(size) > self*.options.tolerance * known* { is_jump = true }
+    }
+    if is_jump { self.go_straight(to) }
+    return is_jump;
+};
+
+// A step to where `go_along` was last.
+Ode.go_straight := proc(self: *mut Self, to: f64) {
+    std.mem.copy(self*.before, self*.y);
+    std.mem.copy(self*.y, self*.off);
+    std.mem.copy(self*.after, self*.off);
+    (self*.from, self*.to, self*.t, self*.was) = (self*.t, to, to, .line);
+    (self*.worst, self*.fails, self*.search_at) = (0.0, 0, SEARCH_AT);
+    self*.stiff mut&.forget();
+    self*.steps += 1;
+};
+
+// How the way of the numbers bends from here, kept for `go_along`: measured twice, so that a
+// jump just ahead isn't taken for a bend.
+Ode.see_bend := proc(self: *mut Self, rates: Rates, size: f64) {
+    n := self*.y.len;
+    (now:, bend:, other:) = (self*.rows[..n], self*.rows[5 * n..6 * n], self*.rows[6 * n..7 * n]);
+    for b: in bend { b* = 0.0 }
+    h := 0x1p-10 * size;
+    self.go_along(rates, self*.t + h, other, true);
+    self.go_along(rates, self*.t + 0.25 * h, bend, true);
+    for b: in bend, r: in now, o: in other {
+        (near:, far:) = (4.0 * (b* - r*) / h, (o* - r*) / h);
+        b* = 0.5 * far if math.abs(near - far) < 0.5 * math.abs(far) else 0.0;
+    }
+};
+
+// The rates at the time `at` on the way that the numbers go at `t`, if they move.
+Ode.go_along := proc(self: *mut Self, rates: Rates, at: f64, out: *mut []f64, moves: bool) {
+    n := self*.y.len;
+    s := at - self*.t if moves else 0.0;
+    for x: in self*.off, p: in self*.y, r: in self*.rows[..n], b: in self*.rows[5 * n..6 * n] { x* = p* + s * (r* + s * b*) }
+    rates(at, self*.off, out);
+    self*.asked += 1;
+};
+
+// The first jump of the rates within `size`. Of two halves it is in the one over which they
+// change more. Between two floats next to each other nothing else changes.
+Ode.find_jump := proc(self: *mut Self, rates: Rates, t: f64, size: f64, moves: bool) -> Jump {
+    n := self*.y.len;
+    (known:, work:) = (self*.rows[4 * n..5 * n], self*.off);
+    self.allow(work, self*.y, 1.0);
+    std.mem.copy(known, work);
+    (low:, high:, middle:) = (self*.rows[n..2 * n], self*.rows[2 * n..3 * n], self*.rows[3 * n..4 * n]);
+    change := proc(p: *[]f64, q: *[]f64) -> (f64, usize) {
+        (most:, which: usize) = (0.0, 0);
+        for x: in p, z: in q, k: in known, i: in 0.. {
+            part := math.abs(x* - z*) / k*;
+            if x* != z* and part > most { (most, which) = (part, i) }
+        }
+        return (most, which);
+    };
+    (from:, to:) = (next_float(t, t + size), t + size);
+    std.mem.copy(low, self*.rows[..n]);
+    self.see_bend(rates, size);
+    self.go_along(rates, to, high, moves);
+    while true {
+        at := from + 0.5 * (to - from);
+        if at == from or at == to { break }
+        self.go_along(rates, at, middle, moves);
+        (before:, _:) = change(low, middle);
+        (after:, _:) = change(middle, high);
+        if before == 0.0 and after == 0.0 {
+            return .{ };
+        }
+        if before > after { (to, high, middle) = (at, middle, high) } else { (from, low, middle) = (at, middle, low) }
+    }
+    (most:, which:) = change(low, high);
+    // (Last digits that come and go are no jump: that has the same rates before it as just
+    // before it, and after it as just after it.)
+    for far: f64 in [7.0, 60.0] {
+        ulp := to - from;
+        for x: in [from - far * ulp, to + far * ulp], near: in [low, high] {
+            if (x - t) * size <= 0.0 { continue }
+            self.go_along(rates, x, middle, moves);
+            (off:, _:) = change(near, middle);
+            if off > 0.1 * most {
+                return .{ };
+            }
+        }
+    }
+    if !(most * math.abs(size) > self*.options.tolerance) {
+        // (one that hardly matters over this step, but would over a usual one)
+        return .{ .which = which, .size = most if most * self*.usual > self*.options.tolerance else 0.0 };
+    }
+    // the numbers of after it at the time before it
+    self.go_along(rates, to, middle, moves);
+    rates(from, self*.off, middle);
+    self*.asked += 1;
+    (by_numbers:, _:) = change(low, middle);
+    return .{ .at = to, .is_time = by_numbers < 0.5 * most, .which = which, .before = low[which]*, .after = high[which]*, .size = most };
+};
+
+// How far it is to the jump ahead, on the way that the numbers go now: not a number when it
+// isn't there any more.
+Ode.to_jump := proc(self: *mut Self, rates: Rates) -> f64 {
+    jump := self*.jump;
+    n := self*.y.len;
+    out := self*.rows[n..2 * n];
+    is_after := proc(x: f64) -> bool { return math.abs(x - jump.after) < math.abs(x - jump.before) };
+    if is_after(self*.rows[jump.which]*) {
+        return f64.nan;
+    }
+    way := math.copysign(1.0, jump.at - self*.t);
+    (near:, far:) = (0.0, 2.0 * math.abs(jump.at - self*.t));
+    self.see_bend(rates, way * far);
+    for turn: in 0..4 {
+        self.go_along(rates, self*.t + way * far, out, true);
+        if is_after(out[jump.which]*) { break }
+        if turn == 3 {
+            return f64.nan;
+        }
+        (near, far) = (far, 4.0 * far);
+    }
+    while far - near > 1e-3 * far {
+        middle := 0.5 * (near + far);
+        self.go_along(rates, self*.t + way * middle, out, true);
+        if is_after(out[jump.which]*) { far = middle } else { near = middle }
+    }
+    self*.jump.at = self*.t + way * far;
+    return far;
+};
+
+// Goes in a straight line over the jump that is just ahead. False if that wasn't it.
+Ode.cross := proc(self: *mut Self, rates: Rates, ahead: f64, limit: f64) -> Result(Error, bool) {
+    n := self*.y.len;
+    (t:, jump:, now:, out:) = (self*.t, self*.jump, self*.rows[..n], self*.rows[n..2 * n]);
+    size := math.copysign(math.max(2.0 * math.abs(ahead), 0x1p-50 * math.abs(t)), ahead);
+    self*.jump = .{ };
+    for _ in 0..8 {
+        to := t + size;
+        if (to - limit) * size > 0.0 { to = limit }
+        self.go_along(rates, to, out, true);
+        x := out[jump.which]*;
+        if math.abs(x - jump.after) < math.abs(x - jump.before) or to == limit {
+            if self.is_held(to) {
+                return .endless;
+            }
+            self.go_straight(to);
+            self*.next = self*.rest;
+            return true;
+        }
+        size *= 2.0;
+    }
+    return false;
+};
+
+// Whether jumps come so soon after each other, again and again, that the numbers don't get
+// away from the line any more: the rates on both of its sides lead back to it (a box that
+// friction has stopped). Otherwise the next steps are as long as it takes to the next jump.
+Ode.is_held := proc(self: *mut Self, at: f64) -> bool {
+    since := math.abs(at - self*.jumped);
+    if since == 0.0 {
+        return false;
+    }
+    self*.jumps_at_once = self*.jumps_at_once + 1 if since < 1e-3 * self*.usual else 0;
+    if since == since { self*.rest = math.min(self*.rest, 10.0 * since) }
+    self*.jumped = at;
+    return self*.jumps_at_once > 9;
+};
+
+Ode.is_finite := proc(_self: *Self, numbers: *[]f64) -> bool {
+    for x: in numbers {
+        if !(math.abs(x*) < f64.inf) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// How large a number is that has been 0 so far: as large as its rates would make it in a
+// step of the usual size. (One that is lit up by a jump would never be exact enough next to
+// what it is just after it.)
+Ode.unknown := proc(self: *Self, i: usize) -> f64 {
+    n := self*.y.len;
+    most := math.abs(self*.rows[i]*);
+    rows := self*.stiff.rates if self*.is_stiff else self*.rows[..quick.MADE * n];
+    for j: in 0..rows.len / n {
+        r := math.abs(rows[j * n + i]*);
+        if r < f64.inf { most = math.max(most, r) }
+    }
+    return math.abs(self*.tried_to - self*.tried_from) * most;
+};
+
+// How far each number may be off after a step.
+Ode.allow := proc(self: *Self, out: *mut []f64, new: *[]f64, tolerance: f64) {
+    largest := self*.largest;
+    for x: in new { largest = math.max(largest, math.abs(x*)) }
+    least := LAST_DIGITS * largest * (tolerance / self*.options.tolerance);
+    for x: in new, size: in self*.sizes, ok: in out, i: in 0.. {
+        known := math.max(size*, math.abs(x*)) if size* > 0.0 else math.max(math.abs(x*), self.unknown(i));
+        ok* = math.max(tolerance * known, least);
+    }
+};
+
+// The size of the first step, by how fast the numbers and their rates change. (Hairer,
+// Nørsett and Wanner 1993, II.4)
+Ode.first_step := proc(self: *mut Self, rates: Rates, way: f64, left: f64) -> f64 {
+    n := self*.y.len;
+    (y:, now:, moved:, then:) = (self*.y, self*.rows[..n], self*.off, self*.rows[n..2 * n]);
+    // one in which no number changes by more than a hundredth
+    h := f64.inf;
+    for x: in y, r: in now {
+        if x* != 0.0 and r* != 0.0 { h = math.min(h, 0.01 * math.abs(x* / r*)) }
+    }
+    if h == f64.inf { h = 1e-3 * left if left < f64.inf else 1e-3 }
+    h = math.max(math.min(h, left), 0x1p-40 * math.abs(self*.t));
+    for x: in y, r: in now, m: in moved { m* = x* + way * h * r* }
+    rates(self*.t + way * h, moved, then);
+    self*.asked += 1;
+    (fast:, bent:) = (0.0, 0.0);
+    for x: in y, m: in moved, r: in now, p: in then {
+        size := math.max(math.abs(x*), math.abs(m*));
+        if size == 0.0 { continue }
+        fast = math.max(fast, math.abs(r*) / size);
+        bent = math.max(bent, math.abs(p* - r*) / size / h);
+    }
+    // how long it takes until something is another
+    long := 1.0 / math.max(fast, math.sqrt(bent));
+    if !(long > 0.0) {
+        return h;
+    }
+    good := long * math.pow(0.01 * self*.options.tolerance, 0.125);
+    return math.min(math.min(100.0 * h, good), left);
+};
+
+// Whether the next step should be one of the other kind.
+Ode.choose := proc(self: *mut Self, h: f64) {
+    if self*.is_stiff {
+        // short enough for the other way, by the largest that the slopes allow?
+        bound := self*.stiff.slopes&.bound(self*.sizes, self*.off);
+        self*.doubts = self*.doubts + 1 if h * bound < 0.5 * quick.REACH else 0;
+        if self*.doubts >= 5 {
+            // (it wasn't worth it: the next time it takes more to come here)
+            if self*.steps - self*.switched < 20 { self*.enough_doubts = math.min(2 * self*.enough_doubts, 1000) }
+            (self*.is_stiff, self*.doubts) = (false, 0);
+            self*.stiff mut&.forget();
+        }
+        return;
+    }
+    if self*.doubts == 0 and self*.steps % 4 != 0 {
+        return;
+    }
+    // What would be driven back is faster than the steps can be long, or than the answer itself:
+    // then it is what keeps the steps short.
+    fastest := quick.fastest(h, self*.rows, self*.sizes, self*.off);
+    moves := 0.0;
+    for r: in self*.rows[..self*.y.len], size: in self*.sizes {
+        if size* > 0.0 { moves = math.max(moves, h * math.abs(r*) / size*) }
+    }
+    if fastest > 0.8 * quick.REACH or fastest > math.max(0.3, 20.0 * moves) { self*.doubts += 3 } else if self*.doubts > 0 { self*.doubts -= 1 }
+    if self*.doubts >= self*.enough_doubts { (self*.is_stiff, self*.doubts, self*.switched) = (true, 0, self*.steps) }
+};
+
+// The numbers at a time inside of the last step: from where it began to where it led.
+Ode.at := proc(self: *mut Self, t: f64, out: *mut []f64, rates: Rates) {
+    size := self*.to - self*.from;
+    x := (t - self*.from) / size;
+    if size == 0.0 or x == 1.0 {
+        std.mem.copy(out, self*.after);
+        return;
+    }
+    if !(x >= 0.0 and x <= 1.0) { std.panic("sci: a time that isn't inside of the last step") }
+    if self*.was == .stiff {
+        self*.stiff&.inside(x, self*.before, out);
+        return;
+    }
+    if self*.was == .line {
+        for o: in out, p: in self*.before, q: in self*.after { o* = p* + x * (q* - p*) }
+        return;
+    }
+    if !self*.inside {
+        quick.begin_inside(rates, self*.from, size, next_float(self*.to, self*.from), self*.before, self*.rows, self*.off);
+        self*.asked += quick.INSIDE_COUNT;
+        self*.inside = true;
+    }
+    quick.blend(quick.weights_at(x)&, out, self*.before, size, self*.rows);
+};
+
+// The numbers at each of the times, one row for each, beginning with `start` at the first
+// of them. The times go up, or down.
+solve_ode := proc(a: Allocator, start: *[]f64, times: *[]f64, rates: Rates, options: OdeOptions = .{ }) -> Result(Error, Matrix(f64)) {
+    way := 1.0 if times.len == 0 or times[times.len - 1]* >= times[0]* else -1.0;
+    for i: in 1..times.len {
+        if !((times[i]* - times[i - 1]*) * way >= 0.0) {
+            return .unordered;
+        }
+    }
+    out := try Matrix(f64).new(a, [times.len, start.len]);
+    @undo defer out mut&.drop(a);
+    if times.len > 0 {
+        o := try Ode.new(a, times[0]*, start, options);
+        defer o mut&.drop(a);
+        end := times[times.len - 1]*;
+        n := start.len;
+        std.mem.copy(out.memory[..n], start);
+        for i: in 1..times.len {
+            t := times[i]*;
+            while (t - o.t) * way > 0.0 {
+                // (steps for stiff equations can be long if nobody looks inside)
+                if o.is_stiff and math.abs(t - o.t) >= o.next_inside { try o mut&.advance(a, t, rates, .maybe) } else { try o mut&.advance(a, end, rates, .needed) }
+            }
+            o mut&.at(t, out.memory[i * n..(i + 1) * n], rates);
+        }
+    }
+    break @undo;
+    return out;
+};
+
+// How far off the numbers that `solve_ode` answered are, about: the equation is solved again,
+// to a tolerance a hundred times as small, and this is what they differ by. The other
+// arguments are those of the first time. (An equation can be such that what a step is off
+// grows and grows: weather, three stars. No tolerance says how far off the answer is then.)
+ode_error := proc(a: Allocator, answer: Matrix(f64), times: *[]f64, rates: Rates, options: OdeOptions = .{ }) -> Result(Error, Matrix(f64)) {
+    (rows:, n:) = (answer.shape[0], answer.shape[1]);
+    if rows != times.len {
+        return .shape_mismatch;
+    }
+    start := try a.alloc(f64, n);
+    defer a.free(start);
+    if rows > 0 {
+        for j: in 0..n { start[j]* = answer.at([0, j]) }
+    }
+    better := options;
+    better.tolerance = 0.01 * options.tolerance;
+    out := try solve_ode(a, start, times, rates, better);
+    for i: in 0..rows {
+        for j: in 0..n {
+            x := out.item([i, j]);
+            x* = math.abs(answer.at([i, j]) - x*);
+        }
+    }
+    return out;
+};
