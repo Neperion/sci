@@ -162,6 +162,16 @@ run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
         e mut&.drop(a);
         return .ok;
     });
+    try timed("eigen"&, proc() -> {
+        e := try m.eigen(a, options);
+        e mut&.drop(a);
+        return .ok;
+    });
+    try timed("eigenvalues"&, proc() -> {
+        e := try m.eigenvalues(a, options);
+        e mut&.drop(a);
+        return .ok;
+    });
     try timed("SVD"&, proc() -> {
         s := try m.svd(a, options);
         s mut&.drop(a);

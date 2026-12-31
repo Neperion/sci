@@ -1,0 +1,161 @@
+// Makes a square matrix one that has a single row of numbers below its diagonal, by
+// reflections: m = Q · that · Qᵀ, with the same eigenvalues. What finds them
+// (`schur.nox`) needs far fewer steps then. (Used inside sci only.)
+//
+// The reflections are found a few columns at a time and done to the rest of the matrix
+// together, as in LAPACK (Dongarra, Hammarling and Sorensen 1989). For each of
+// them the whole matrix has to be multiplied by a vector once.
+
+export { to_hessenberg, turns_of }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+reflections := import("reflections.nox");
+runs := import("runs.nox");
+sums := import("sums.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+row_of := array.row_of;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+
+// How many columns are worked on before the rest of the matrix is.
+PANEL := 32;
+// How many are done to Q at once.
+WIDE := 64;
+
+By := proc(T: type) -> type {
+    return struct { m: Matrix(T), v: *[]T, out: *mut []T, options: Options };
+};
+
+with T: type {
+    // Between the rows and columns `low` and `high`; outside of them `m` is one already.
+    // Row k of `v` becomes the reflection that took away items of column k: it begins
+    // with a 1 in column k + 1. `sizes` has their t, 0 where there is none.
+    to_hessenberg := proc(a: Allocator, m: Matrix(T), low: usize, high: usize, v: Matrix(T), sizes: *mut []T, options: Options) -> Result(Error) {
+        n := m.shape[0];
+        for t: in sizes { t* = 0.0 }
+        v.fill(0.0);
+        if high < low + 3 {
+            return .ok;
+        }
+        // for each reflection, the matrix times its vector: as rows
+        products := try Matrix(T).new(a, [PANEL, n]);
+        defer products mut&.drop(a);
+        column := try a.alloc(T, n);
+        defer a.free(column);
+        room := try Matrix(T).new(a, [PANEL, n]);
+        defer room mut&.drop(a);
+        block: [PANEL * PANEL]T = undefined;     // all of them as one: I − vᵀ·block·v
+        start := low;
+        while start < high - 2 {
+            wide := math.min(PANEL, high - 2 - start);
+            for x: in block mut& { x* = 0.0 }
+            for k: in 0..wide {
+                j := start + k;
+                // what the reflections before it do to this column: from the right,
+                for i: in 0..high { column[i]* = m.at([i, j]) }
+                for p: in 0..k { runs.add_scaled_run(column[..high], -v.at([start + p, j]), row_of(products, p)[..high]) }
+                // and from the left
+                turn_column(v, start, k, block&, column, high);
+                x := row_of(v, j);
+                x[j + 1..high] = column[j + 1..high];
+                t := reflections.reflection(x[j + 1], x[j + 2..high]);
+                sizes[j]* = t;
+                column[j + 1]* = x[j + 1]*;
+                for i: in 0..j + 2 { m.set([i, j], column[i]*) }
+                for i: in j + 2..high { m.set([i, j], 0.0) }
+                x[j + 1]* = 1.0;
+                // the matrix as it would be by now, times the vector
+                y := row_of(products, k)[..high];
+                try by_vector(m.slice([.{ .to = high }, .{ .from = j + 1, .to = high }]), x[j + 1..high], y, options);
+                along: [PANEL]T = undefined;
+                for p: in 0..k {
+                    along[p] = sums.dot_run(row_of(v, start + p)[j + 1..].ptr, 1, x[j + 1..].ptr, 1, high - j - 1);
+                    runs.add_scaled_run(y, -along[p], row_of(products, p)[..high]);
+                }
+                for z: in y { z* *= t }
+                for p: in 0..k {
+                    sum: T = 0.0;
+                    for q: in p..k { sum += block[p * PANEL + q] * along[q] }
+                    block[p * PANEL + k] = -t * sum;
+                }
+                block[k * PANEL + k] = t;
+            }
+            // the columns right of these
+            from := start + wide;
+            vectors := v.slice([.{ .from = start, .to = from }, .{ .from = from, .to = high }]);
+            made := products.slice([.{ .to = wide }, .{ .to = high }]);
+            try multiply.add_product(a, m.slice([.{ .to = high }, .{ .from = from, .to = high }]), -1.0, made.transpose(), vectors, options);
+            // (and of these, the rows that the left side leaves alone, were done above)
+            here := m.slice([.{ .from = start + 1, .to = high }, .{ .from = from }]);
+            all := v.slice([.{ .from = start, .to = from }, .{ .from = start + 1, .to = high }]);
+            along := room.slice([.{ .to = wide }, .{ .to = n - from }]);
+            turned := products.slice([.{ .to = wide }, .{ .to = n - from }]);
+            along.fill(0.0);
+            turned.fill(0.0);
+            square := Matrix(T).over(block mut&[..], [PANEL, PANEL]).slice([.{ .to = wide }, .{ .to = wide }]);
+            try multiply.add_product(a, along, 1.0, all, here, options);
+            try multiply.add_product(a, turned, 1.0, square.transpose(), along, options);
+            try multiply.add_product(a, here, -1.0, all.transpose(), turned, options);
+            start = from;
+        }
+        return .ok;
+    };
+
+    // column −= vᵀ·blockᵀ·v·column, with the `count` reflections from row `start` of `v`.
+    turn_column := proc(v: Matrix(T), start: usize, count: usize, block: *[]T, column: *mut []T, high: usize) {
+        along: [PANEL]T = undefined;
+        for p: in 0..count {
+            from := start + p + 1;
+            along[p] = sums.dot_run(row_of(v, start + p)[from..].ptr, 1, column[from..].ptr, 1, high - from);
+        }
+        for p: in 0..count {
+            sum: T = 0.0;
+            for q: in 0..p + 1 { sum += block[q * PANEL + p]* * along[q] }
+            from := start + p + 1;
+            runs.add_scaled_run(column[from..high], -sum, row_of(v, start + p)[from..high]);
+        }
+    };
+
+    // out = m · v
+    by_vector := proc(m: Matrix(T), v: *[]T, out: *mut []T, options: Options) -> Result(Error) {
+        rows := m.shape[0];
+        return multiply.share((rows + 3) / 4, rows * v.len, options, proc(from: usize, to: usize, w: By(T)) {
+            for part: in from..to {
+                i := 4 * part;
+                if i + 4 <= w.out.len {
+                    along := runs.four_rows(.dot, row_of(w.m, i).ptr, w.m.strides[0], w.v.len, [0.0, 0.0, 0.0, 0.0], w.v.ptr, w.out.ptr, w.options.same_everywhere);
+                    w.out[i..i + 4] = along&;
+                } else {
+                    for k: in i..w.out.len { w.out[k]* = sums.dot_run(row_of(w.m, k).ptr, 1, w.v.ptr, 1, w.v.len) }
+                }
+            }
+        }, By(T){ .m = m, .v = v, .out = out, .options = options });
+    };
+
+    // Qᵀ: a row for each column of Q.
+    turns_of := proc(a: Allocator, v: Matrix(T), sizes: *[]T, options: Options) -> Result(Error, Matrix(T)) {
+        n := v.shape[0];
+        out := try Matrix(T).new(a, [n, n]);
+        @undo defer out mut&.drop(a);
+        out.fill(0.0);
+        for i: in 0..n { out.set([i, i], 1.0) }
+        if n > 2 {
+            // (the last ones first: the rows above them have nothing there yet)
+            to := n - 2;
+            while to > 0 {
+                start := (to - 1) / WIDE * WIDE;
+                span := array.Span{ .from = start + 1 };
+                try reflections.turn_rows(a, out.slice([span, span]), v.slice([array.Span{ .from = start, .to = to }, span]), sizes[start..to], .upper, options);
+                to = start;
+            }
+        }
+        break @undo;
+        return out;
+    };
+}

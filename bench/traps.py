@@ -14,6 +14,8 @@ hilbert = np.array([[1 / (i + j + 1) for j in range(15)] for i in range(15)])
 say("solve, Hilbert 15 (all 1)", lambda: np.linalg.solve(hilbert, hilbert @ np.ones(15)))
 slanted = np.array([[1.0, 2.0], [3.0, 4.0]])
 say("symmetric eigenvalues, it isn't", lambda: np.linalg.eigvalsh(slanted))
+say("eigenvalues of (1 2, 3 4)", lambda: np.linalg.eigvals(slanted))
+say("eigenvalues of (0 -1, 1 0)", lambda: np.linalg.eigvals(np.array([[0.0, -1.0], [1.0, 0.0]])))
 slanted[0, 1] = np.nan
 say("the same with a NaN above", lambda: np.linalg.eigvalsh(slanted))
 say("column + row", lambda: (np.ones((3, 1)) + np.ones((1, 3))).shape)

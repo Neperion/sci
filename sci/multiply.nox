@@ -10,7 +10,7 @@
 // they are read, and a small *kernel* multiplies two strips with every number
 // it works on kept in registers. The kernel is chosen in `kernels.nox`.
 
-export { Options, SHARED, add_product, add_below, add_scaled, share }
+export { Options, SHARED, add_product, add_below, add_scaled, share, replace_by_product }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -157,31 +157,37 @@ with T: type {
     // out += k * (x · y), on shapes that fit (the caller has checked) and with
     // `out` apart from both.
     add_product := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), options: Options) -> Result(Error) {
-        return add_part(a, out, k, x, y, false, options);
+        return add_part(a, out, k, x, y, .all, options);
     };
 
     // The same for a square `out` that is symmetric, whose rows lie in memory
     // one after the other: only the items on and below its diagonal are made,
     // in half the time, and a few above it get anything.
     add_below := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), options: Options) -> Result(Error) {
-        return add_part(a, out, k, x, y, true, options);
+        return add_part(a, out, k, x, y, .below, options);
     };
 
-    add_part := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), below: bool, options: Options) -> Result(Error) {
+    // out = x · y, where `out` may be one of the two: what is read of it is copied before
+    // anything is written there. `x` has no more than DEPTH columns.
+    replace_by_product := proc(a: Allocator, out: Matrix(T), x: Matrix(T), y: Matrix(T), options: Options) -> Result(Error) {
+        return add_part(a, out, 1.0, x, y, .instead, options);
+    };
+
+    add_part := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), what: What, options: Options) -> Result(Error) {
         rows := out.shape[0];
         columns := out.shape[1];
         depth := x.shape[1];
         if rows == 0 or columns == 0 or depth == 0 {
             return .ok;
         }
-        if columns == 1 {
+        if columns == 1 and what != .instead {
             return add_to_vector(out.column(0), k, x, y.column(0), options);
         }
-        if !below and (rows == 1 or math.abs(out.strides[1]) > math.abs(out.strides[0])) {
+        if what != .below and columns > 1 and (rows == 1 or math.abs(out.strides[1]) > math.abs(out.strides[0])) {
             // the kernel writes rows: of a transposed result, (x·y)ᵀ = yᵀ·xᵀ
-            return add_product(a, out.transpose(), k, y.transpose(), x.transpose(), options);
+            return add_part(a, out.transpose(), k, y.transpose(), x.transpose(), what, options);
         }
-        if rows <= SMALL and columns <= SMALL and depth <= SMALL and rows * columns * depth <= SMALL {
+        if what != .instead and rows <= SMALL and columns <= SMALL and depth <= SMALL and rows * columns * depth <= SMALL {
             for i: in 0..rows {
                 for d: in 0..depth { add_scaled(out.row(i), k * x.at([i, d]), y.row(d)) }
             }
@@ -224,7 +230,8 @@ with T: type {
                     .packed_y = strips,
                     .packed_x = buffer[..block_room * rooms],
                     .room = 0 if rooms == 1 else block_room,
-                    .diagonal = left if below else null,
+                    .diagonal = left if what == .below else null,
+                    .instead = what == .instead,
                 };
                 if pool? => on: {
                     many := parts(n, wide);
@@ -240,6 +247,10 @@ with T: type {
         return .ok;
     };
 }
+
+// What becomes of the items of the result: the product is added to all of them, or to those
+// on and below the diagonal, or takes their place.
+What := union { all:, below:, instead: };
 
 // One round of `add_product`: a part of `x` no deeper than DEPTH, times one of
 // `y` no wider than COLUMNS.
@@ -260,6 +271,8 @@ Work := proc(T: type) -> type {
         // to make only what is on and below the diagonal: the row that has its
         // item of the diagonal in column 0
         diagonal: ?usize,
+        // whether the product takes the place of what is in `out`
+        instead: bool,
     };
 };
 
@@ -300,6 +313,16 @@ with T: type {
             }
             packed := work.packed_x[block * work.room..];
             for tile: in 0..parts(count, high) { pack(packed[tile * high * depth..][0..high * depth], work.x, top + tile * high, high) }
+            if work.instead {
+                for i: in top..top + count {
+                    row := work.out.data + isize.from(i) * step[0];
+                    if step[1] == 1 {
+                        for item: in row[0..columns] { item* = 0.0 }
+                    } else {
+                        for c: in 0..columns { (row + isize.from(c) * step[1])[0]* = 0.0 }
+                    }
+                }
+            }
             j: usize = 0;
             while j < end {
                 wide := width(work.kernel, columns - j);

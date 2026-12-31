@@ -32,6 +32,8 @@ main := proc() -> Result(sci.Error) {
 
     slanted := try Matrix(f64).from_rows(a, [[1.0, 2.0], [3.0, 4.0]]&);
     say("symmetric eigenvalues, it isn't"&, slanted.eigenvalues_symmetric(a));
+    println(f"{"eigenvalues of (1 2, 3 4)"&#<34}{(try slanted.eigenvalues(a))&.fmt()}");
+    println(f"{"eigenvalues of (0 -1, 1 0)"&#<34}{(try (try Matrix(f64).from_rows(a, [[0.0, -1.0], [1.0, 0.0]]&)).eigenvalues(a))&.fmt()}");
     slanted.set([0, 1], f64.nan);
     say("the same with a NaN above"&, slanted.eigenvalues_symmetric(a));
 

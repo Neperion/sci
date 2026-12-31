@@ -1,0 +1,37 @@
+// How a population of owls grows: the eigenvalues of a matrix that isn't symmetric are
+// the ways in which it changes from year to year, some of them complex: waves.
+//
+//   nox run examples/population.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+Matrix := sci.Matrix;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+
+    // How many young, how many of one year and how many older ones there are next year, by
+    // those of this year: an older one has 1.6 young; of 10 young 3 live on, of 10
+    // of one year 7, of 100 older ones 85.
+    m := try Matrix(f64).from_rows(a, [[0.0, 0.4, 1.6], [0.3, 0.0, 0.0], [0.0, 0.7, 0.85]]&);
+    defer m mut&.drop(a);
+    e := try m.eigen(a);
+    defer e mut&.drop(a);
+
+    // they are sorted by their real parts: the last one is the growth in the long run
+    growth := e.values.at([2]);
+    println(f"each year {growth.re#.3} times as many");
+
+    // and its vector the shares of the ages by then
+    ages := e.vectors.column(2).real();
+    shares := try ages.scale(a, 1.0 / ages.sum());
+    defer shares mut&.drop(a);
+    println(f"shares of the ages: {shares&.fmt()}");
+
+    // the others die away, in waves when they are complex
+    for z: in e.values.part(0, 0, 2).run()? {
+        if z*.im > 0.0 { println(f"a wave of {2.0 * math.pi / z*.angle()#.1} years, {z*.abs()#.2} times as high each year") }
+    }
+    return .ok;
+};

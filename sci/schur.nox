@@ -1,0 +1,620 @@
+// The Schur form of a matrix of any size that has one row of numbers below its diagonal:
+// Q · that · Qᵀ is the matrix, with nothing below the diagonal but pairs of numbers that
+// belong to two complex eigenvalues. (Used inside sci only.)
+//
+// Two ideas make it a matter of products of matrices (Braman, Byers and Mathias 2002),
+// as in LAPACK:
+//
+// - Many chases follow each other closely (`sweep`). What a train of them does to a
+//   square around the diagonal is written down as one matrix, by which the
+//   rest is multiplied.
+// - A square at the end is brought to its Schur form on the side, which shows whether some
+//   of its eigenvalues are already right (`loosen`): that finds several long
+//   before the numbers below the diagonal are nothing. The others are what the next
+//   chases are started with.
+
+export { Step, look_on, move_on, to_schur }
+
+std := import("std.nox");
+array := import("array.nox");
+chase := import("chase.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+reflections := import("reflections.nox");
+runs := import("runs.nox");
+sums := import("sums.nox");
+builtin := import("builtin");
+cpu := std.cpu;
+math := std.math;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+row_of := array.row_of;
+Result := std.Result;
+Vec := builtin.Vec;
+Error := errors.Error;
+Options := multiply.Options;
+Shifts := chase.Shifts;
+Square := chase.Square;
+epsilon := import("condition.nox").epsilon;
+
+// Up to so many rows are done directly.
+FEW := 80;
+
+// How many chases follow each other in one train, and the rows and columns of the square
+// that its turns are written down for: larger ones spend their time inside of it.
+TRAIN := 16;
+SQUARE := 112;
+
+// How many numbers the sweeps are started with after each look at the end, for so many
+// rows: two for each chase.
+shifts_for := proc(n: usize) -> usize {
+    return 16 if n < 200 else 32 if n < 600 else 64 if n < 3000 else 128;
+};
+
+Work := proc(T: type) -> type {
+    return struct {
+        a: Allocator,
+        options: Options,
+        h: Matrix(T),
+        // one row for each of Q's columns, or nothing
+        q: Matrix(T),
+        whole: bool,
+        // what a square around the diagonal was multiplied by, a row for each column
+        turns: Matrix(T),
+        // the square at the end
+        side: Matrix(T),
+        // (for a reflection, and for sums)
+        room: *mut []T,
+    };
+};
+
+with T: type {
+    // Makes `h` its own Schur form, between the rows `low` and `high`: outside of them it
+    // is one already. The turns are done to the rows of `q`, if there are any. Without
+    // `whole`, only the eigenvalues are right afterwards, on the diagonal and beside it.
+    to_schur := proc(a: Allocator, h: Matrix(T), q: Matrix(T), low: usize, high: usize, whole: bool, options: Options) -> Result(Error) {
+        n := h.shape[0];
+        if high <= low + 1 {
+            return .ok;
+        }
+        if n <= FEW {
+            wide := q.shape[1];
+            // (with the rows and columns outside of low..high, which are turned too)
+            return chase.small(Square(T).of(h), n, Square(T).of(q), wide, whole);
+        }
+        size := math.max(SQUARE, 2 * shifts_for(high - low));
+        turns := try Matrix(T).new(a, [size, size]);
+        defer turns mut&.drop(a);
+        side := try Matrix(T).new(a, [size, size]);
+        defer side mut&.drop(a);
+        room := try a.alloc(T, 2 * size);
+        defer a.free(room);
+        w := Work(T){ .a = a, .options = options, .h = h, .q = q, .whole = whole, .turns = turns, .side = side, .room = room };
+        shifts := try a.alloc(Shifts(T), size);
+        defer a.free(shifts);
+        square := Square(T).of(h);
+        least := chase.least_of(T, n);
+        bar := least;                            // what is nothing whatever is around it
+        end := high;
+        rounds: usize = 0;                       // since something came loose
+        while end > low {
+            first := end - 1;
+            while first > low and !chase.is_nothing(square, first, end, bar) { first -= 1 }
+            if first > 0 { h.set([first, first - 1], 0.0) }
+            left := end - first;
+            if left <= FEW {
+                try finish(w, first, end);
+                end = first;
+                (rounds, bar) = (0, least);
+                continue;
+            }
+            rounds += 1;
+            if rounds > 60 {
+                return .no_convergence;
+            }
+            if rounds == 30 or rounds == 45 {
+                // (as in `chase.small`)
+                bar = math.max(least, chase.largest(square, first, end) * epsilon(T) * (1.0 if rounds == 30 else 16.0));
+            }
+            chases := math.min(shifts_for(left), left / 3) / 2;
+            wide := math.min(3 * chases, left / 3);
+            (loose:, found:) = try loosen(w, first, end, wide, shifts);
+            end -= loose;
+            if loose > 0 { (rounds, bar) = (0, least) }
+            // (a few that came loose are a reason to look again at once)
+            if 100 * loose > 14 * wide or end - first <= FEW {
+                continue;
+            }
+            some := shifts[..found];
+            if rounds % 6 == 5 or found == 0 {
+                // nowhere: others, from the numbers beside the diagonal
+                found = 0;
+                i := end - 1;
+                while found < chases and i >= first + 2 {
+                    beside := math.abs(h.at([i, i - 1])) + math.abs(h.at([i - 1, i - 2]));
+                    shifts[found]* = chase.shifts_of(0.75 * beside + h.at([i, i]), -0.4375 * beside, beside, 0.75 * beside + h.at([i, i]));
+                    found += 1;
+                    i -= 2;
+                }
+                some = shifts[..found];
+            } else if found > chases {
+                // the smaller ones, which are nearer to the end
+                std.sort.sort_by(some, proc(p:, q:) -> { return size_of(p) > size_of(q) });
+                some = some[found - chases..];
+            }
+            for at: in 0..some.len by TRAIN { try sweep(w, first, end, some[at..math.min(at + TRAIN, some.len)]) }
+        }
+        return .ok;
+    };
+
+    size_of := proc(x: Shifts(T)) -> T {
+        return math.max(math.abs(x.real[0]) + math.abs(x.imaginary[0]), math.abs(x.real[1]) + math.abs(x.imaginary[1]));
+    };
+
+    // The rows and columns from..to by themselves, and what that does to the rest.
+    finish := proc(w: Work(T), from: usize, to: usize) -> Result(Error) {
+        n := to - from;
+        here := w.h.slice([.{ .from = from, .to = to }, .{ .from = from, .to = to }]);
+        if !w.whole and w.q.shape[1] == 0 {
+            return chase.small(Square(T).of(here), n, Square(T).of(w.q), 0, false);
+        }
+        turns := begin(w, n);
+        try chase.small(Square(T).of(here), n, Square(T).of(turns), n, true);
+        return rest(w, 0, from, to, w.h.shape[0], turns);
+    };
+
+    // The square that turns are written down in, with nothing done yet.
+    begin := proc(w: Work(T), n: usize) -> Matrix(T) {
+        turns := w.turns.slice([.{ .to = n }, .{ .to = n }]);
+        for i: in 0..n {
+            row := row_of(turns, i);
+            for x: in row { x* = 0.0 }
+            row[i]* = 1.0;
+        }
+        return turns;
+    };
+
+    // Does what was done to the square from..to (the rows of `turns`) to what is right
+    // of it up to column `right`, to what is above it from row `top` on, and to `q`.
+    rest := proc(w: Work(T), top: usize, from: usize, to: usize, right: usize, turns: Matrix(T)) -> Result(Error) {
+        if right > to { try turn_wide(w, w.h.slice([.{ .from = from, .to = to }, .{ .from = to, .to = right }]), turns) }
+        if from > top { try turn_wide(w, w.h.slice([.{ .from = top, .to = from }, .{ .from = from, .to = to }]).transpose(), turns) }
+        if w.q.shape[1] > 0 { try turn_wide(w, w.q.part(0, from, to), turns) }
+        return .ok;
+    };
+
+    // x = turns · x
+    turn_wide := proc(w: Work(T), x: Matrix(T), turns: Matrix(T)) -> Result(Error) {
+        return multiply.replace_by_product(w.a, x, turns, x, w.options);
+    };
+
+    // Looks which eigenvalues of the last `wide` rows are right already. Those come loose:
+    // the answer is how many, and how many `shifts` there are now for the next
+    // chases, from the others.
+    loosen := proc(w: Work(T), first: usize, end: usize, wide: usize, shifts: *mut []Shifts(T)) -> Result(Error, (usize, usize)) {
+        from := end - wide;
+        here := w.h.slice([.{ .from = from, .to = end }, .{ .from = from, .to = end }]);
+        side := w.side.slice([.{ .to = wide }, .{ .to = wide }]);
+        for i: in 0..wide { row_of(side, i)[..] = row_of(here, i) }
+        turns := begin(w, wide);
+        (s:, u:) = (Square(T).of(side), Square(T).of(turns));
+        try chase.small(s, wide, u, wide, true);
+        joint := w.h.at([from, from - 1]);
+        least := chase.least_of(T, w.h.shape[0]);
+
+        left: usize = 0;
+        switch cpu.best() {
+            .common => on: do { left = look_on(on, s, u, wide, joint, least) }
+            .avx2 => on: do { left = look_on(on, s, u, wide, joint, least) }
+            .avx512 => on: do { left = look_on(on, s, u, wide, joint, least) }
+        }
+
+        // the eigenvalues that are left
+        found: usize = 0;
+        single: ?T = null;
+        i: usize = 0;
+        while i < left {
+            if i + 1 < left and s.at(i + 1, i)* != 0.0 {
+                part := math.sqrt(math.abs(s.at(i + 1, i)*)) * math.sqrt(math.abs(s.at(i, i + 1)*));
+                shifts[found]* = .{ .real = [s.at(i, i)*, s.at(i, i)*], .imaginary = [part, -part] };
+                found += 1;
+                i += 2;
+                continue;
+            }
+            if single? => other: {
+                shifts[found]* = .{ .real = [other, s.at(i, i)*], .imaginary = [0.0, 0.0] };
+                found += 1;
+                single = null;
+            } else {
+                single = s.at(i, i)*;
+            }
+            i += 1;
+        }
+        if found == 0 and single != null {
+            shifts[0]* = .{ .real = [single?, single?], .imaginary = [0.0, 0.0] };
+            found = 1;
+        }
+        if left == wide {
+            return (0, found);
+        }
+
+        // Back to one row below the diagonal: the number that joins became a column.
+        if left > 0 {
+            column := w.room[..left];
+            for x: in column, k: in 0.. { x* = u.at(k, 0)* }
+            if left > 1 {
+                t := reflections.reflection(column[0], column[1..]);
+                joint *= column[0]*;
+                column[0]* = 1.0;
+                reflect_all(s, u, 0, left, wide, column, t, w.room[left..]);
+                for k: in 0..left - 2 {
+                    part := column[..left - k - 1];
+                    for x: in part, j: in 0.. { x* = s.at(k + 1 + j, k)* }
+                    t := reflections.reflection(part[0], part[1..]);
+                    length := part[0]*;
+                    part[0]* = 1.0;
+                    reflect_all(s, u, k + 1, left, wide, part, t, w.room[left..]);
+                    s.at(k + 1, k)* = length;
+                    for j: in k + 2..left { s.at(j, k)* = 0.0 }
+                }
+            } else {
+                joint *= column[0]*;
+            }
+        } else {
+            joint = 0.0;
+        }
+        w.h.set([from, from - 1], joint);
+        for i: in 0..wide { row_of(here, i)[..] = row_of(side, i) }
+        try rest(w, 0 if w.whole else first, from, end, w.h.shape[0] if w.whole else end, turns);
+        return (wide - left, found);
+    };
+
+    // The reflection I − t·v·vᵀ from row and column `from` on, on both sides of the
+    // first rows and columns of `s` (`left` of them turn, `wide` are there), and for the
+    // rows of `u`.
+    reflect_all := proc(s: Square(T), u: Square(T), from: usize, left: usize, wide: usize, v: *[]T, t: T, room: *mut []T) {
+        if t == 0.0 {
+            return;
+        }
+        for m: in [s, u] {
+            sums_ := room[..wide];
+            for x: in sums_ { x* = 0.0 }
+            for x: in v, i: in 0.. { runs.add_scaled_run(sums_, x*, m.row(from + i, 0, wide)) }
+            for x: in v, i: in 0.. { runs.add_scaled_run(m.row(from + i, 0, wide), -t * x*, sums_) }
+        }
+        for i: in 0..left {
+            row := s.row(i, from, left);
+            runs.add_scaled_run(row, -t * sums.dot_run(row.ptr, 1, v.ptr, 1, v.len), v);
+        }
+    };
+
+    // Solves up to four equations, the right side in the last of `wide` columns. What
+    // would be divided by less than `least` is divided by that.
+    solve_few := proc(e: *mut []T, n: usize, wide: usize, least: T) -> [4]T {
+        places: [4]usize = [0, 1, 2, 3];
+        for k: in 0..n {
+            // (the largest number that is left)
+            (row: usize, column: usize, best: T) = (k, k, -1.0);
+            for i: in k..n {
+                for j: in k..n {
+                    if math.abs(e[i * wide + j]*) > best { (row, column, best) = (i, j, math.abs(e[i * wide + j]*)) }
+                }
+            }
+            for j: in 0..wide { (e[k * wide + j]*, e[row * wide + j]*) = (e[row * wide + j]*, e[k * wide + j]*) }
+            for i: in 0..n { (e[i * wide + k]*, e[i * wide + column]*) = (e[i * wide + column]*, e[i * wide + k]*) }
+            (places[k], places[column]) = (places[column], places[k]);
+            if best < least { e[k * wide + k]* = least if least > 0.0 else 1.0 }
+            for i: in k + 1..n {
+                share := e[i * wide + k]* / e[k * wide + k]*;
+                for j: in k..wide { e[i * wide + j]* -= share * e[k * wide + j]* }
+            }
+        }
+        x: [4]T = [0].repeat(4);
+        for k: in 0..n by -1 {
+            sum := e[k * wide + wide - 1]*;
+            for j: in k + 1..n { sum -= e[k * wide + j]* * x[places[j]] }
+            x[places[k]] = sum / e[k * wide + k]*;
+        }
+        return x;
+    };
+
+    // One chase for each of `shifts` through the rows first..end, closely behind each other,
+    // from one square to the next.
+    sweep := proc(w: Work(T), first: usize, end: usize, shifts: *[]Shifts(T)) -> Result(Error) {
+        count := shifts.len;
+        train := 3 * count;                      // the rows it takes
+        if train + 4 > end - first {
+            return sweep(w, first, end, shifts[count - (end - first - 4) / 3..]);
+        }
+        // The column of the first of them, and of the last: each is three rows of numbers
+        // below it. (One less than the first row: not begun yet.)
+        ahead := first;
+        begun := false;
+        while true {
+            top := math.max(first, ahead - (train - 3)) if begun else first;
+            if begun { top = ahead - (train - 3) + 1 }
+            to := math.min(top + SQUARE, end);
+            turns := begin(w, to - top);
+            goal := to - 4 if to < end else end;
+            step := Step(T){
+                .h = Square(T).of(w.h),
+                .turns = Square(T).of(turns),
+                .shifts = shifts,
+                .first = first,
+                .end = end,
+                .top = top,
+                .to = to,
+                .ahead = ahead,
+                .goal = goal,
+                .begun = begun,
+            };
+            switch cpu.best() {
+                .common => on: do { move_on(on, step) }
+                .avx2 => on: do { move_on(on, step) }
+                .avx512 => on: do { move_on(on, step) }
+            }
+            try rest(w, 0 if w.whole else first, top, to, w.h.shape[0] if w.whole else end, turns);
+            if to == end {
+                return .ok;
+            }
+            ahead = goal;
+            begun = true;
+        }
+        return .ok;
+    };
+}
+
+// A train of chases on its way from one place to another.
+Step := proc(T: type) -> type {
+    return struct {
+        h: Square(T),
+        turns: Square(T),
+        shifts: *[]Shifts(T),
+        // what is being worked on, and the square that this step looks at
+        first: usize,
+        end: usize,
+        top: usize,
+        to: usize,
+        // the column of the first one, now and afterwards; `end`: out of the matrix
+        ahead: usize,
+        goal: usize,
+        begun: bool,
+    };
+};
+
+with T: type, level: compl cpu.Level {
+    // Leaves the eigenvalues that are right already at the end of `s`, `wide` rows of which
+    // `joint` joins the first to what is before them, and the others at the beginning: the
+    // answer is how many rows those have.
+    look_on := proc(on: cpu.On(level), s: Square(T), u: Square(T), wide: usize, joint: T, least: T) -> usize {
+        // From the end on: an eigenvalue whose vector has next to nothing in the first of
+        // these rows doesn't feel the number that joins them to the others.
+        left := wide;
+        kept: usize = 0;                         // at the beginning, looked at already
+        while kept < left {
+            pair := left >= 2 and s.at(left - 1, left - 2)* != 0.0;
+            size := math.abs(s.at(left - 1, left - 1)*);
+            feels := math.abs(joint * u.at(left - 1, 0)*);
+            if pair {
+                size += math.sqrt(math.abs(s.at(left - 1, left - 2)*)) * math.sqrt(math.abs(s.at(left - 2, left - 1)*));
+                feels = math.max(feels, math.abs(joint * u.at(left - 2, 0)*));
+            }
+            if size == 0.0 { size = math.abs(joint) }
+            wide_one: usize = 2 if pair else 1;
+            if feels <= math.max(least, epsilon(T) * size) {
+                left -= wide_one;
+                continue;
+            }
+            // (to the beginning with it, past those that weren't looked at)
+            at := left - wide_one;
+            failed := false;
+            while at > kept {
+                before: usize = 2 if at >= kept + 2 and s.at(at - 1, at - 2)* != 0.0 else 1;
+                if !exchange(on, s, wide, u, wide, at - before, before, wide_one) {
+                    failed = true;
+                    break;
+                }
+                at -= before;
+            }
+            if failed {
+                break;
+            }
+            kept += wide_one;
+        }
+        return left;
+    };
+
+    // Exchanges two neighbours on the diagonal of a Schur form, of `first` and `second`
+    // rows (1 or 2), of which the first begins at `at`. False, with nothing changed,
+    // when they are too much alike to be told apart (Bai and Demmel 1993).
+    exchange := proc(on: cpu.On(level), s: Square(T), n: usize, u: Square(T), wide: usize, at: usize, first: usize, second: usize) -> bool {
+        if first == 1 and second == 1 {
+            (p:, q:) = (s.at(at, at)*, s.at(at + 1, at + 1)*);
+            (x:, y:) = (s.at(at, at + 1)*, q - p);
+            size := math.hypot(x, y);
+            if size == 0.0 {
+                return true;
+            }
+            (c:, d:) = (x / size, y / size);
+            chase.turn_two_rows(s, at, at + 2, n, c, d);
+            chase.turn_columns(s, at, 0, at, c, d);
+            s.at(at, at)* = q;
+            s.at(at + 1, at + 1)* = p;
+            chase.turn_two_rows(u, at, 0, wide, c, d);
+            return true;
+        }
+        // With X that solves A·X − X·B = −C, the columns of (X, I) are what `second`'s
+        // eigenvalues belong to in [A C; 0 B]: they come first.
+        N := 4;
+        all := first + second;
+        d: [N * N]T = [0].repeat(N * N);
+        largest: T = 0.0;
+        for i: in 0..all {
+            for j: in 0..all {
+                d[i * N + j] = s.at(at + i, at + j)*;
+                largest = math.max(largest, math.abs(d[i * N + j]));
+            }
+        }
+        // the equations for X, one for each of its items
+        e: [N * (N + 1)]T = [0].repeat(N * (N + 1));
+        M := N + 1;
+        for i: in 0..first {
+            for j: in 0..second {
+                row := (i * second + j) * M;
+                for k: in 0..first { e[row + k * second + j] += d[i * N + k] }
+                for k: in 0..second { e[row + i * second + k] -= d[(first + k) * N + first + j] }
+                e[row + N] = -d[i * N + first + j];
+            }
+        }
+        x := solve_few(e mut&[..], first * second, M, epsilon(T) * largest);
+        // reflections that make (X, I) one above zeros, done to everything
+        c: [N * 2]T = [0].repeat(N * 2);
+        for j: in 0..second {
+            for i: in 0..first { c[i * 2 + j] = x[i * second + j] }
+            c[(first + j) * 2 + j] = 1.0;
+        }
+        q: [N * N]T = [0].repeat(N * N);          // the rows are the new columns
+        for i: in 0..all { q[i * N + i] = 1.0 }
+        for j: in 0..second {
+            v: [N]T = [0].repeat(N);
+            for i: in j..all { v[i] = c[i * 2 + j] }
+            t := reflections.reflection(v mut&[j], v mut&[j + 1..all]);
+            v[j] = 1.0;
+            for k: in 0..second {
+                sum: T = 0.0;
+                for i: in j..all { sum += v[i] * c[i * 2 + k] }
+                for i: in j..all { c[i * 2 + k] -= t * sum * v[i] }
+            }
+            for k: in 0..all {
+                sum: T = 0.0;
+                for i: in j..all { sum += v[i] * q[i * N + k] }
+                for i: in j..all { q[i * N + k] -= t * sum * v[i] }
+            }
+        }
+        // tried on the block itself first
+        made: [N * N]T = [0].repeat(N * N);
+        for i: in 0..all {
+            for j: in 0..all {
+                sum: T = 0.0;
+                for k: in 0..all {
+                    along: T = 0.0;
+                    for p: in 0..all { along += d[k * N + p] * q[j * N + p] }
+                    sum += q[i * N + k] * along;
+                }
+                made[i * N + j] = sum;
+            }
+        }
+        for i: in second..all {
+            for j: in 0..second {
+                if math.abs(made[i * N + j]) > 20.0 * epsilon(T) * largest {
+                    return false;
+                }
+            }
+        }
+        turn_few(on, s, at, all, at + all, n, q&);
+        turn_few(on, u, at, all, 0, wide, q&);
+        // (the columns of q, each times one number of the row)
+        F := Vec(4, T);
+        t: [N * N]T = [0].repeat(N * N);
+        for i: in 0..N {
+            for j: in 0..N { t[i * N + j] = q[j * N + i] }
+        }
+        (t0:, t1:, t2:, t3:) = (F.from(t&[0..4]), F.from(t&[4..8]), F.from(t&[8..12]), F.from(t&[12..16]));
+        for i: in 0..at {
+            row := s.row(i, at, at + all);
+            made := t0 * row[0]* + t1 * row[1]* + t2 * row[2]*;
+            if all == 4 { made += t3 * row[3]* }
+            new := ([N]T).from(made);
+            for y: in row, j: in 0.. { y* = new[j] }
+        }
+        for i: in 0..all {
+            for j: in 0..all { s.at(at + i, at + j)* = 0.0 if i >= second and j < second else made[i * N + j] }
+        }
+        if second == 2 { settle(on, s, n, u, wide, at) }
+        if first == 2 { settle(on, s, n, u, wide, at + second) }
+        return true;
+    };
+
+    // Makes a block of two the way the Schur form has it.
+    settle := proc(_on: cpu.On(level), s: Square(T), n: usize, u: Square(T), wide: usize, at: usize) {
+        made := chase.standard(s.at(at, at)*, s.at(at, at + 1)*, s.at(at + 1, at)*, s.at(at + 1, at + 1)*);
+        s.at(at, at)* = made.a;
+        s.at(at, at + 1)* = made.b;
+        s.at(at + 1, at)* = made.c;
+        s.at(at + 1, at + 1)* = made.d;
+        chase.turn_two_rows(s, at, at + 2, n, made.cosine, made.sine);
+        chase.turn_columns(s, at, 0, at, made.cosine, made.sine);
+        chase.turn_two_rows(u, at, 0, wide, made.cosine, made.sine);
+    };
+
+    // `count` rows from `at` on become `q` times what they were.
+    turn_few := proc(_on: cpu.On(level), s: Square(T), at: usize, count: usize, from: usize, to: usize, q: *[]T) {
+        L := 64 / T.size;
+        V := Vec(L, T);
+        nothing := s.row(at, from, to);
+        (x0:, x1:, x2:, x3:) = (nothing, s.row(at + 1, from, to), s.row(at + 2, from, to), s.row(at + 3, from, to) if count == 4 else nothing);
+        j: usize = 0;
+        while j + L <= nothing.len {
+            (y0:, y1:, y2:) = (V.from(x0[j..j + L]), V.from(x1[j..j + L]), V.from(x2[j..j + L]));
+            if count == 4 {
+                y3 := V.from(x3[j..j + L]);
+                (y0 * q[0]* + y1 * q[1]* + y2 * q[2]* + y3 * q[3]*).store(x0[j..j + L]);
+                (y0 * q[4]* + y1 * q[5]* + y2 * q[6]* + y3 * q[7]*).store(x1[j..j + L]);
+                (y0 * q[8]* + y1 * q[9]* + y2 * q[10]* + y3 * q[11]*).store(x2[j..j + L]);
+                (y0 * q[12]* + y1 * q[13]* + y2 * q[14]* + y3 * q[15]*).store(x3[j..j + L]);
+            } else {
+                (y0 * q[0]* + y1 * q[1]* + y2 * q[2]*).store(x0[j..j + L]);
+                (y0 * q[4]* + y1 * q[5]* + y2 * q[6]*).store(x1[j..j + L]);
+                (y0 * q[8]* + y1 * q[9]* + y2 * q[10]*).store(x2[j..j + L]);
+            }
+            j += L;
+        }
+        for i: in from + j..to {
+            old: [4]T = [0].repeat(4);
+            for k: in 0..count { old[k] = s.at(at + k, i)* }
+            for p: in 0..count {
+                sum: T = 0.0;
+                for k: in 0..count { sum += q[p * 4 + k]* * old[k] }
+                s.at(at + p, i)* = sum;
+            }
+        }
+    };
+
+    move_on := proc(_on: cpu.On(level), w: Step(T)) {
+        (h:, turns:, end:) = (w.h, w.turns, w.end);
+        for shift: in w.shifts, i: usize in 0.. {
+            // from its column on, or from nothing: the first reflection begins it
+            column := w.ahead - 3 * i if w.begun else w.first;
+            stop := end - 1 if w.goal == end else w.goal - 3 * i;
+            fresh := !w.begun;
+            while column < stop {
+                // the rows of this reflection
+                k := column if fresh else column + 1;
+                if k + 1 >= end { break }
+                count := math.min(3, end - k);
+                (x: T, y: T, z: T) = (0.0, 0.0, 0.0);
+                if fresh {
+                    (x, y, z) = chase.first_column(h, k, shift*);
+                } else {
+                    x = h.at(k, column)*;
+                    y = h.at(k + 1, column)*;
+                    if count == 3 { z = h.at(k + 2, column)* }
+                }
+                (length:, t:, second:, third:) = chase.reflect(x, y, z);
+                if !fresh {
+                    h.at(k, column)* = length;
+                    h.at(k + 1, column)* = 0.0;
+                    if count == 3 { h.at(k + 2, column)* = 0.0 }
+                    column += 1;
+                }
+                fresh = false;
+                if t == 0.0 { continue }
+                chase.reflect_rows(h, k, count, k, w.to, t, second, third);
+                chase.reflect_columns(h, k, count, w.top, math.min(k + 4, w.to), t, second, third);
+                // (a row of `turns` has nothing beyond the rows it was mixed with, two more by
+                // each chase)
+                chase.reflect_rows(turns, k - w.top, count, 0, math.min(k + 2 * i + 4, w.to) - w.top, t, second, third);
+            }
+        }
+    };
+}

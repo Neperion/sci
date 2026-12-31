@@ -12,6 +12,8 @@ hilbert = [1 / (i + j - 1) for i in 1:15, j in 1:15]
 say(() -> hilbert \ (hilbert * ones(15)), "solve, Hilbert 15 (all 1)")
 slanted = [1.0 2.0; 3.0 4.0]
 say(() -> eigvals(slanted), "symmetric eigenvalues, it isn't")
+say(() -> repr(eigvals(slanted)), "eigenvalues of (1 2, 3 4)")
+say(() -> repr(eigvals([0.0 -1.0; 1.0 0.0])), "eigenvalues of (0 -1, 1 0)")
 slanted[1, 2] = NaN
 say(() -> eigvals(slanted), "the same with a NaN above")
 say(() -> string(size(ones(3) .+ ones(1, 3))), "column + row")

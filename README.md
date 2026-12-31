@@ -70,6 +70,7 @@ with the program above as `program.nox`.
 | solve a system | `m.solve(a, b)`, or `m.lu(a)` to solve several; `m.cholesky(a)` for a symmetric one, twice as fast | [solve](examples/solve.nox) |
 | fit a curve | `m.least_squares(a, b)` | [fit](examples/fit.nox) |
 | find eigenvalues of a symmetric matrix | `m.eigen_symmetric(a)`, or `m.eigenvalues_symmetric(a)` without the vectors | [springs](examples/springs.nox) |
+| find eigenvalues of any other square matrix, which may be complex | `m.eigen(a)`, or `m.eigenvalues(a)` without the vectors | [population](examples/population.nox) |
 | find singular values, the rank, the main directions of data | `m.svd(a)`, `m.singular_values(a)` | [directions](examples/directions.nox) |
 | solve what has no answer or many | `m.svd(a)`, then its `solve` | [directions](examples/directions.nox) |
 | invert, find a determinant | `m.inverse(a)`, `m.determinant(a)` | [solve](examples/solve.nox) |
@@ -106,8 +107,8 @@ Build programs that compute with `-O fast`.
 
 ## What isn't there yet
 
-The eigenvalues of matrices that aren't symmetric come next. There are no systems of
-equations with complex numbers, no sparse matrices and nothing on the graphics card.
+Equations step by step, sparse matrices and what follows from them come next. There
+are no systems of equations with complex numbers, and nothing on the graphics card.
 [The whole list](docs/design.md#what-isnt-there), and what is slower than it
 should be.
 

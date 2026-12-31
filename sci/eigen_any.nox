@@ -1,0 +1,476 @@
+// Eigenvalues and eigenvectors of any square matrix. They are complex numbers, also of a
+// real matrix: one that turns the plane has no vector there that it only stretches.
+//
+//   e := try m.eigen(a);
+//   defer e mut&.drop(a);
+//   e.values.at([0]);                   // the one with the smallest real part
+//   e.vectors.column(0);                // its vector, of length 1
+//
+// `eigen_symmetric` is for matrices that are symmetric: it is five times as fast, and gives
+// real numbers and vectors at right angles.
+//
+// Rows and columns are weighed against each other first, then the matrix is made one with a
+// single row of numbers below its diagonal (`hessenberg.nox`), and that one with
+// next to nothing there (`schur.nox`), whose vectors follow from the last row upwards.
+
+export { Eigen }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+chase := import("chase.nox");
+errors := import("errors.nox");
+hessenberg := import("hessenberg.nox");
+multiply := import("multiply.nox");
+reflections := import("reflections.nox");
+runs := import("runs.nox");
+schur := import("schur.nox");
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Complex := std.math.Complex;
+Matrix := array.Matrix;
+Vector := array.Vector;
+row_of := array.row_of;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+epsilon := import("condition.nox").epsilon;
+
+// The eigenvalues of a square matrix and their vectors: the matrix times
+// `vectors.column(k)` is that column times `values.at([k])`.
+Eigen := proc(T: type) -> type {
+    return struct {
+        // by their real parts, going up, and by their imaginary parts where those are the
+        // same
+        values: Vector(Complex(T)),
+        // In column k the one of `values.at([k])`, of length 1.
+        vectors: Matrix(Complex(T)),
+    };
+};
+
+// Rows of the triangle that are worked on before the ones above are.
+PANEL := 32;
+// Rows of it that the vectors are made of at once.
+DEEP := 128;
+
+with T: type {
+    // Frees both, which are undefined afterwards.
+    Eigen(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.values mut&.drop(a);
+        this*.vectors mut&.drop(a);
+        this* = undefined;
+    };
+
+    require(T == f64 or T == f32, "eigenvalues are for matrices of f32 and f64");
+
+    // The eigenvalues of a square matrix and their vectors. (Any multiple of a vector is one
+    // too: this gives the one of length 1 whose first large item is a real number
+    // above 0.) A matrix may have fewer directions than rows: then some of the
+    // vectors are the same but for rounding.
+    Array(T, 2).eigen := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Eigen(T)) {
+        n := self.shape[0];
+        w := try Balanced(T).new(a, self);
+        defer w mut&.drop(a);
+        v := try Matrix(T).new(a, [n, n]);
+        defer v mut&.drop(a);
+        try hessenberg.to_hessenberg(a, w.m, w.low, w.high, v, w.sizes, options);
+        q := try hessenberg.turns_of(a, v, w.sizes, options);
+        defer q mut&.drop(a);
+        try schur.to_schur(a, w.m, q, w.low, w.high, true, options);
+        // (`v` has done its work: the vectors of the triangle, then those of the matrix)
+        try triangle_vectors(a, w.m, v, options);
+        rows := try Matrix(T).new(a, [n, n]);
+        defer rows mut&.drop(a);
+        rows.fill(0.0);
+        for from: in 0..n by DEEP {
+            to := math.min(from + DEEP, n);
+            // (column k of `v` has nothing below row k, or the one after that)
+            first := from - math.min(from, 1);
+            try multiply.add_product(a, rows.part(0, first, n), 1.0, v.slice([.{ .from = from, .to = to }, .{ .from = first }]).transpose(), q.part(0, from, to), options);
+        }
+
+        values := try Vector(Complex(T)).new(a, [n]);
+        @undo_values defer values mut&.drop(a);
+        order := try in_order(a, w, values.memory);
+        defer a.free(order);
+        out := try Matrix(Complex(T)).new(a, [n, n]);
+        for place: in order, r: in 0.. { write_vector(row_of(out, r), w, rows, place*) }
+        vectors := out.transpose();
+        vectors.memory = out.memory;
+        break @undo_values;
+        return .{ .values = values, .vectors = vectors };
+    };
+
+    // The eigenvalues of a square matrix alone, in the order of `eigen`, in about half the
+    // time.
+    Array(T, 2).eigenvalues := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Vector(Complex(T))) {
+        n := self.shape[0];
+        w := try Balanced(T).new(a, self);
+        defer w mut&.drop(a);
+        v := try Matrix(T).new(a, [n, n]);
+        defer v mut&.drop(a);
+        try hessenberg.to_hessenberg(a, w.m, w.low, w.high, v, w.sizes, options);
+        try schur.to_schur(a, w.m, v.part(1, 0, 0), w.low, w.high, false, options);
+        values := try Vector(Complex(T)).new(a, [n]);
+        @undo defer values mut&.drop(a);
+        order := try in_order(a, w, values.memory);
+        a.free(order);
+        break @undo;
+        return values;
+    };
+
+    // Puts the eigenvalues on the diagonal of the triangle into `values`, going up. The answer
+    // is where each is from: its row, of a pair the first for the one with the
+    // imaginary part above 0, the second for the other.
+    in_order := proc(a: Allocator, w: Balanced(T), values: *mut []Complex(T)) -> Result(Error, *mut []usize) {
+        n := values.len;
+        found := try a.alloc(Found(T), n);
+        defer a.free(found);
+        i: usize = 0;
+        while i < n {
+            x := w.m.at([i, i]) / w.scale;
+            if i + 1 < n and w.m.at([i + 1, i]) != 0.0 {
+                y := math.sqrt(math.abs(w.m.at([i + 1, i]))) * math.sqrt(math.abs(w.m.at([i, i + 1]))) / w.scale;
+                found[i]* = .{ .value = .{ .re = x, .im = y }, .place = i };
+                found[i + 1]* = .{ .value = .{ .re = x, .im = -y }, .place = i + 1 };
+                i += 2;
+            } else {
+                found[i]* = .{ .value = .{ .re = x, .im = 0.0 }, .place = i };
+                i += 1;
+            }
+        }
+        std.sort.sort_by(found, proc(p:, q:) -> bool {
+            if p.value.re != q.value.re { return p.value.re < q.value.re }
+            if p.value.im != q.value.im { return p.value.im < q.value.im }
+            return p.place < q.place;
+        });
+        order := try a.alloc(usize, n);
+        for f: in found, value: in values, place: in order { (value*, place*) = (f*.value, f*.place) }
+        return order;
+    };
+
+    // The vector from row `place` of `rows` (and the row beside it, for a complex one), for
+    // the matrix as it was, of length 1.
+    write_vector := proc(out: *mut []Complex(T), w: Balanced(T), rows: Matrix(T), place: usize) {
+        n := out.len;
+        first := place > 0 and w.m.at([place, place - 1]) != 0.0;
+        second := place + 1 < n and w.m.at([place + 1, place]) != 0.0;
+        re := row_of(rows, place - 1 if first else place);
+        im: ?*mut []T = row_of(rows, place if first else place + 1) if first or second else null;
+        for i: in 0..n {
+            by_ := w.weights[i]*;
+            out[w.places[i]*]* = .{ .re = re[i]* * by_, .im = im?[i]* * by_ if im != null else 0.0 };
+        }
+        // (by the largest number first, whose square may be too much)
+        largest: T = 0.0;
+        for z: in out { largest = math.max(largest, math.max(math.abs(z*.re), math.abs(z*.im))) }
+        if largest == 0.0 {
+            return;
+        }
+        (square: T, most: T) = (0.0, 0.0);
+        for z: in out {
+            z* = .{ .re = z*.re / largest, .im = z*.im / largest };
+            square += z*.abs_squared();
+            most = math.max(most, z*.abs_squared());
+        }
+        size := math.sqrt(square);
+        chosen: usize = 0;
+        // (a limit that items which are equal but for rounding aren't near)
+        while out[chosen]*.abs_squared() < 0.49 * most { chosen += 1 }
+        // turned so that this one is a real number
+        z := out[chosen]*;
+        turn := Complex(T){ .re = z.re / z.abs() / size, .im = -(z.im / z.abs()) / size };
+        length := z.abs() / size;
+        for x: in out { x* = x*.mul(turn) }
+        if first {
+            for x: in out { x*.im = -x*.im }
+        }
+        out[chosen]* = .{ .re = length };
+    };
+
+    // The vectors of a triangle with pairs on its diagonal (the Schur form `t`), in the
+    // columns of `x`: of a pair the real part in the first and the imaginary part in
+    // the second, for the eigenvalue whose imaginary part is above 0.
+    triangle_vectors := proc(a: Allocator, t: Matrix(T), x: Matrix(T), options: Options) -> Result(Error) {
+        n := t.shape[0];
+        x.fill(0.0);
+        largest := t.max_abs();
+        if largest == 0.0 { largest = 1.0 }
+        least := epsilon(T) * largest * (1e-50 if T == f64 else 1e-10);
+        to := n;
+        while to > 0 {
+            from := to - math.min(PANEL, to);
+            if from > 0 and t.at([from, from - 1]) != 0.0 { from -= 1 }
+            if to < n {
+                // what the rows below do to these
+                try multiply.add_product(a, x.slice([.{ .from = from, .to = to }, .{ .from = to }]), -1.0, t.slice([.{ .from = from, .to = to }, .{ .from = to }]), x.slice([.{ .from = to }, .{ .from = to }]), options);
+            }
+            i := to;
+            while i > from {
+                wide: usize = 2 if i > 1 and t.at([i - 1, i - 2]) != 0.0 else 1;
+                i -= wide;
+                for k: in i..i + wide {
+                    for j: in i + wide..to { runs.add_scaled_run(row_of(x, k)[i + wide..], -t.at([k, j]), row_of(x, j)[i + wide..]) }
+                }
+                if wide == 1 {
+                    x.set([i, i], 1.0);
+                } else {
+                    // of [p q; r p]: (1, i·√(−r/q)), whichever way round doesn't grow
+                    (q:, r:) = (t.at([i, i + 1]), t.at([i + 1, i]));
+                    y := math.sqrt(math.abs(q)) * math.sqrt(math.abs(r));
+                    if math.abs(q) >= math.abs(r) {
+                        x.set([i, i], 1.0);
+                        x.set([i + 1, i + 1], y / q);
+                    } else {
+                        x.set([i, i], -(y / r));
+                        x.set([i + 1, i + 1], 1.0);
+                    }
+                }
+                k := i + wide;
+                while k < n {
+                    if k + 1 < n and t.at([k + 1, k]) != 0.0 {
+                        y := math.sqrt(math.abs(t.at([k, k + 1]))) * math.sqrt(math.abs(t.at([k + 1, k])));
+                        solve_at(t, x, i, wide, k, .{ .re = t.at([k, k]), .im = y }, least, from);
+                        k += 2;
+                    } else {
+                        solve_at(t, x, i, wide, k, .{ .re = t.at([k, k]), .im = 0.0 }, least, from);
+                        k += 1;
+                    }
+                }
+            }
+            to = from;
+        }
+        return .ok;
+    };
+
+    // The items of column k of `x` in row `i`, or in two rows, from what is there: the right
+    // side for the block on the diagonal of `t`, less `value`.
+    solve_at := proc.inline(t: Matrix(T), x: Matrix(T), i: usize, wide: usize, k: usize, value: Complex(T), least: T, from: usize) {
+        here := t.at([i, i]);
+        close := math.max(least, epsilon(T) * math.max(math.abs(here), math.abs(value.re) + math.abs(value.im)));
+        size: T = 0.0;
+        if wide == 1 {
+            row := row_of(x, i);
+            if value.im == 0.0 {
+                by_ := here - value.re;
+                if math.abs(by_) < close { by_ = close }
+                row[k]* /= by_;
+                size = math.abs(row[k]*);
+            } else {
+                made := Complex(T){ .re = row[k]*, .im = row[k + 1]* }.div(away(here - value.re, -value.im, close));
+                (row[k]*, row[k + 1]*) = (made.re, made.im);
+                size = math.max(math.abs(made.re), math.abs(made.im));
+            }
+        } else {
+            // [p − value, q; r, p − value], by elimination from the larger one below the other
+            (one:, two:) = (row_of(x, i), row_of(x, i + 1));
+            (q:, r:) = (t.at([i, i + 1]), t.at([i + 1, i]));
+            apart := Complex(T){ .re = here - value.re, .im = -value.im };
+            complex := value.im != 0.0;
+            f := Complex(T){ .re = one[k]*, .im = one[k + 1]* if complex else 0.0 };
+            g := Complex(T){ .re = two[k]*, .im = two[k + 1]* if complex else 0.0 };
+            (u: Complex(T), v: Complex(T)) = (f, g);
+            if math.abs(apart.re) + math.abs(apart.im) >= math.abs(r) {
+                share := Complex(T){ .re = r }.div(apart);
+                left := apart.sub(share.scale(q));
+                v = g.sub(share.mul(f)).div(away(left.re, left.im, close));
+                u = f.sub(v.scale(q)).div(apart);
+            } else {
+                share := apart.scale(1.0 / r);
+                left := Complex(T){ .re = q }.sub(share.mul(apart));
+                v = f.sub(share.mul(g)).div(away(left.re, left.im, close));
+                u = g.sub(apart.mul(v)).scale(1.0 / r);
+            }
+            (one[k]*, two[k]*) = (u.re, v.re);
+            if complex { (one[k + 1]*, two[k + 1]*) = (u.im, v.im) }
+            size = math.max(math.max(math.abs(u.re), math.abs(u.im)), math.max(math.abs(v.re), math.abs(v.im)));
+        }
+        if size > (1e100 if T == f64 else 1e10) {
+            // (it may become more than there are numbers for: smaller altogether)
+            for j: in from..x.shape[0] {
+                row := row_of(x, j);
+                row[k]* /= size;
+                if value.im != 0.0 { row[k + 1]* /= size }
+            }
+        }
+    };
+
+    // The number, or one as large as `close` if it is smaller.
+    away := proc.inline(re: T, im: T, close: T) -> Complex(T) {
+        if math.abs(re) + math.abs(im) < close {
+            return .{ .re = close, .im = 0.0 };
+        }
+        return .{ .re = re, .im = im };
+    };
+}
+
+Found := proc(T: type) -> type {
+    return struct { value: Complex(T), place: usize };
+};
+
+// A matrix whose rows and columns were exchanged and weighed so that those that belong
+// together are about as large as each other: rounding does less harm then.
+Balanced := proc(T: type) -> type {
+    return struct {
+        m: Matrix(T),
+        // all of it was multiplied by this
+        scale: T,
+        // outside of these rows and columns it is a triangle already
+        low: usize,
+        high: usize,
+        // row and column i were number `places[i]`, and the vectors' items there are
+        // multiplied by `weights[i]`
+        places: *mut []usize,
+        weights: *mut []T,
+        // (room for what the reflections need)
+        sizes: *mut []T,
+    };
+};
+
+with T: type {
+    Balanced(T).new := proc(a: Allocator, m: Matrix(T)) -> Result(Error, Self) {
+        n := m.shape[0];
+        if m.shape[1] != n {
+            return .not_square;
+        }
+        scale := try reflections.scale_of(m);
+        copied := try Matrix(T).new(a, [n, n]);
+        @undo defer copied mut&.drop(a);
+        try m.scale_into(copied, scale);
+        numbers := try a.alloc(T, 2 * n);
+        @undo_numbers defer a.free(numbers);
+        places := try a.alloc(usize, n);
+        out := Self{ .m = copied, .scale = scale, .low = 0, .high = n, .places = places, .weights = numbers[..n], .sizes = numbers[n..] };
+        for p: in places, i: in 0.. { p* = i }
+        for x: in out.weights { x* = 1.0 }
+        put_apart(out mut&);
+        weigh(out);
+        break @undo;
+        break @undo_numbers;
+        return out;
+    };
+
+    Balanced(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.m mut&.drop(a);
+        a.free(this*.weights.ptr[0..2 * this*.places.len]);
+        a.free(this*.places);
+    };
+
+    // A row with nothing but its item of the diagonal has an eigenvalue there: it goes to the
+    // end, and a column like that to the beginning, as long as there are some.
+    put_apart := proc(w: *mut Balanced(T)) {
+        m := w*.m;
+        again := true;
+        while again and w*.high > w*.low {
+            again = false;
+            for i: in w*.low..w*.high by -1 {
+                alone := true;
+                for x: in row_of(m, i)[w*.low..w*.high], j: in w*.low.. {
+                    if x* != 0.0 and j != i {
+                        alone = false;
+                        break;
+                    }
+                }
+                if alone {
+                    put(w, i, w*.high - 1);
+                    w*.high -= 1;
+                    again = true;
+                    break;
+                }
+            }
+        }
+        again = true;
+        while again and w*.high > w*.low {
+            again = false;
+            for j: in w*.low..w*.high {
+                alone := true;
+                for i: in w*.low..w*.high {
+                    if m.at([i, j]) != 0.0 and i != j {
+                        alone = false;
+                        break;
+                    }
+                }
+                if alone {
+                    put(w, j, w*.low);
+                    w*.low += 1;
+                    again = true;
+                    break;
+                }
+            }
+        }
+    };
+
+    // Exchanges two rows, and the same columns.
+    put := proc(w: *mut Balanced(T), i: usize, j: usize) {
+        if i == j {
+            return;
+        }
+        for x: in row_of(w*.m, i), y: in row_of(w*.m, j) { (x*, y*) = (y*, x*) }
+        for k: in 0..w*.m.shape[0] {
+            row := row_of(w*.m, k);
+            (row[i]*, row[j]*) = (row[j]*, row[i]*);
+        }
+        (w*.places[i]*, w*.places[j]*) = (w*.places[j]*, w*.places[i]*);
+    };
+
+    // Multiplies rows and divides the same columns by powers of two, which don't round, until
+    // both have about the same length (Osborne 1960; with the lengths as James, Langou
+    // and Lowery 2014 take them, which leaves matrices alone that it would harm).
+    weigh := proc(w: Balanced(T)) {
+        (m:, low:, high:) = (w.m, w.low, w.high);
+        if high - low < 2 {
+            return;
+        }
+        few: T = 0x1p-400 if T == f64 else 0x1p-50;
+        // (mostly nothing is to be done, and going over the rows once shows it)
+        again := false;
+        columns := w.sizes[low..high];
+        for x: in columns { x* = 0.0 }
+        for i: in low..high {
+            for x: in row_of(m, i)[low..high], sum: in columns { sum* += x* * x* }
+        }
+        for i: in low..high {
+            sum: T = 0.0;
+            for x: in row_of(m, i)[low..high] { sum += x* * x* }
+            (c:, r:) = (math.sqrt(columns[i - low]*), math.sqrt(sum));
+            again = again or c > few and r > few and weight_for(c, r) != 1.0;
+        }
+        rounds: usize = 0;
+        while again and rounds < 100 {
+            again = false;
+            rounds += 1;
+            for i: in low..high {
+                (across: T, down: T) = (0.0, 0.0);
+                for x: in row_of(m, i)[low..high] { across += x* * x* }
+                for k: in low..high { down += m.at([k, i]) * m.at([k, i]) }
+                (c:, r:) = (math.sqrt(down), math.sqrt(across));
+                if !(c > few and r > few) { continue }
+                f := weight_for(c, r);
+                if f == 1.0 or w.weights[i]* * f > 1.0 / few or w.weights[i]* * f < few { continue }
+                w.weights[i]* *= f;
+                for x: in row_of(m, i)[low..] { x* /= f }
+                for k: in 0..high { m.item([k, i])* *= f }
+                again = true;
+            }
+        }
+    };
+
+    // What to multiply a column of length `c` by, and to divide its row of length `r` by; 1
+    // when that would gain little.
+    weight_for := proc(c: T, r: T) -> T {
+        (f: T, down: T, across: T) = (1.0, c, r);
+        while down < across / 2.0 {
+            f *= 2.0;
+            down *= 2.0;
+            across /= 2.0;
+        }
+        while down >= across * 2.0 {
+            f /= 2.0;
+            down /= 2.0;
+            across *= 2.0;
+        }
+        return f if down + across < 0.95 * (c + r) else 1.0;
+    };
+}

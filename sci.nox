@@ -7,6 +7,7 @@ export {
     Array,
     Cholesky,
     Convolution,
+    Eigen,
     Error,
     Fourier,
     Histogram,
@@ -28,6 +29,7 @@ Matrix := array.Matrix;
 Vector := array.Vector;
 Span := array.Span;
 Histogram := import("sci/histogram.nox").Histogram;
+Eigen := import("sci/eigen_any.nox").Eigen;
 Lu := import("sci/lu.nox").Lu;
 Cholesky := import("sci/cholesky.nox").Cholesky;
 Qr := import("sci/qr.nox").Qr;
