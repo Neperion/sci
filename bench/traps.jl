@@ -46,6 +46,17 @@ ring = spdiagm(-49 => fill(-1.0, 1), -1 => fill(-1.0, 49), 0 => fill(2.0, 50), 1
 say(() -> (ring \ [1.0; zeros(49)])[[1, end]], "50 pipes in a ring, 1 flows in")
 steep = spdiagm(-1 => fill(-10.1, 399), 0 => ones(400))
 say(() -> (steep \ (steep * fill(0.1, 400)))[[1, end]], "each 10.1 times the last, all .1")
+# (Krylov.jl)
+import Krylov
+row(wind) = spdiagm(-1 => fill(-1 - wind, 999), 0 => fill(2.0, 1000), 1 => fill(-1 + wind, 999))
+by_steps(m, b, places) = ((x, stats) = Krylov.cg(m, b); "$(x[places]), solved is $(stats.solved)")
+ease = [i % 20 in 11:20 || i % 20 == 0 ? 1e-4 : 1.0 for i in 1:30]
+between = [2ease[i] * ease[i+1] / (ease[i] + ease[i+1]) for i in 1:29]
+across = spdiagm(-1 => fill(-1.0, 29), 0 => [1; fill(2.0, 28); 1], 1 => fill(-1.0, 29))
+upwards = spdiagm(-1 => -between, 0 => [2ease[1]; between] + [between; 0], 1 => -between)
+layers = kron(upwards, sparse(I, 30, 30)) + kron(spdiagm(ease), across)
+say(() -> by_steps(layers, layers * ones(900), 900), "above layers of felt, 1")
+say(() -> by_steps(row(0.5), row(0.5) * ones(1000), [1, 1000]), "not symmetric, 1 at both ends")
 n = 200
 grid = spdiagm(-n => fill(-1.0, n * n - n), -1 => fill(-1.0, n * n - 1), 0 => fill(4.1, n * n), 1 => fill(-1.0, n * n - 1), n => fill(-1.0, n * n - n))
 grid[1, 2] *= 1 + 1e-15

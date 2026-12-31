@@ -1,0 +1,109 @@
+// A system of equations whose matrix is nowhere written down: all that is known is what it makes
+// of a vector. That is how the largest ones are solved whose matrix would not fit into memory,
+// or whose product with a vector is found faster in another way, as by a Fourier transform.
+
+export { StepsOptions, solve_by_steps }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+sparse := import("sparse.nox");
+steps := import("steps.nox");
+is_finite := import("sparse_solve.nox").is_finite;
+math := std.math;
+Allocator := std.mem.Allocator;
+Vector := array.Vector;
+Result := std.Result;
+Error := errors.Error;
+freed := sparse.freed;
+room := sparse.room;
+
+// An answer so many times larger than what is asked for has no right digit.
+MOST := 1e15;
+
+StepsOptions := struct {
+    // How much of `b` may be left, |b - m · x| as a part of |b|; 0 for as little as rounding
+    // allows.
+    tolerance: f64 = 0.0,
+    // After so many steps it is an error.
+    steps: usize = 10_000,
+    // The matrix's diagonal, if it is known: fewer steps are needed when its numbers are very
+    // different.
+    diagonal: *[]f64 = []&,
+    // Threads for the sums. What `multiply` does with threads is up to it.
+    pool: ?*mut std.jobs.Pool = null,
+};
+
+// The x of m · x = b, for a matrix m of which only `multiply` knows: it makes out = m · x.
+// `.no_convergence` when it isn't found in `options.steps` steps, and `.singular` or that when
+// there is none. (When there are many, it is one of them.)
+//
+//   // each number is the mean of its neighbours, plus b
+//   x := try sci.solve_by_steps(a, b, proc(x:, out:) -> {
+//       for i: in 0..x.len {
+//           before := x[i - 1]* if i > 0 else 0.0;
+//           after := x[i + 1]* if i + 1 < x.len else 0.0;
+//           out[i]* = x[i]* - 0.5 * (before + after);
+//       }
+//   });
+//
+// A matrix that is written down is solved faster by `Sparse.solve`, which can tell which
+// numbers belong together.
+solve_by_steps := proc(a: Allocator, b: *[]f64, multiply: proc(x: *[]f64, out: *mut []f64), options: StepsOptions = .{ }) -> Result(Error, Vector(f64)) {
+    n := b.len;
+    if options.diagonal.len != 0 and options.diagonal.len != n { return .shape_mismatch }
+    if !is_finite(b) or !is_finite(options.diagonal) { return .not_finite }
+    x := try Vector(f64).new(a, [n]);
+    @undo defer x mut&.drop(a);
+    for y: in x.memory { y* = 0.0 }
+    memory := try room(a, f64, 4 * n);
+    defer freed(a, memory);
+
+    // what it makes of numbers without a pattern tells how large it is, and whether it is
+    // symmetric: then v · (m · u) = u · (m · v)
+    (u:, v:, mu:, mv:) = (memory[..n], memory[n..2 * n], memory[2 * n..3 * n], memory[3 * n..]);
+    r := std.random.Xoshiro256.new(1);
+    random := r mut&.random();
+    for y: in u { y* = random.float(f64) - 0.5 }
+    for y: in v { y* = random.float(f64) - 0.5 }
+    multiply(u, mu);
+    multiply(v, mv);
+    if !is_finite(memory) { return .not_finite }
+    (one:, other:, all:) = (0.0, 0.0, 0.0);
+    (size:, made:) = (0.0, 0.0);
+    for i: in 0..n {
+        (y:, z:) = (v[i]* * mu[i]*, u[i]* * mv[i]*);
+        one += y;
+        other += z;
+        all += math.abs(y) + math.abs(z);
+        size += u[i]* * u[i]*;
+        made += mu[i]* * mu[i]*;
+    }
+    is_even := math.abs(one - other) <= 1e-12 * all;
+    norm := math.sqrt(made / size) if size > 0.0 else 0.0;
+
+    nearly := proc(y: *[]f64, out: *mut []f64) {
+        std.mem.copy(out, y);
+        for z: in out[..options.diagonal.len], d: in options.diagonal {
+            if d* != 0.0 { z* /= math.abs(d*) }
+        }
+    };
+    exact := options.tolerance <= 0.0;
+    goal: steps.Goal = .{ .left = 2.0 * math.pow(2.0, -52.0) if exact else options.tolerance, .norm = norm if exact else 0.0, .steps = options.steps, .is_patient = true };
+    end: steps.Outcome = .{ .is_other = true };
+    if is_even { end = try steps.conjugate(a, b, x.memory, goal, .{ .pool = options.pool }, multiply, nearly) }
+    if end.is_other {
+        for y: in x.memory { y* = 0.0 }
+        end = try steps.minimal(a, b, x.memory, goal, .{ .pool = options.pool }, multiply, nearly);
+    }
+    if !end.is_done { return .no_convergence }
+    // (all that a singular one lets grow is without a right digit)
+    (large:, asked:) = (0.0, 0.0);
+    for y: in x.memory, z: in b {
+        large = math.max(large, math.abs(y*));
+        asked = math.max(asked, math.abs(z*));
+    }
+    if norm * large > MOST * asked { return .singular }
+    break @undo;
+    return x;
+};

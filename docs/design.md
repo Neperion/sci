@@ -57,13 +57,16 @@ NonlinearSolve and Roots), again as they come:
 | a curve that doesn't depend on its fourth parameter | none | error | 1, and a warning | right without errors |
 | errors of the parameters when the measurements get ten times as inexact | ten times | ten times | the same | ten times |
 
-And with sparse matrices (SciPy's SuperLU, Julia's CHOLMOD and UMFPACK, Fortran's MUMPS):
+And with sparse matrices (SciPy's SuperLU, Julia's CHOLMOD and UMFPACK, Fortran's MUMPS; for the
+last two the steps of SciPy's `cg`, Krylov.jl's and hypre's, and `solve_by_steps`):
 
 | | right | sci | SciPy | Julia | Fortran |
 |---|---|---|---|---|---|
 | 50 pipes in a ring, where water flows in and nowhere out | none | error | 1.5e15 | 9.5e15 | 1.5e15 |
 | 400 unknowns, each 10.1 times the one before, the last | not to be told | error | NaN, and a warning | -Inf | NaN |
 | a symmetric grid of which one item is off by its last digit | Cholesky's way | Cholesky's | LU, as for all | LU | what it is told |
+| the warmth above layers of felt, by steps | 1 | 1.0000000000001 | 0.000001, and a flag that says success | 0.99999998 | 1.000 |
+| the steps for symmetric matrices with one that isn't | 1 and 1 | 1 and 1 | -1.7 and -0.6, and a flag | -1.4 and -0.5, and a flag | -0.4 and -0.1, and a flag |
 
 NumPy does the last two of the first table right with a copy it doesn't mention. sci says that the
 memory is shared and leaves the copy to the program.
@@ -578,6 +581,74 @@ which is how the others know, misses the chain above, on whose diagonal everythi
 small random matrices, among them singular ones, empty rows and wild scales, end as the dense
 solver says, both as they come and with the exchange of rows for all.
 
+### The largest systems: step by step, when that is faster
+
+**Nobody has to know.** The factors of a matrix fill up: for a cube of 100 x 100 x 100 points they
+have more than a hundred times its items and don't fit into 15 GB, while steps towards the answer
+take 4 seconds and 0.8 GB.
+For a flat grid of as many points it is the other way round. SciPy has ten kinds of steps
+and Julia's Krylov.jl thirty, and they leave it to their user to know that these exist, which one
+may be used for the matrix at hand, what to put before it so that the steps are few, which package
+has that, and when to stop. `m.solve(a, b)` looks at the matrix and does what is faster. For
+several right sides that come one after the other there is `m.solver(a)`; `m.factor(a)` always
+takes the matrix apart, for what only that can do.
+
+**The guess.** It walks through the unknowns from one end to the other, neighbours first. How many
+are on the way at once in the middle says how large the largest full block of the factors will
+be, and with that how long they take; this costs a hundredth of the time that the steps take. The guess
+is within a third of the truth on the grids, meshes and bodies tried. The steps have to look 1.5
+times as fast, as nobody knows how many there will be.
+
+**What makes the steps few.** Conjugate gradients (Hestenes and Stiefel 1952) for a matrix that is
+symmetric and positive definite, GMRES (Saad and Schultz 1986) for others. By themselves they need
+a step for each point between one end and the other, and thousands where what flows meets very
+different ground. So each step first solves the system roughly: neighbours that depend on each
+other much are joined into groups of ten or so, the groups again, until at most 500 are left,
+which are solved for exactly; and on the way back each layer is swept through (smoothed aggregation:
+Vaněk, Mandel and Brezina 1996). Then 15 to 30 steps do for a grid of any size. In detail:
+
+- *What counts as much* is measured against the largest links of both rows, not against the
+  diagonal: layers and lumps of other ground, and grids that are long one way, need nothing said.
+- *How far a group's numbers are spread* is decided for each row, not for the whole matrix, so that
+  one bad triangle in a mesh doesn't slow down all others.
+- *Bodies that bend* have three unknowns for each point. pyamg and hypre have to be told; without
+  that pyamg needs three times the steps. Here the matrix shows it: points have items for all their
+  numbers or none, side by side or all x first, also when some of them are held.
+- *Units* that differ from unknown to unknown are taken out first, by powers of 2.
+- *Wind* carries more one way than the other. Where one of two neighbours would get less because
+  the other has more, as much is mixed as it takes that it doesn't (Kuzmin and Turek 2002), in the
+  layers only: the steps themselves work on the matrix as it is.
+- *The layers are held as f32*, half the memory to go through. What rounding does to them costs at
+  most a step.
+
+**When to stop** is not a question either. SciPy's `cg` stops when what is left of the right side
+is 1e-5 of it. Above ten rows of felt, in the table at the top, that is so with 0.000001 for an
+answer of 1, and the flag says that all is well. sci goes on until
+nothing is left but what rounding makes, and computes what is left from the matrix itself, not
+from what the steps believe. That takes 1.5 times the steps of eight digits. The answer is as
+right as that of the factors, whichever way was taken: a program doesn't change what it says
+because a grid became larger.
+
+**When it doesn't work** the matrix is taken apart after all: when after a few dozen steps it looks
+as if they won't get there in the time that the factors take. The user sees nothing of it but the
+time. It is a system with a strong wind in circles, as a rule.
+
+**No answer stays an error.** A body that is free to turn around its hinge has answers for a load
+that doesn't turn it, any number of them, and the steps find one without a sign that anything is
+amiss. SciPy with pyamg gives one. So where the matrix doesn't show that it can't be singular, a second right
+side with something of everything is solved to a few digits first, and if its answer grows without
+bounds, the factors decide. For bodies this is a quarter of the time. 26,000 random systems, among
+them bodies held at a point, on a line or at a few corners, jumps of 10,000 and winds of all kinds
+end as the factors say, or are left to them.
+
+**The same bits** come out with any number of threads: sums are added up in pieces of 4096 numbers,
+and the sweeps go through blocks that depend on the matrix alone.
+
+**A matrix that is nowhere written down.** `solve_by_steps(a, b, multiply)` needs only a procedure
+that says what the matrix makes of a vector. Whether it is symmetric it finds out from two vectors.
+Nothing makes the steps few there but the diagonal, if it is known, so that they may be thousands;
+`tolerance` stops them earlier, and `.no_convergence` says when the answer wasn't found.
+
 ## Speed
 
 The machine is a cloud server (Xeon at 2.1 GHz with AVX-512, 4 processors), the
@@ -766,6 +837,23 @@ Products, one thread: with a vector / with itself. MUMPS has none, Fortran's col
 
 `bench/sparse.nox`, `sparse.py`, `sparse.jl` and `sparse.f90` make these tables.
 
+The largest systems, from the matrix to one answer, in milliseconds. sci was only told `m.solve(a, b)`.
+The others were given the steps for each kind of matrix, and what makes them few: SciPy the layers
+of pyamg, Julia those of AlgebraicMultigrid.jl, Fortran those of hypre (BoomerAMG), which all were
+told that the cube has three unknowns for each point. Where Julia's layers didn't help, with wind,
+it is without them. They stop at 1e-13 of the right side, sci at what rounding leaves:
+
+| | sci | four threads | SciPy, pyamg | Julia | Fortran, hypre |
+|---|---|---|---|---|---|
+| heat in 100 x 100 x 100 points | 3693 | 1943 | 8362 | 4773 | 6598 |
+| in ground of layers and lumps, 60 x 60 x 60 | 690 | 383 | 4592 | 2102 | 1310 |
+| an elastic cube, 201,720 unknowns | 5646 | 2497 | 11859 | 13358 | 8010 |
+| wind through 60 x 60 x 60 points | 1309 | 662 | 5386 | 4934 | 3996 |
+| a flat grid of 1000 x 1000 | 2058 | 1161 | 4993 | 3049 | 2505 |
+
+All answers are right to nine digits or more. hypre, SciPy and Julia are on one thread.
+`bench/steps.nox`, `steps.py`, `steps.jl` and `steps.f90` make this table.
+
 What is slower than it should be:
 
 - **Solving with threads** gains little below 2000 equations: the columns that
@@ -798,9 +886,10 @@ What is slower than it should be:
 - cosine and sine transforms, windows, spectrograms, filters
 - convolution that mirrors or repeats the signal beyond its ends: it counts as 0
 - only some of the eigenvalues, or of the singular values
-- of sparse matrices: eigenvalues, least squares, systems solved step by step, which are the way
-  for bodies of more than a few hundred thousand unknowns, complex numbers, and Matrix Market's
-  files
+- of sparse matrices: eigenvalues, least squares, complex numbers, and Matrix Market's files
+- steps for the largest systems that are symmetric but not positive definite (flows that can't be
+  pressed together, waves) or that a strong wind blows in circles through: they are taken apart,
+  or, when the matrix is only a procedure, may end as `.no_convergence`
 - symmetric sparse matrices that aren't positive definite (flows, conditions between the
   unknowns) are solved as any other, which is twice the work or more of a way of their own
 - differential equations with conditions that hold all the time (a pendulum in x and y), with

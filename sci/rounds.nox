@@ -1,0 +1,399 @@
+// One layer of `Layers`: a matrix of small numbers, whose rows are swept, and the ways up and
+// down to the next one. (Used inside sci only.)
+//
+// Unknowns that belong together, `B` of them, are a point, and points share squares of B · B
+// items: one column number for each, and vector registers go through them.
+
+export { Blocks, Layer, multiply, on_blocks }
+
+std := import("std.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+sparse := import("sparse.nox");
+import("sparse_multiply.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Options := import("multiply.nox").Options;
+Result := std.Result;
+Error := errors.Error;
+Sparse := sparse.Sparse;
+Vec := builtin.Vec;
+freed := sparse.freed;
+room := sparse.room;
+
+// The rows are swept in blocks of about so many items, each on its own, so that threads can
+// share them: the same blocks with any number of threads, for the same answers.
+ITEMS := 60_000;
+MOST_BLOCKS := 256;
+// Layers with fewer items than this are done on one thread.
+SHARED := 100_000;
+
+// A matrix whose items come in squares, by columns.
+Blocks := proc(B: usize, H: type) -> type {
+    return struct {
+        rows: usize,
+        starts: *mut []u32,
+        columns: *mut []u32,
+        items: *mut []H,
+    };
+};
+
+// The rows of a matrix, read in squares.
+Reader := proc(B: usize) -> type {
+    return struct { m: Sparse(f64), slots: *mut []u32 = []mut&, columns: *mut []u32 = []mut&, items: *mut []f64 = []mut& };
+};
+
+Squares := struct { columns: *[]u32, items: *[]f64 };
+
+Layer := proc(B: usize) -> type {
+    return struct {
+        // how many points there are
+        n: usize,
+        // Row i without its diagonal: first `starts[i]..upper[i]`, the squares of earlier
+        // points of the same block of rows, up to `outside[i]` those of later ones, up to
+        // `starts[i + 1]` those of other blocks.
+        m: Blocks(B, f32),
+        upper: *mut []u32,
+        outside: *mut []u32,
+        // the inverse of each square on the diagonal, after `added` was added to its diagonal
+        inverse: *mut []f32,
+        added: *mut []f32,
+        // the first row of each block
+        blocks: *mut []u32,
+        // from the next layer's numbers to this one's, and back
+        up: Blocks(B, f32),
+        down: Blocks(B, f32),
+        x: *mut []f32,
+        b: *mut []f32,
+        r: *mut []f32,
+    };
+};
+
+// How many numbers are read at once: up to 7 beyond the last one that is needed.
+LANES := proc(B: usize) -> usize { return 1 if B == 1 else (2 if B == 2 else (4 if B <= 4 else 8)) };
+Wide := proc(B: usize, H: type) -> type { return Vec(LANES(B), H) };
+
+with B: usize, W: usize {
+    // Puts `sum`, multiplied by the inverse of the square on diagonal i, at x[i].
+    turn_back := proc.inline(l: *mut Layer(B), i: usize, sum: Vec(W, f32)) {
+        V := Vec(W, f32);
+        if B == 1 {
+            l*.x[i]* = sum[0] * l*.inverse[i]*;
+        } else {
+            z := l*.inverse.ptr + i * B * B;
+            out := V.from(z[0..W]) * V.splat(sum[0]);
+            for c: in 1..B { out += V.from(z[c * B..c * B + W]) * V.splat(sum[c]) }
+            for c: in 0..B { l*.x[i * B + c]* = out[c] }
+        }
+    };
+}
+
+with B: usize, H: type {
+    Blocks(B, H).new := proc(a: Allocator, rows: usize, count: usize) -> Result(Error, Self) {
+        if count >= u32.max or rows >= u32.max { return .too_large }
+        out: Self = .{ .rows = rows, .starts = []mut&, .columns = []mut&, .items = []mut& };
+        @undo defer out mut&.drop(a);
+        out.starts = try room(a, u32, rows + 1);
+        out.columns = try room(a, u32, count);
+        out.items = try room(a, H, count * B * B + 8);
+        break @undo;
+        for x: in out.items[count * B * B..] { x* = 0.0 }
+        return out;
+    };
+
+    Blocks(B, H).drop := proc(this: *mut Self, a: Allocator) {
+        freed(a, this*.starts);
+        freed(a, this*.columns);
+        freed(a, this*.items);
+        this* = undefined;
+    };
+
+    // The same matrix in squares.
+    Blocks(B, H).of := proc(a: Allocator, m: Sparse(f64), other: Allocator) -> Result(Error, Self) {
+        rows := m.shape[0] / B;
+        reader := try Reader(B).new(other, m);
+        defer reader mut&.drop(other);
+        count := m.items.len;
+        if B > 1 {
+            count = 0;
+            for p: in 0..rows { count += (reader mut&.read(p)).columns.len }
+        }
+        out := try Blocks(B, H).new(a, rows, count);
+        at: usize = 0;
+        for p: in 0..rows {
+            out.starts[p]* = u32.from(at);
+            row := reader mut&.read(p);
+            std.mem.copy(out.columns[at..][0..row.columns.len], row.columns);
+            for y: in out.items[at * B * B..][0..row.items.len], x: in row.items { y* = H.from(x*) }
+            at += row.columns.len;
+        }
+        out.starts[rows]* = u32.from(at);
+        return out;
+    };
+
+    // The sum of the squares `from..to` of a matrix times their numbers of x, in the first B
+    // of the answer.
+    sum_of := proc.inline(m: Blocks(B, H), from: u32, to: u32, x: [*]H) -> Wide(B, H) {
+        V := Wide(B, H);
+        sum := V.splat(0.0);
+        for at: in usize.from(from)..usize.from(to) {
+            (z:, y:) = (m.items.ptr + at * B * B, x + usize.from(m.columns[at]*) * B);
+            part := V.from(z[0..LANES(B)]) * V.splat(y[0]*);
+            for c: in 1..B { part += V.from(z[c * B..c * B + LANES(B)]) * V.splat(y[c]*) }
+            sum += part;
+        }
+        return sum;
+    };
+
+    // out = m · x, or out += m · x
+    multiply := proc(m: Blocks(B, H), out: *mut []H, x: *[]H, adds: bool, options: Options) {
+        Work := struct { m: Blocks(B, H), out: *mut []H, x: *[]H, adds: bool };
+        some := proc(from: usize, to: usize, w: Work) {
+            builtin.set_runtime_safety(false);
+            for i: in from..to {
+                sum := sum_of(w.m, w.m.starts[i]*, w.m.starts[i + 1]*, w.x.ptr);
+                for c: in 0..B { w.out[i * B + c]* = sum[c] + (w.out[i * B + c]* if w.adds else 0.0) }
+            }
+        };
+        work := Work{ .m = m, .out = out, .x = x, .adds = adds };
+        if options.pool? => pool: and m.columns.len * B * B >= SHARED {
+            switch pool.each(m.rows, m.rows / 32 + 1, some, work) {
+                .ok do { return }
+                .err do { }
+            }
+        }
+        some(0, m.rows, work);
+    };
+}
+
+with B: usize {
+    // Reads the rows of one point after the other, as squares: their columns, and their items
+    // by columns.
+    Reader(B).new := proc(a: Allocator, m: Sparse(f64)) -> Result(Error, Self) {
+        out: Self = .{ .m = m };
+        if B > 1 {
+            most: usize = 0;
+            for p: in 0..m.shape[0] / B { most = math.max(most, m.starts[(p + 1) * B]* - m.starts[p * B]*) }
+            most = math.min(most, m.shape[1] / B);
+            @undo defer out mut&.drop(a);
+            out.slots = try room(a, u32, m.shape[1] / B);
+            for s: in out.slots { s* = u32.max }
+            out.columns = try room(a, u32, most);
+            out.items = try room(a, f64, most * B * B);
+            break @undo;
+        }
+        return out;
+    };
+
+    Reader(B).drop := proc(this: *mut Self, a: Allocator) {
+        freed(a, this*.slots);
+        freed(a, this*.columns);
+        freed(a, this*.items);
+    };
+
+    Reader(B).read := proc(this: *mut Self, p: usize) -> Squares {
+        if B == 1 {
+            row := this*.m.row(p);
+            return .{ .columns = row.columns, .items = row.items };
+        }
+        found: usize = 0;
+        for i: in 0..B {
+            row := this*.m.row(p * B + i);
+            for j: in row.columns, x: in row.items {
+                (q:, c:) = (j* / u32.from(B), usize.from(j*) % B);
+                slot := this*.slots[q];
+                if slot* == u32.max {
+                    slot* = u32.from(found);
+                    this*.columns[found]* = q;
+                    for y: in this*.items[found * B * B..][0..B * B] { y* = 0.0 }
+                    found += 1;
+                }
+                this*.items[usize.from(slot*) * B * B + c * B + i]* = x*;
+            }
+        }
+        for q: in this*.columns[..found] { this*.slots[q*]* = u32.max }
+        return .{ .columns = this*.columns[..found], .items = this*.items[..found * B * B] };
+    };
+
+    // A layer for `m`, of B unknowns for each point, from memory of `a`; `other` gives what is
+    // only needed meanwhile.
+    Layer(B).new := proc(a: Allocator, m: Sparse(f64), up: Sparse(f64), down: Sparse(f64), other: Allocator) -> Result(Error, Self) {
+        n := m.shape[0] / B;
+        reader := try Reader(B).new(other, m);
+        defer reader mut&.drop(other);
+        // (one square less in each row, that of the diagonal)
+        count: usize = 0;
+        for p: in 0..n {
+            for j: in (reader mut&.read(p)).columns { count += 1 if j* != p else 0 }
+        }
+        blocks := math.clamp(m.items.len / (ITEMS * B * B), 1, math.min(MOST_BLOCKS, n));
+        out: Self = .{
+            .n = n,
+            .m = try Blocks(B, f32).new(a, n, count),
+            .upper = try room(a, u32, n),
+            .outside = try room(a, u32, n),
+            .inverse = try room(a, f32, n * B * B + 8),
+            .added = try room(a, f32, n * B if blocks > 1 else 0),
+            .blocks = try room(a, u32, blocks + 1),
+            .up = try Blocks(B, f32).of(a, up, other),
+            .down = try Blocks(B, f32).of(a, down, other),
+            .x = try room(a, f32, n * B + 8),
+            .b = try room(a, f32, n * B + 8),
+            .r = try room(a, f32, n * B + 8),
+        };
+        for x: in out.x, b: in out.b, r: in out.r {
+            x* = 0.0;
+            b* = 0.0;
+            r* = 0.0;
+        }
+        for x: in out.inverse[n * B * B..] { x* = 0.0 }
+        for b: in out.blocks, i: in 0.. { b* = u32.from(m.row_of_part(i, blocks) / B) }
+        at: usize = 0;
+        for block: in 0..blocks {
+            (from:, to:) = (out.blocks[block]*, out.blocks[block + 1]*);
+            for p: in usize.from(from)..usize.from(to) {
+                row := reader mut&.read(p);
+                put := proc.inline(k: usize) {
+                    out.m.columns[at]* = row.columns[k]*;
+                    for e: in 0..B * B { out.m.items[at * B * B + e]* = f32.from(row.items[k * B * B + e]*) }
+                    at += 1;
+                };
+                own: [B][B]f64 = [[0.0].repeat(B)].repeat(B);
+                outside: [B]f64 = [0.0].repeat(B);
+                out.m.starts[p]* = u32.from(at);
+                for j: in row.columns, k: in 0.. {
+                    if j* >= from and j* < p { put(k) }
+                }
+                out.upper[p]* = u32.from(at);
+                for j: in row.columns, k: in 0.. {
+                    if j* > p and j* < to { put(k) }
+                }
+                out.outside[p]* = u32.from(at);
+                for j: in row.columns, k: in 0.. {
+                    if j* == p {
+                        for i: in 0..B {
+                            for c: in 0..B { own[i][c] = row.items[k * B * B + c * B + i]* }
+                        }
+                    } else if j* < from or j* >= to {
+                        put(k);
+                        for i: in 0..B {
+                            for c: in 0..B { outside[i] += math.abs(row.items[k * B * B + c * B + i]*) }
+                        }
+                    }
+                }
+                // (blocks of rows that don't know of each other's changes could make mistakes
+                // grow: Baker, Falgout, Kolev and Yang 2011)
+                for i: in 0..B {
+                    more := 0.0 if math.abs(own[i][i]) >= 1.5 * outside[i] else 0.5 * outside[i];
+                    if blocks > 1 { out.added[p * B + i]* = f32.from(more) }
+                    own[i][i] += more;
+                }
+                other_way := inverse(own);
+                for i: in 0..B {
+                    for c: in 0..B { out.inverse[(p * B + c) * B + i]* = f32.from(other_way[i][c]) }
+                }
+            }
+        }
+        out.m.starts[n]* = u32.from(at);
+        return out;
+    };
+
+    // The inverse of a small matrix; where it has none, that of its diagonal.
+    inverse := proc(m: [B][B]f64) -> [B][B]f64 {
+        (left:, out:) = (m, m);
+        for i: in 0..B {
+            for j: in 0..B { out[i][j] = 1.0 if i == j else 0.0 }
+        }
+        for c: in 0..B {
+            best := c;
+            for i: in c + 1..B {
+                if math.abs(left[i][c]) > math.abs(left[best][c]) { best = i }
+            }
+            if !(math.abs(left[best][c]) > 1e-12 * math.abs(m[c][c])) {
+                for i: in 0..B {
+                    for j: in 0..B { out[i][j] = 1.0 / m[i][i] if i == j and m[i][i] != 0.0 else 0.0 }
+                }
+                return out;
+            }
+            for j: in 0..B {
+                (x:, y:) = (left[c][j], out[c][j]);
+                left[c][j] = left[best][j];
+                out[c][j] = out[best][j];
+                left[best][j] = x;
+                out[best][j] = y;
+            }
+            factor := 1.0 / left[c][c];
+            for j: in 0..B {
+                left[c][j] *= factor;
+                out[c][j] *= factor;
+            }
+            for i: in 0..B {
+                if i == c { continue }
+                x := left[i][c];
+                for j: in 0..B {
+                    left[i][j] -= x * left[c][j];
+                    out[i][j] -= x * out[c][j];
+                }
+            }
+        }
+        return out;
+    };
+
+    // The first sweep, down, from an x of zeros.
+    Layer(B).sweep_down := proc(this: *mut Self, block: usize) {
+        builtin.set_runtime_safety(false);
+        m := this*.m;
+        for i: in usize.from(this*.blocks[block]*)..usize.from(this*.blocks[block + 1]*) {
+            sum := Wide(B, f32).from((this*.b.ptr + i * B)[0..LANES(B)]) - sum_of(m, m.starts[i]*, this*.upper[i]*, this*.x.ptr);
+            turn_back(this, i, sum);
+        }
+    };
+
+    // r = b - m · x after the first sweep: what it didn't look at.
+    Layer(B).leave := proc(this: *mut Self, block: usize) {
+        builtin.set_runtime_safety(false);
+        m := this*.m;
+        has_more := this*.added.len > 0;
+        for i: in usize.from(this*.blocks[block]*)..usize.from(this*.blocks[block + 1]*) {
+            sum := sum_of(m, this*.upper[i]*, m.starts[i + 1]*, this*.x.ptr);
+            for c: in 0..B { this*.r[i * B + c]* = (this*.added[i * B + c]* * this*.x[i * B + c]* if has_more else 0.0) - sum[c] }
+        }
+    };
+
+    // r = b - the squares of other blocks · x
+    Layer(B).take_others := proc(this: *mut Self, block: usize) {
+        builtin.set_runtime_safety(false);
+        m := this*.m;
+        for i: in usize.from(this*.blocks[block]*)..usize.from(this*.blocks[block + 1]*) {
+            sum := sum_of(m, this*.outside[i]*, m.starts[i + 1]*, this*.x.ptr);
+            for c: in 0..B { this*.r[i * B + c]* = this*.b[i * B + c]* + this*.added[i * B + c]* * this*.x[i * B + c]* - sum[c] }
+        }
+    };
+
+    // The second sweep, up.
+    Layer(B).sweep_up := proc(this: *mut Self, block: usize) {
+        builtin.set_runtime_safety(false);
+        m := this*.m;
+        b := this*.r if this*.blocks.len > 2 else this*.b;
+        for i: in usize.from(this*.blocks[block]*)..usize.from(this*.blocks[block + 1]*) by -1 {
+            sum := Wide(B, f32).from((b.ptr + i * B)[0..LANES(B)]) - sum_of(m, m.starts[i]*, this*.outside[i]*, this*.x.ptr);
+            turn_back(this, i, sum);
+        }
+    };
+
+    // Does `f(l, block)` for each block of rows, on several threads if it is worth it.
+    on_blocks := proc(l: *mut Layer(B), options: Options, f: compl) {
+        count := l*.blocks.len - 1;
+        some := proc(from: usize, to: usize, l: *mut Layer(B)) {
+            for block: in from..to { f(l, block) }
+        };
+        if options.pool? => pool: and l*.m.columns.len * B * B >= SHARED {
+            // (without memory for that, on this one)
+            switch pool.each(count, 1, some, l) {
+                .ok do { return }
+                .err do { }
+            }
+        }
+        some(0, count, l);
+    };
+}

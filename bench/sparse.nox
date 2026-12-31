@@ -3,6 +3,8 @@
 //
 //   nox run -O fast bench/sparse.nox -- write DIRECTORY
 //   nox run -O fast bench/sparse.nox -- [THREADS]
+export { write }
+
 std := import("std.nox");
 using std.prelude;
 sci := import("../sci.nox");

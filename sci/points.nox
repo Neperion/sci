@@ -1,0 +1,288 @@
+// Which unknowns of a system are numbers of the same point, as the movements of a solid along
+// x, y and z are, and a place for each where neighbours are close to each other. (Used inside
+// sci only.)
+
+export { Points, Spread, find_points, is_scattered, spread_of }
+
+std := import("std.nox");
+errors := import("errors.nox");
+sparse := import("sparse.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+Sparse := sparse.Sparse;
+freed := sparse.freed;
+room := sparse.room;
+
+NONE: u32 = u32.max;
+// A point has at most so many unknowns.
+MOST := 3;
+// At least this part of the items that two points could share must be there, or if there is no
+// other way to tell what a point is, this part.
+FULL := 0.9;
+HALF_FULL := 0.7;
+// So many points are looked at.
+SAMPLE := 1000;
+// How many times as large a cut is as a ring that isn't thicker than need be, as they lean.
+RING := 1.3;
+// How many times thicker than need be rings are at most, for what is in space.
+THICKEST := 8.0;
+
+Points := struct {
+    // each point has `size` places, one after the other
+    size: usize,
+    // the unknown at each place, NONE for a place that no unknown is at
+    unknowns: *mut []u32,
+};
+
+Points.drop := proc(this: *mut Self, a: Allocator) {
+    freed(a, this*.unknowns);
+    this* = undefined;
+};
+
+// How many unknowns a point has at most, and how many points there are.
+Counts := struct { size: usize, count: usize };
+
+// How many unknowns each point has, and whether they come one kind after the other rather than
+// side by side.
+Whole := struct { size: usize = 1, are_apart: bool = false };
+
+with T: type {
+    // `order` says which unknown comes first; empty when their numbers do.
+    find_points := proc(a: Allocator, m: Sparse(T), order: *[]u32) -> Result(Error, Points) {
+        n := m.shape[0];
+        // the point of each unknown, and which of its numbers it is
+        point := try room(a, u32, n);
+        defer freed(a, point);
+        part := try room(a, u8, n);
+        defer freed(a, part);
+        counts := try name_points(a, m, point, part);
+        (size:, count:) = (counts.size, counts.count);
+        out: Points = .{ .size = size, .unknowns = try room(a, u32, count * size) };
+        @undo defer out mut&.drop(a);
+        // in the order of their first unknowns
+        place := try room(a, u32, count);
+        defer freed(a, place);
+        for p: in place { p* = NONE }
+        for u: in out.unknowns { u* = NONE }
+        next: u32 = 0;
+        for k: in 0..n {
+            i := usize.from(order[k]*) if order.len > 0 else k;
+            p := place[point[i]*];
+            if p* == NONE {
+                p* = next;
+                next += 1;
+            }
+            out.unknowns[usize.from(p*) * size + part[i]*]* = u32.from(i);
+        }
+        break @undo;
+        return out;
+    };
+
+    // The points of 3 or 2 unknowns that a matrix has as its rows are numbered, or of 1.
+    whole_points := proc(a: Allocator, m: Sparse(T), full: f64) -> Result(Error, Whole) {
+        n := m.shape[0];
+        for size: in [usize.from(3), 2] {
+            if n % size != 0 or n == 0 { continue }
+            for apart: in [false, true] {
+                if try is_of_points(a, m, size, apart, full) { return .{ .size = size, .are_apart = apart } }
+            }
+        }
+        return .{ };
+    };
+
+    name_points := proc(a: Allocator, m: Sparse(T), point: *mut []u32, part: *mut []u8) -> Result(Error, Counts) {
+        n := m.shape[0];
+        // points of 3 or 2 unknowns, whose numbers come one after the other, or all along x
+        // first and so on
+        whole := try whole_points(a, m, FULL);
+        if whole.size == 1 {
+            // or points some of whose numbers are known, and so aren't unknowns: those with
+            // items at the same places
+            count := name_twins(m, point, part);
+            most: u8 = 0;
+            for p: in part { most = math.max(most, p*) }
+            if count * 3 <= n * 2 and most < MOST {
+                try name_parts(a, m, point, part, count, usize.from(most) + 1);
+                return .{ .size = usize.from(most) + 1, .count = count };
+            }
+            whole = try whole_points(a, m, HALF_FULL);
+        }
+        count := n / whole.size;
+        for i: in 0..n {
+            point[i]* = u32.from(i % count if whole.are_apart else i / whole.size);
+            part[i]* = u8.from(i / count if whole.are_apart else i % whole.size);
+        }
+        return .{ .size = whole.size, .count = count };
+    };
+
+    // Numbers the points, each of which is an unknown and the later ones whose items are in the
+    // same columns, and the unknowns of each. The answer is how many points there are.
+    name_twins := proc(m: Sparse(T), point: *mut []u32, part: *mut []u8) -> usize {
+        n := m.shape[0];
+        count: usize = 0;
+        for i: in 0..n {
+            mine := m.row(i).columns;
+            part[i]* = 0;
+            point[i]* = NONE;
+            // (the last one before it, if there is one)
+            for j: in mine {
+                if j* >= i { break }
+                if m.row(j*).columns.eq(mine) {
+                    point[i]* = point[j*]*;
+                    part[i]* = part[j*]* + (1 if part[j*]* < 255 else 0);
+                }
+            }
+            if point[i]* == NONE {
+                point[i]* = u32.from(count);
+                count += 1;
+            }
+        }
+        return count;
+    };
+
+    // Finds out which of its `size` numbers the unknowns of a point are that has fewer: that
+    // of its neighbours' which they share the largest items with.
+    name_parts := proc(a: Allocator, m: Sparse(T), point: *[]u32, part: *mut []u8, count: usize, size: usize) -> Result(Error) {
+        found := try room(a, u8, count);
+        defer freed(a, found);
+        for x: in found { x* = 0 }
+        for p: in point { found[p*]* += 1 }
+        taken := try room(a, u8, count);             // a bit for each number
+        defer freed(a, taken);
+        for x: in taken { x* = 0 }
+        for i: in 0..m.shape[0] {
+            p := point[i]*;
+            if found[p]* == size { continue }
+            sums: [MOST]f64 = [0.0].repeat(MOST);
+            row := m.row(i);
+            for j: in row.columns, x: in row.items {
+                if found[point[j*]*]* == size { sums[part[j*]*] += math.abs(f64.from(x*)) }
+            }
+            best: usize = MOST;
+            for c: in 0..size {
+                if taken[p]* >> u3.from(c) & 1 == 0 and (best == MOST or sums[c] > sums[best]) { best = c }
+            }
+            part[i]* = u8.from(best);
+            taken[p]* |= u8.from(1) << u3.from(best);
+        }
+        return .ok;
+    };
+
+    // Whether points that have some items in common have most.
+    is_of_points := proc(a: Allocator, m: Sparse(T), size: usize, apart: bool, full: f64) -> Result(Error, bool) {
+        many := m.shape[0] / size;
+        seen := try room(a, u32, many);
+        defer freed(a, seen);
+        for s: in seen { s* = NONE }
+        (items: usize, squares: usize) = (0, 0);
+        step := many / SAMPLE + 1;
+        for k: in 0..many / step {
+            p := k * step;
+            for c: in 0..size {
+                for j: in m.row(p + c * many if apart else p * size + c).columns {
+                    q := j* % u32.from(many) if apart else j* / u32.from(size);
+                    items += 1;
+                    if seen[q]* != p {
+                        seen[q]* = u32.from(p);
+                        squares += 1;
+                    }
+                }
+            }
+        }
+        return f64.from(items) >= full * f64.from(squares * size * size);
+    };
+}
+
+// How a system spreads out from one of its ends.
+Spread := struct {
+    // the unknowns from one end to the other
+    order: *mut []u32,
+    // how many multiplications taking the matrix apart may need, for a symmetric one, and how
+    // many items the factors may have
+    work: f64 = 0.0,
+    items: f64 = 0.0,
+    // how many unknowns the points have, as far as that is seen at once
+    size: usize = 1,
+};
+
+with T: type {
+    // The unknowns in rings around one that is far away from others. Somewhere in the middle
+    // a ring cuts the system in two, and how large a cut must be says how much work it is to
+    // take the matrix apart. The rings of a body are thicker than need be, and round: a cut of
+    // a cube of n points has about n^(2/3), and that of another shape less.
+    spread_of := proc(a: Allocator, m: Sparse(T)) -> Result(Error, Spread) {
+        n := m.shape[0];
+        out: Spread = .{ .order = try room(a, u32, n) };
+        @undo defer freed(a, out.order);
+        out.size = (try whole_points(a, m, HALF_FULL)).size;
+        size := f64.from(out.size);
+        seen := try room(a, u8, n);
+        defer freed(a, seen);
+        for s: in seen { s* = 0 }
+        rings: std.List(usize) = .{ };           // where each ends
+        defer rings mut&.drop(a);
+        from: usize = 0;
+        for start: in 0..n {
+            if seen[start]* == 2 { continue }
+            // out to the last one, and from there again
+            first := start;
+            for turn: in 1..3 {
+                rings mut&.clear();
+                out.order[from]* = u32.from(first);
+                seen[first]* = u8.from(turn);
+                (begin:, end:) = (from, from + 1);
+                while begin < end {
+                    try rings mut&.append(a, end);
+                    (one:, two:) = (begin, end);
+                    begin = end;
+                    for k: in one..two {
+                        for j: in m.row(out.order[k]*).columns {
+                            if seen[j*]* < turn {
+                                seen[j*]* = u8.from(turn);
+                                out.order[end]* = j*;
+                                end += 1;
+                            }
+                        }
+                    }
+                }
+                first = usize.from(out.order[end - 1]*);
+            }
+            to := rings.elems[rings.elems.len - 1]*;
+            many := f64.from(to - from);
+            (least:, before:) = (to - from, from);
+            for end: in rings.elems {
+                middle := f64.from((before + end*) / 2 - from) / many;
+                if middle > 0.3 and middle < 0.7 { least = math.min(least, end* - before) }
+                before = end*;
+            }
+            cut := RING * f64.from(least);
+            cube := size * math.pow(many / size, 2.0 / 3.0);
+            // (a net where all are close to all isn't in space)
+            if cut < THICKEST * cube { cut = math.min(cut, cube) }
+            flat := cut * cut < 4.0 * many;
+            out.work += (15.0 if flat else 5.0) * cut * cut * cut;
+            out.items += 9.0 * cut * cut + 2.5 * many * math.log2(many + 1.0);
+            from = to;
+        }
+        break @undo;
+        return out;
+    };
+
+    // Whether the unknowns' numbers are much farther from those of their neighbours than
+    // their places in `order` are: reading them then takes far longer.
+    is_scattered := proc(a: Allocator, m: Sparse(T), order: *[]u32) -> Result(Error, bool) {
+        place := try room(a, u32, order.len);
+        defer freed(a, place);
+        for i: in order, k: in 0.. { place[i*]* = u32.from(k) }
+        (one:, other:) = (0.0, 0.0);
+        for i: in 0..m.shape[0] {
+            for j: in m.row(i).columns {
+                one += math.abs(f64.from(i) - f64.from(j*));
+                other += math.abs(f64.from(place[i]*) - f64.from(place[j*]*));
+            }
+        }
+        return one > 3.0 * other;
+    };
+}

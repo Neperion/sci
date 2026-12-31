@@ -1,8 +1,6 @@
 // Solving a system of equations whose matrix is mostly zeros.
 //
-//   x := try m.solve(a, b);                 // m · x = b, once
-//
-//   f := try m.factor(a);                   // or for many `b`s
+//   f := try m.factor(a);
 //   defer f mut&.drop(a);
 //   x := try f.solve(a, b);
 //   try f mut&.renew(a, other);             // other numbers at the same places
@@ -11,7 +9,7 @@
 // triangle (Cholesky), every other one two (LU), with the largest items it can find on the
 // diagonal; and equations that can be solved one group after the other are.
 
-export { SparseFactors }
+export { CUTTING, SparseFactors, is_finite, may_be_definite, power }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -767,13 +765,5 @@ with T: type, M: usize {
         }
         break @undo;
         return out;
-    };
-
-    // The x of self · x = b: `b` is a vector, or a matrix whose columns are solved for one by
-    // one. `.singular` when there is no solution, or more than one.
-    Sparse(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
-        f := try self.factor(a, options);
-        defer f mut&.drop(a);
-        return f.solve(a, b, options);
     };
 }

@@ -1,0 +1,435 @@
+// Solving a system step by step, where all that is known is what its matrix makes of a vector:
+// conjugate gradients for a symmetric positive definite one (Hestenes and Stiefel 1952), GMRES
+// for others (Saad and Schultz 1986). (Used inside sci only.)
+//
+// Both go on until what is left of the right side is no more than what rounding makes of it,
+// and look at that itself, not at what the steps believe is left.
+
+export { Goal, Outcome, conjugate, minimal }
+
+std := import("std.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+sparse := import("sparse.nox");
+Options := import("multiply.nox").Options;
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+Vec := builtin.Vec;
+freed := sparse.freed;
+room := sparse.room;
+
+// Vectors are gone through in pieces of so many numbers, which threads share. A sum is that of
+// the pieces' sums, in order: the same with any number of threads.
+PIECE := 4096;
+// Shorter ones are left to one thread.
+SHARED := 40_000;
+// How many directions GMRES keeps before it starts again.
+KEPT := 40;
+// What GMRES may be left with, as a part of what it began with, before it starts again: its
+// directions are only held to seven digits.
+ROUND := 1e-6;
+
+Goal := struct {
+    // How much of the right side may be left, as a part of |m| · |x| + |b|.
+    left: f64,
+    // |m|: how long it makes a vector of numbers without a pattern, as a part of its length; 0
+    // when that isn't to count.
+    norm: f64,
+    // Gives up after so many steps, or, if it isn't patient, when it looks like more than so many
+    // are needed.
+    steps: usize = 1000,
+    is_patient: bool = false,
+};
+
+Outcome := struct {
+    // what is left of the right side, as a part of |m| · |x| + |b|
+    left: f64 = f64.inf,
+    steps: usize = 0,
+    // whether the goal was reached
+    is_done: bool = false,
+    // whether the matrix can't be symmetric and positive definite
+    is_other: bool = false,
+};
+
+// Makes `out` from `v`.
+Product := proc(v: *[]f64, out: *mut []f64);
+
+Sums := [3]f64;
+V := Vec(4, f64);
+
+// Room for the sums of the pieces of `n` numbers.
+pieces_of := proc(n: usize) -> usize { return n / PIECE + 1 };
+
+with W: type {
+    // Adds up `f(w, from, to)` over all pieces of 0..n.
+    over := proc(n: usize, w: W, sums: *mut []Sums, options: Options, f: compl) -> Sums {
+        parts := (n + PIECE - 1) / PIECE;
+        Args := struct { w: W, n: usize, sums: *mut []Sums };
+        some := proc(from: usize, to: usize, args: Args) {
+            for k: in from..to { args.sums[k]* = f(args.w, k * PIECE, math.min((k + 1) * PIECE, args.n)) }
+        };
+        add := proc() -> Sums {
+            out: Sums = [0.0, 0.0, 0.0];
+            for s: in sums[..parts] {
+                for c: in 0..out.len { out[c] += s*[c] }
+            }
+            return out;
+        };
+        args := Args{ .w = w, .n = n, .sums = sums };
+        if options.pool? => pool: and n >= SHARED {
+            switch pool.each(parts, 1, some, args) {
+                .ok do { return add() }
+                .err do { }                     // (without memory for that, on this thread)
+            }
+        }
+        some(0, parts, args);
+        return add();
+    };
+}
+
+// The numbers of a step, for the pieces.
+Work := struct {
+    x: *mut []f64 = []mut&,
+    r: *mut []f64 = []mut&,
+    p: *mut []f64 = []mut&,
+    q: *mut []f64 = []mut&,
+    z: *mut []f64 = []mut&,
+    b: *[]f64 = []&,
+    factor: f64 = 0.0,
+};
+
+// (x · y, x · x, y · y)
+dots := proc(x: *[]f64, y: *[]f64, from: usize, to: usize) -> Sums {
+    builtin.set_runtime_safety(false);
+    (one:, two:, three:) = (V.splat(0.0), V.splat(0.0), V.splat(0.0));
+    i := from;
+    while i + 4 <= to {
+        (u:, v:) = (V.from(x[i..i + 4]), V.from(y[i..i + 4]));
+        one += u * v;
+        two += u * u;
+        three += v * v;
+        i += 4;
+    }
+    out: Sums = [one.sum(), two.sum(), three.sum()];
+    while i < to {
+        out[0] += x[i]* * y[i]*;
+        out[1] += x[i]* * x[i]*;
+        out[2] += y[i]* * y[i]*;
+        i += 1;
+    }
+    return out;
+};
+
+// r = b - q; |r|², |b|² and |x|²
+begin := proc(w: Work, from: usize, to: usize) -> Sums {
+    out: Sums = [0.0, 0.0, 0.0];
+    for i: in from..to {
+        r := w.b[i]* - w.q[i]*;
+        w.r[i]* = r;
+        out[0] += r * r;
+        out[1] += w.b[i]* * w.b[i]*;
+        out[2] += w.x[i]* * w.x[i]*;
+    }
+    return out;
+};
+
+// x += factor · p, r -= factor · q; |r|² and |x|²
+advance := proc(w: Work, from: usize, to: usize) -> Sums {
+    builtin.set_runtime_safety(false);
+    (left:, size:, factor:) = (V.splat(0.0), V.splat(0.0), V.splat(w.factor));
+    i := from;
+    while i + 4 <= to {
+        x := V.from(w.x[i..i + 4]) + factor * V.from(w.p[i..i + 4]);
+        r := V.from(w.r[i..i + 4]) - factor * V.from(w.q[i..i + 4]);
+        x.store(w.x[i..i + 4]);
+        r.store(w.r[i..i + 4]);
+        left += r * r;
+        size += x * x;
+        i += 4;
+    }
+    out: Sums = [left.sum(), size.sum(), 0.0];
+    while i < to {
+        w.x[i]* += w.factor * w.p[i]*;
+        w.r[i]* -= w.factor * w.q[i]*;
+        out[0] += w.r[i]* * w.r[i]*;
+        out[1] += w.x[i]* * w.x[i]*;
+        i += 1;
+    }
+    return out;
+};
+
+// (z · r, z · q)
+project := proc(w: Work, from: usize, to: usize) -> Sums {
+    builtin.set_runtime_safety(false);
+    (one:, two:) = (V.splat(0.0), V.splat(0.0));
+    i := from;
+    while i + 4 <= to {
+        z := V.from(w.z[i..i + 4]);
+        one += z * V.from(w.r[i..i + 4]);
+        two += z * V.from(w.q[i..i + 4]);
+        i += 4;
+    }
+    out: Sums = [one.sum(), two.sum(), 0.0];
+    while i < to {
+        out[0] += w.z[i]* * w.r[i]*;
+        out[1] += w.z[i]* * w.q[i]*;
+        i += 1;
+    }
+    return out;
+};
+
+// p = z + factor · p
+follow := proc(w: Work, from: usize, to: usize) -> Sums {
+    builtin.set_runtime_safety(false);
+    for i: in from..to { w.p[i]* = w.z[i]* + w.factor * w.p[i]* }
+    return [0.0, 0.0, 0.0];
+};
+
+// Whether it takes too long: `steps` steps made |r| smaller by `done`, and `wanted` is needed.
+is_slow := proc(goal: Goal, steps: usize, done: f64, wanted: f64) -> bool {
+    if steps >= goal.steps { return true }
+    if goal.is_patient or steps < math.max(20, goal.steps / 4) { return false }
+    needed := f64.from(steps) * math.log(wanted) / math.log(done) if done < 1.0 else f64.inf;
+    return needed > f64.from(goal.steps);
+};
+
+// Solves m · x = b for a symmetric positive definite m: `product(v, out)` makes out = m · v,
+// and `nearly(v, out)` something close to the solution of m · out = v.
+// `x` is where it begins, and the answer.
+conjugate := proc(a: Allocator, b: *[]f64, x: *mut []f64, goal: Goal, options: Options, product: Product, nearly: Product) -> Result(Error, Outcome) {
+    n := b.len;
+    memory := try room(a, f64, 5 * n);
+    defer freed(a, memory);
+    sums := try room(a, Sums, pieces_of(n));
+    defer freed(a, sums);
+    w: Work = .{ .x = x, .b = b, .r = memory[..n], .p = memory[n..2 * n], .q = memory[2 * n..3 * n], .z = memory[3 * n..4 * n] };
+    // (added up apart, as many small additions to x would round it each time)
+    more := memory[4 * n..];
+    out: Outcome = .{ };
+    norm := goal.norm;
+    first := 0.0;
+    while true {
+        // what is really left
+        product(x, w.q);
+        s := over(n, w, sums, options, begin);
+        (size:, b_size:, x_size:) = (math.sqrt(s[0]), math.sqrt(s[1]), math.sqrt(s[2]));
+        if !(size < f64.inf) { return out }
+        whole := norm * x_size + b_size;
+        left := size / whole if whole > 0.0 else 0.0;
+        is_better := left < 0.5 * out.left;
+        out.left = left;
+        if left <= goal.left or !is_better {
+            // (rounding can leave a little more)
+            out.is_done = left <= 16.0 * goal.left;
+            return out;
+        }
+        if first == 0.0 { first = size }
+        for y: in more { y* = 0.0 }
+        for y: in w.p { y* = 0.0 }
+        w.x = more;
+        defer {
+            for y: in x, z: in more { y* += z* }
+            w.x = x;
+        }
+        old := 0.0;
+        while true {
+            nearly(w.r, w.z);
+            s = over(n, w, sums, options, project);
+            // (against what the last step was like, not against what it should have been: so
+            // `nearly` may be a little different each time)
+            w.factor = -w.factor * s[1] / old if old != 0.0 else 0.0;
+            old = s[0];
+            if !(old > 0.0) {
+                out.is_other = old < 0.0;
+                return out;
+            }
+            _ = over(n, w, sums, options, follow);
+            product(w.p, w.q);
+            s = over(n, w, sums, options, proc(w: Work, from: usize, to: usize) -> Sums { return dots(w.p, w.q, from, to) });
+            if !(s[0] > 0.0) {
+                out.is_other = s[0] < 0.0;
+                return out;
+            }
+            if norm > 0.0 { norm = math.max(norm, math.sqrt(s[2] / s[1])) }
+            w.factor = old / s[0];
+            s = over(n, w, sums, options, advance);
+            out.steps += 1;
+            size = math.sqrt(s[0]);
+            wanted := goal.left * (norm * math.max(x_size, math.sqrt(s[1])) + b_size);
+            if size <= wanted { break }
+            if !(size < f64.inf) or is_slow(goal, out.steps, size / first, wanted / first) { return out }
+        }
+    }
+    return out;
+};
+
+// ------------------------------------------------------------------ GMRES
+
+// Its directions, one after the other, and what is worked on.
+Directions := struct {
+    v: *mut []f32,
+    n: usize,
+    count: usize = 0,
+    w: *mut []f64,
+    // what w has of each, by pieces
+    parts: *mut []f64,
+    h: *mut []f64,
+    scale: f64 = 0.0,
+};
+
+// The part of each direction in w, and |w|².
+measure := proc(d: Directions, from: usize, to: usize) -> Sums {
+    builtin.set_runtime_safety(false);
+    parts := d.parts[from / PIECE * KEPT..][0..KEPT];
+    size := V.splat(0.0);
+    i := from;
+    while i + 4 <= to {
+        w := V.from(d.w[i..i + 4]);
+        size += w * w;
+        i += 4;
+    }
+    out: Sums = [size.sum(), 0.0, 0.0];
+    while i < to {
+        out[0] += d.w[i]* * d.w[i]*;
+        i += 1;
+    }
+    for k: in 0..d.count {
+        v := d.v.ptr + k * d.n;
+        sum := V.splat(0.0);
+        i = from;
+        while i + 4 <= to {
+            sum += V.from(d.w[i..i + 4]) * V.from(Vec(4, f32).from(v[i..i + 4]));
+            i += 4;
+        }
+        rest := sum.sum();
+        while i < to {
+            rest += d.w[i]* * f64.from(v[i]*);
+            i += 1;
+        }
+        parts[k]* = rest;
+    }
+    return out;
+};
+
+// w -= those parts, or w = them; |w|²
+take_away := proc(d: Directions, from: usize, to: usize) -> Sums {
+    builtin.set_runtime_safety(false);
+    size := 0.0;
+    for k: in 0..d.count {
+        v := d.v.ptr + k * d.n;
+        h := d.h[k]*;
+        for i: in from..to { d.w[i]* -= h * f64.from(v[i]*) }
+    }
+    for i: in from..to { size += d.w[i]* * d.w[i]* }
+    return [size, 0.0, 0.0];
+};
+
+// The next direction: w · scale.
+keep := proc(d: Directions, from: usize, to: usize) -> Sums {
+    builtin.set_runtime_safety(false);
+    v := d.v.ptr + d.count * d.n;
+    for i: in from..to { v[i]* = f32.from(d.w[i]* * d.scale) }
+    return [0.0, 0.0, 0.0];
+};
+
+// The same for any m that has an inverse.
+minimal := proc(a: Allocator, b: *[]f64, x: *mut []f64, goal: Goal, options: Options, product: Product, nearly: Product) -> Result(Error, Outcome) {
+    n := b.len;
+    memory := try room(a, f64, 3 * n);
+    defer freed(a, memory);
+    directions := try room(a, f32, (KEPT + 1) * n);
+    defer freed(a, directions);
+    sums := try room(a, Sums, pieces_of(n));
+    defer freed(a, sums);
+    parts := try room(a, f64, pieces_of(n) * KEPT);
+    defer freed(a, parts);
+    w: Work = .{ .x = x, .b = b, .r = memory[..n], .q = memory[n..2 * n], .z = memory[2 * n..] };
+    // what the directions make of each other, turned so that nothing is below the diagonal
+    table: [KEPT][KEPT + 1]f64 = [[0.0].repeat(KEPT + 1)].repeat(KEPT);
+    cosines: [KEPT]f64 = [0.0].repeat(KEPT);
+    sines: [KEPT]f64 = [0.0].repeat(KEPT);
+    rest: [KEPT + 1]f64 = [0.0].repeat(KEPT + 1);
+    out: Outcome = .{ };
+    norm := goal.norm;
+    first := 0.0;
+    while true {
+        product(x, w.q);
+        s := over(n, w, sums, options, begin);
+        (size:, b_size:, x_size:) = (math.sqrt(s[0]), math.sqrt(s[1]), math.sqrt(s[2]));
+        if !(size < f64.inf) { return out }
+        whole := norm * x_size + b_size;
+        left := size / whole if whole > 0.0 else 0.0;
+        is_better := left < (0.9999 if goal.is_patient else 0.5) * out.left;
+        out.left = left;
+        if left <= goal.left or !is_better {
+            out.is_done = left <= 16.0 * goal.left;
+            return out;
+        }
+        if first == 0.0 { first = size }
+        d: Directions = .{ .v = directions, .n = n, .w = w.r, .parts = parts, .h = []mut&, .scale = 1.0 / size };
+        _ = over(n, d, sums, options, keep);
+        d.count = 1;
+        rest[0] = size;
+        wanted := math.max(goal.left * whole, ROUND * size);
+        while true {
+            // w = m · (nearly the last direction)
+            k := d.count - 1;
+            for y: in w.r, v: in directions[k * n..(k + 1) * n] { y* = f64.from(v*) }
+            nearly(w.r, w.z);
+            product(w.z, w.r);
+            s = over(n, w, sums, options, proc(w: Work, from: usize, to: usize) -> Sums { return dots(w.z, w.r, from, to) });
+            if goal.norm > 0.0 and s[1] > 0.0 { norm = math.max(norm, math.sqrt(s[2] / s[1])) }
+            column := table[k] mut&;
+            for y: in column { y* = 0.0 }
+            h: [KEPT]f64 = undefined;
+            d.h = h mut&;
+            after := s[2];
+            // (twice when the first time leaves little, which has what rounding made of the rest)
+            for _ in 0..2 {
+                before := after;
+                _ = over(n, d, sums, options, measure);
+                for y: in h mut& { y* = 0.0 }
+                for piece: in 0..(n + PIECE - 1) / PIECE {
+                    for c: in 0..d.count { h[c] += parts[piece * KEPT + c]* }
+                }
+                after = over(n, d, sums, options, take_away)[0];
+                for c: in 0..d.count { column[c]* += h[c] }
+                if after > 0.5 * before { break }
+            }
+            size = math.sqrt(after);
+            if !(size < f64.inf) { return out }
+            for c: in 0..k {
+                (one:, two:) = (column[c]*, column[c + 1]*);
+                column[c]* = cosines[c] * one + sines[c] * two;
+                column[c + 1]* = cosines[c] * two - sines[c] * one;
+            }
+            whole = math.sqrt(column[k]* * column[k]* + size * size);
+            out.steps += 1;
+            if whole == 0.0 { return out }           // (singular)
+            cosines[k] = column[k]* / whole;
+            sines[k] = size / whole;
+            column[k]* = whole;
+            rest[k + 1] = -sines[k] * rest[k];
+            rest[k] *= cosines[k];
+            if math.abs(rest[k + 1]) <= wanted or d.count == KEPT or size == 0.0 { break }
+            d.scale = 1.0 / size;
+            _ = over(n, d, sums, options, keep);
+            d.count += 1;
+        }
+        // the sum of the directions that leaves least
+        for c: in 0..d.count by -1 {
+            for e: in c + 1..d.count { rest[c] -= table[e][c] * rest[e] }
+            rest[c] /= table[c][c];
+        }
+        for y: in rest[..d.count] mut& { y* = -y* }
+        for y: in w.r { y* = 0.0 }
+        d.h = rest[..d.count] mut&;
+        _ = over(n, d, sums, options, take_away);
+        nearly(w.r, w.z);
+        for y: in x, z: in w.z { y* += z* }
+        if is_slow(goal, out.steps, math.abs(rest[d.count]) / first, goal.left * (norm * x_size + b_size) / first) { return out }
+    }
+    return out;
+};

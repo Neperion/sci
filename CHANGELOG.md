@@ -28,6 +28,10 @@
 - Sparse matrices: `Sparse`, made from entries in any order or from diagonals; products with
   vectors, matrices and each other; `solve`, `factor` and `renew` for systems with up to millions of
   unknowns, symmetric or not.
+- The largest systems are solved step by step where that is faster, which `Sparse.solve` finds out
+  by itself: heat, flows and bodies in space of a million unknowns in a few seconds. `solver` gets
+  ready for many right sides, and `solve_by_steps` needs no matrix, only a procedure that says
+  what it makes of a vector.
 - NumPy's `.npy` files, read and written.
 - `cholesky` says `.not_symmetric` when the two halves of the matrix differ.
 - QR of f32 matrices whose columns are almost the same: columns that rounding

@@ -92,6 +92,17 @@ main := proc() -> Result(sci.Error) {
     steep := try sci.Sparse(f64).from_diagonals(a, [400, 400], [-1, 0]&, [-10.1, 1.0]&);
     many := try Vector(f64).full(a, [400], 0.1);
     say("each 10.1 times the last, all .1"&, steep.solve(a, try steep.mul(a, many)));
+
+    // step by step
+    ones: [900]f64 = [1.0].repeat(900);
+    warm: [900]f64 = [0.0].repeat(900);
+    layers_of(ones&, warm mut&);
+    top := try sci.solve_by_steps(a, warm&, layers_of);
+    println(f"{"above layers of felt, 1"&#<34}{top.at([899])}");
+    ends := [0.0].repeat(1000);
+    row_of(0.5, [1.0].repeat(1000)&, ends mut&);
+    blown := try sci.solve_by_steps(a, ends&, proc(x:, out:) -> { row_of(0.5, x, out) });
+    println(f"{"not symmetric, 1 at both ends"&#<34}{blown.at([0])} {blown.at([999])}");
     n := 200;
     grid := try sci.Sparse(f64).from_diagonals(a, [n * n, n * n], [-200, -1, 0, 1, 200]&, [-1.0, -1.0, 4.1, -1.0, -1.0]&);
     grid.items[1]* *= 1.0 + 1e-15;
@@ -145,6 +156,29 @@ main := proc() -> Result(sci.Error) {
         println(f"{"errors, each value off by "&}{off#<8}{f.errors&.fmt()}");
     }
     return .ok;
+};
+
+// What flows between 30 rows of 30 points on a warm floor, where every other ten rows are of felt.
+layers_of := proc(x: *[]f64, out: *mut []f64) {
+    ease := proc(row: usize) -> f64 { return 1e-4 if row / 10 % 2 == 1 else 1.0 };
+    for i: in 0..900 {
+        (row:, k:) = (i / 30, ease(i / 30));
+        sum := 0.0;
+        if i % 30 > 0 { sum += k * (x[i]* - x[i - 1]*) }
+        if i % 30 < 29 { sum += k * (x[i]* - x[i + 1]*) }
+        if row == 0 { sum += 2.0 * k * x[i]* } else { sum += 2.0 * k * ease(row - 1) / (k + ease(row - 1)) * (x[i]* - x[i - 30]*) }
+        if row < 29 { sum += 2.0 * k * ease(row + 1) / (k + ease(row + 1)) * (x[i]* - x[i + 30]*) }
+        out[i]* = sum;
+    }
+};
+
+// What flows along a row of points, and more of it one way when there is wind.
+row_of := proc(wind: f64, x: *[]f64, out: *mut []f64) {
+    for i: in 0..x.len {
+        out[i]* = 2.0 * x[i]*;
+        if i > 0 { out[i]* -= (1.0 + wind) * x[i - 1]* }
+        if i + 1 < x.len { out[i]* -= (1.0 - wind) * x[i + 1]* }
+    }
 };
 
 lowest := proc(what: *str, found: Result(sci.Error, sci.Minimum)) {

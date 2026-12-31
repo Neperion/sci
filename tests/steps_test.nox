@@ -1,0 +1,463 @@
+// Systems of equations solved step by step, against the direct way and answers that are known.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+nets := import("nets.nox");
+points := import("../sci/points.nox");
+sparse_steps := import("../sci/sparse_steps.nox");
+math := std.math;
+testing := std.testing;
+Allocator := std.mem.Allocator;
+Entry := sci.Entry;
+Options := sci.Options;
+Sparse := sci.Sparse;
+Vector := sci.Vector;
+expect := testing.expect;
+expect_equal := testing.expect_equal;
+expect_equal_slices := testing.expect_equal_slices;
+Error := union { std: std.Error, sci: sci.Error };
+
+NONE := u32.max;
+NO_ORDER: *[]u32 = []&;
+
+// Memory that is full of what isn't a number, wherever nothing has been written.
+nan_vtable := std.mem.AllocatorVTable{
+    .alloc = proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+        child := (*Allocator).from(ctx);
+        at := child*.vtable*.alloc*(child*.ctx, len, alignment)? orelse return null;
+        for x: in at[..len] { x* = 0xff }
+        return at;
+    }&,
+    .resize = proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+        child := (*Allocator).from(ctx);
+        old := memory.len;
+        at := child*.vtable*.resize*(child*.ctx, memory, alignment, new_len)? orelse return null;
+        for i: in old..math.max(old, new_len) { at[i]* = 0xff }
+        return at;
+    }&,
+    .free = proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+        child := (*Allocator).from(ctx);
+        child*.vtable*.free*(child*.ctx, memory, alignment);
+    }&,
+};
+
+with T: type {
+    // The answer by steps alone, whatever the size; null when they give up.
+    by_steps := proc(a: Allocator, m: Sparse(T), order: *[]u32, b: Vector(T), options: Options) -> Result(sci.Error, ?Vector(T)) {
+        s := (try sparse_steps.begin(a, m, order, 100.0, options))? orelse return null;
+        defer s mut&.drop(a);
+        return sparse_steps.solve_by(s mut&, a, b, options);
+    };
+
+    // How far x is from the x of m · x = b, in units of what rounding m and b makes of it at
+    // most: the backward error, in last digits.
+    amiss := proc(m: Sparse(T), x: Vector(T), b: Vector(T)) -> f64 {
+        (left:, size:, most:, asked:) = (0.0, 0.0, 0.0, 0.0);
+        for i: in 0..m.shape[0] {
+            row := m.row(i);
+            sum := -f64.from(b.memory[i]*);
+            for j: in row.columns, y: in row.items {
+                sum += f64.from(y*) * f64.from(x.memory[j*]*);
+                size += f64.from(y*) * f64.from(y*);
+            }
+            left += sum * sum;
+            asked += f64.from(b.memory[i]*) * f64.from(b.memory[i]*);
+            most += f64.from(x.memory[i]*) * f64.from(x.memory[i]*);
+        }
+        whole := math.sqrt(size * most) + math.sqrt(asked);
+        return math.sqrt(left) / whole * math.pow(2.0, 23.0 if T == f32 else 52.0) if whole > 0.0 else 0.0;
+    };
+}
+
+// Numbers from -0.3 to 0.7.
+numbers := proc(T: type, a: Allocator, random: std.random.Random, n: usize) -> Result(sci.Error, Vector(T)) {
+    return Vector(T).build(a, [n], proc(_:) -> { return random.float(T) - 0.3 });
+};
+
+// The matrix whose unknown i is the number `names[i]` of the new one, or none, and in units
+// `sizes[i]` times as small.
+renamed := proc(a: Allocator, m: Sparse(f64), names: *[]u32, sizes: *[]f64) -> Result(sci.Error, Sparse(f64)) {
+    list: std.List(Entry(f64)) = .{ };
+    defer list mut&.drop(a);
+    n: usize = 0;
+    for i: in 0..m.shape[0] {
+        if names[i]* == NONE { continue }
+        n += 1;
+        row := m.row(i);
+        for j: in row.columns, x: in row.items {
+            if names[j*]* == NONE { continue }
+            try list mut&.append(a, .{ .row = names[i]*, .column = names[j*]*, .item = x* * sizes[i]* * sizes[j*]* });
+        }
+    }
+    return Sparse(f64).from_entries(a, [n, n], list.elems);
+};
+
+// What flows between the points of `pieces` blocks of n x n x n points, and nowhere else: only
+// what differs between two of them matters. With wind, what one loses the next one gets.
+closed := proc(a: Allocator, n: usize, pieces: usize, wind: f64) -> Result(sci.Error, Sparse(f64)) {
+    list: std.List(Entry(f64)) = .{ };
+    defer list mut&.drop(a);
+    count := pieces * n * n * n;
+    for i: in 0..count {
+        step: usize = 1;
+        for axis: in 0..usize.from(3) {
+            if i / step % n + 1 < n {
+                (j:, w:) = (i + step, wind if axis == 0 else 0.0);
+                try list mut&.append(a, .{ .row = i, .column = i, .item = 1.0 + w });
+                try list mut&.append(a, .{ .row = i, .column = j, .item = -1.0 });
+                try list mut&.append(a, .{ .row = j, .column = j, .item = 1.0 });
+                try list mut&.append(a, .{ .row = j, .column = i, .item = -1.0 - w });
+            }
+            step *= n;
+        }
+    }
+    return Sparse(f64).from_entries(a, [count, count], list.elems);
+};
+
+test_as_exact_as_the_direct_way := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(5);
+    random := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    for which: in 0..5 {
+        m := try nets.solid(f64, a, 9) if which == 4 else try nets.grid(f64, a, 13, 3, 0.3 * f64.from(which)) if which < 3 else try nets.grid(f64, a, 45, 2, 0.0);
+        defer m mut&.drop(a);
+        b := try numbers(f64, a, random, m.shape[0]);
+        defer b mut&.drop(a);
+        x := (try by_steps(a, m, NO_ORDER, b, .{ }))? orelse return .{ .err = .{ .std = testing.fail() } };
+        defer x mut&.drop(a);
+        try expect(amiss(m, x, b) < 16.0);
+        f := try m.factor(a);
+        defer f mut&.drop(a);
+        y := try f.solve(a, b);
+        defer y mut&.drop(a);
+        for u: in x.memory, v: in y.memory { try testing.expect_near(u*, v*, 1e-9) }
+        // and the same with threads, to the last bit
+        z := (try by_steps(a, m, NO_ORDER, b, .{ .pool = pool }))? orelse return .{ .err = .{ .std = testing.fail() } };
+        defer z mut&.drop(a);
+        try expect_equal_slices(x.memory, z.memory);
+    }
+    return .ok;
+};
+
+// What is in memory before must not matter.
+test_nothing_is_read_before_it_is_written := proc() -> Result(Error) {
+    a := testing.allocator;
+    full: Allocator = .{ .ctx = usize.from(a&), .vtable = nan_vtable& };
+    for which: in 0..4 {
+        m := try nets.solid(f64, a, 9) if which == 3 else try nets.grid(f64, a, 26, 3, 0.5) if which == 2 else try nets.grid(f64, a, 13, 3, 0.4 * f64.from(which));
+        defer m mut&.drop(a);
+        ones := try Vector(f64).full(a, [m.shape[0]], 1.0);
+        defer ones mut&.drop(a);
+        x := (try by_steps(a, m, NO_ORDER, ones, .{ }))? orelse return .{ .err = .{ .std = testing.fail() } };
+        defer x mut&.drop(a);
+        y := (try by_steps(full, m, NO_ORDER, ones, .{ }))? orelse return .{ .err = .{ .std = testing.fail() } };
+        defer y mut&.drop(full);
+        try expect_equal_slices(x.memory, y.memory);
+    }
+    x := try sci.solve_by_steps(full, [1.0, 2.0, 3.0]&, proc(x:, out:) -> {
+        for y: in x, z: in out, i: in 1.. { z* = y* * f64.from(i) }
+    });
+    defer x mut&.drop(full);
+    for y: in x.memory { try testing.expect_near(y*, 1.0, 1e-15) }
+    return .ok;
+};
+
+// Random ones, which the steps may give up but never get wrong.
+test_random_systems := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(6);
+    random := r mut&.random();
+    solved := 0;
+    for turn: in 0..300 {
+        n := 1 + random.below(usize, 12) if turn % 10 == 0 else 501 + random.below(usize, 1000);
+        m := try nets.some(f64, a, random, 4 + turn % 2 if turn % 3 > 0 else turn / 3 % nets.KINDS, n);
+        defer m mut&.drop(a);
+        if turn % 3 == 2 {
+            // more goes one way than the other
+            for i: in 0..n {
+                row := m.row(i);
+                for j: in row.columns, x: in row.items {
+                    if j* != i { x* *= random.float(f64) }
+                }
+            }
+        }
+        b := try numbers(f64, a, random, n);
+        defer b mut&.drop(a);
+        x := (try by_steps(a, m, NO_ORDER, b, .{ }))? orelse continue;
+        defer x mut&.drop(a);
+        solved += 1;
+        try expect(amiss(m, x, b) < 64.0);
+        f := try m.factor(a);
+        defer f mut&.drop(a);
+        try expect(!f.is_singular());
+    }
+    try expect(solved > 50);
+    return .ok;
+};
+
+// The same system in units of all sizes, numbered in any order, upside down, and with some
+// numbers known.
+test_other_words_for_it := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(7);
+    random := r mut&.random();
+    for which: in 0..2 {
+        m := try nets.solid(f64, a, 8) if which == 1 else try nets.grid(f64, a, 13, 3, 0.0);
+        defer m mut&.drop(a);
+        n := m.shape[0];
+        names := try Vector(u32).new(a, [n]);
+        defer names mut&.drop(a);
+        sizes := try Vector(f64).new(a, [n]);
+        defer sizes mut&.drop(a);
+        for way: in 0..6 {
+            for i: in 0..n { (names.memory[i]*, sizes.memory[i]*) = (u32.from(i), 1.0) }
+            if way == 1 {
+                for x: in sizes.memory { x* = math.pow(10.0, 8.0 * random.float(f64) - 4.0) }
+            }
+            if way == 2 {
+                for x: in sizes.memory, i: in 0.. { x* = [1.0, 1e-9, 1e9][i % 3] }
+            }
+            if way == 3 and which == 0 { random.shuffle(names.memory) }
+            if way == 4 {
+                count: u32 = 0;
+                for name: in names.memory, i: in 0.. {
+                    // (one direction of a side, or some points)
+                    is_known := i < n / 9 and i % 3 == 0 if which == 1 else random.below(u32, 20) == 0;
+                    name* = NONE if is_known else count;
+                    if !is_known { count += 1 }
+                }
+            }
+            other := try renamed(a, m, names.memory, sizes.memory);
+            defer other mut&.drop(a);
+            if way == 5 {
+                for x: in other.items { x* = -x* }
+            }
+            b := try numbers(f64, a, random, other.shape[0]);
+            defer b mut&.drop(a);
+            spread := try points.spread_of(a, other);
+            defer a.free(spread.order);
+            x := (try by_steps(a, other, spread.order, b, .{ }))? orelse return .{ .err = .{ .std = testing.fail() } };
+            defer x mut&.drop(a);
+            f := try other.factor(a);
+            defer f mut&.drop(a);
+            y := try f.solve(a, b);
+            defer y mut&.drop(a);
+            most := 0.0;
+            for u: in y.memory { most = math.max(most, math.abs(u*)) }
+            for u: in x.memory, v: in y.memory { try testing.expect_near(u*, v*, 1e-8 * math.abs(v*) + 1e-9 * most) }
+        }
+    }
+    return .ok;
+};
+
+test_points := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try nets.solid(f64, a, 6);
+    defer m mut&.drop(a);
+    n := m.shape[0];
+    names := try Vector(u32).new(a, [n]);
+    defer names mut&.drop(a);
+    sizes := try Vector(f64).new(a, [n]);
+    defer sizes mut&.drop(a);
+    for x: in sizes.memory { x* = 1.0 }
+    for way: in 0..3 {
+        // side by side, first all along x and then the others, or with some of them known
+        count: u32 = 0;
+        for name: in names.memory, i: in 0.. {
+            is_known := way == 2 and (i % 21 == 4 or i % 33 == 3);
+            name* = NONE if is_known else u32.from(i % 3 * (n / 3) + i / 3) if way == 1 else count;
+            if !is_known { count += 1 }
+        }
+        other := try renamed(a, m, names.memory, sizes.memory);
+        defer other mut&.drop(a);
+        p := try points.find_points(a, other, NO_ORDER);
+        defer p mut&.drop(a);
+        try expect_equal(p.size, 3);
+        try expect_equal(p.unknowns.len, n);
+        for i: in 0..n { try expect_equal(p.unknowns[i]*, names.memory[i]*) }
+    }
+    grid := try nets.grid(f64, a, 12, 3, 0.0);
+    defer grid mut&.drop(a);
+    p := try points.find_points(a, grid, NO_ORDER);
+    defer p mut&.drop(a);
+    try expect_equal(p.size, 1);
+    return .ok;
+};
+
+// Those without an answer, or with many, are never solved by steps, also when what is asked for
+// has one.
+test_singular := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(8);
+    random := r mut&.random();
+    for which: in 0..7 {
+        m := try closed(a, 11, 1, 0.0) if which == 0 else try closed(a, 8, 3, 0.0) if which == 1 else try closed(a, 11, 1, 0.3) if which == 2 else try nets.body(f64, a, [8, 8, 8], proc(_:, _:, _:) -> { return false }) if which == 3 else try nets.body(f64, a, [8, 8, 8], proc(x:, _:, z:) -> { return x == 0 and z == 0 }) if which == 4 else try nets.body(f64, a, [8, 8, 8], proc(x:, y:, z:) -> { return x == 0 and y == 0 and z == 0 }) if which == 5 else try nets.body(f64, a, [8, 8, 8], proc(x:, y:, _:) -> { return x == 4 and y == 4 }); // it can turn around an edge, around a corner, or around a line through it
+        defer m mut&.drop(a);
+        any := try numbers(f64, a, random, m.shape[0]);
+        defer any mut&.drop(a);
+        good := try m.mul(a, any);
+        defer good mut&.drop(a);
+        for b: in [any, good] {
+            x := try by_steps(a, m, NO_ORDER, b, .{ });
+            try expect(x == null);
+        }
+    }
+    return .ok;
+};
+
+// Large enough that `solve` takes the steps by itself.
+test_large := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(9);
+    random := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    m := try nets.grid(f64, a, 38, 3, 0.0);
+    defer m mut&.drop(a);
+    n := m.shape[0];
+    answers := try sci.Matrix(f64).build(a, [n, 2], proc(_:) -> { return random.float(f64) });
+    defer answers mut&.drop(a);
+    b := try m.mul(a, answers);
+    defer b mut&.drop(a);
+    x := try m.solve(a, b);
+    defer x mut&.drop(a);
+    y := try m.solve(a, b, .{ .pool = pool });
+    defer y mut&.drop(a);
+    try expect_equal_slices(x.memory, y.memory);
+    for u: in x.memory, v: in answers.memory { try testing.expect_near(u*, v*, 1e-10) }
+
+    s := try m.solver(a);
+    defer s mut&.drop(a);
+    one := b.column(1);
+    z := try s mut&.solve(a, one);
+    defer z mut&.drop(a);
+    for i: in 0..n { try testing.expect_near(z.at([i]), answers.at([i, 1]), 1e-10) }
+    try expect(s mut&.solve(a, one.part(0, 0, n - 1)).err == .shape_mismatch);
+    z.memory[7]* = f64.nan;
+    try expect(s mut&.solve(a, z).err == .not_finite);
+
+    // twice the matrix, half the answer
+    for u: in m.items { u* *= 2.0 }
+    try s mut&.renew(a, m);
+    half := try s mut&.solve(a, one);
+    defer half mut&.drop(a);
+    for i: in 0..n { try testing.expect_near(half.at([i]), 0.5 * answers.at([i, 1]), 1e-10) }
+    return .ok;
+};
+
+// When the steps take too long, the matrix is taken apart after all.
+test_gives_up := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(10);
+    random := r mut&.random();
+    m := try nets.grid(f64, a, 12, 3, 0.0);
+    defer m mut&.drop(a);
+    b := try numbers(f64, a, random, m.shape[0]);
+    defer b mut&.drop(a);
+    found := (try sparse_steps.begin(a, m, NO_ORDER, 100.0, .{ }))? orelse return .{ .err = .{ .std = testing.fail() } };
+    found.patience = 3;
+    s: sci.SparseSolver(f64) = .{ .steps = found, .m = try m.copy(a) };
+    defer s mut&.drop(a);
+    for _ in 0..2 {
+        x := try s mut&.solve(a, b);
+        defer x mut&.drop(a);
+        try expect(s.steps == null and s.factors != null and s.m == null);
+        try expect(amiss(m, x, b) < 8.0);
+    }
+    return .ok;
+};
+
+test_f32 := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(11);
+    random := r mut&.random();
+    for which: in 0..3 {
+        m := try nets.solid(f32, a, 8) if which == 2 else try nets.grid(f32, a, 12, 3, 0.5 * f32.from(which));
+        defer m mut&.drop(a);
+        b := try numbers(f32, a, random, m.shape[0]);
+        defer b mut&.drop(a);
+        x := (try by_steps(a, m, NO_ORDER, b, .{ }))? orelse return .{ .err = .{ .std = testing.fail() } };
+        defer x mut&.drop(a);
+        try expect(amiss(m, x, b) < 2.0);
+    }
+    return .ok;
+};
+
+test_only_a_procedure := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(12);
+    random := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    for which: in 0..4 {
+        m := try nets.grid(f64, a, 40, 2, [0.0, 0.4, 0.0, 0.0][which]);
+        defer m mut&.drop(a);
+        n := m.shape[0];
+        if which == 2 {
+            // very different sizes, for which the diagonal is there
+            for i: in 0..n {
+                row := m.row(i);
+                for j: in row.columns, x: in row.items { x* *= math.pow(10.0, 2.0 * f64.from(i % 3 + j* % 3)) }
+            }
+        }
+        b := try numbers(f64, a, random, n);
+        defer b mut&.drop(a);
+        diagonal := try Vector(f64).build(a, [n], proc(at:) -> { return m.at([at[0], at[0]]) });
+        defer diagonal mut&.drop(a);
+        go := proc(x: *[]f64, out: *mut []f64) {
+            for i: in 0..n {
+                row := m.row(i);
+                sum := 0.0;
+                for j: in row.columns, y: in row.items { sum += y* * x[j*]* }
+                out[i]* = sum;
+            }
+        };
+
+        exact := try sci.solve_by_steps(a, b.memory, go, .{ .diagonal = diagonal.memory });
+        defer exact mut&.drop(a);
+        try expect(amiss(m, exact, b) < 16.0);
+        shared := try sci.solve_by_steps(a, b.memory, go, .{ .diagonal = diagonal.memory, .pool = pool });
+        defer shared mut&.drop(a);
+        try expect_equal_slices(exact.memory, shared.memory);
+        near := try sci.solve_by_steps(a, b.memory, go, .{ .diagonal = diagonal.memory, .tolerance = 1e-6 });
+        defer near mut&.drop(a);
+        made := try m.mul(a, near);
+        defer made mut&.drop(a);
+        (left:, all:) = (0.0, 0.0);
+        for u: in made.memory, v: in b.memory {
+            left += (u* - v*) * (u* - v*);
+            all += v* * v*;
+        }
+        try expect(math.sqrt(left / all) <= 1.1e-6);
+        try expect(sci.solve_by_steps(a, b.memory, go, .{ .steps = 5 }).err == .no_convergence);
+        try expect(sci.solve_by_steps(a, b.memory, go, .{ .diagonal = diagonal.memory[1..] }).err == .shape_mismatch);
+        b.memory[3]* = f64.inf;
+        try expect(sci.solve_by_steps(a, b.memory, go).err == .not_finite);
+    }
+    // symmetric, but it makes some vectors point the other way
+    turned := try sci.solve_by_steps(a, [1.0, 2.0, 3.0]&, proc(x:, out:) -> {
+        (out[0]*, out[1]*, out[2]*) = (x[1]*, x[0]*, -x[2]*);
+    });
+    defer turned mut&.drop(a);
+    for u: in turned.memory, v: f64 in [2.0, 1.0, -3.0] { try testing.expect_near(u*, v, 1e-14) }
+    // nothing to solve, nothing asked for, and no answer
+    none := try sci.solve_by_steps(a, []&, proc(_x:, _out:) -> { });
+    defer none mut&.drop(a);
+    try expect_equal(none.memory.len, 0);
+    zero := try sci.solve_by_steps(a, [0.0, 0.0]&, proc(x:, out:) -> { std.mem.copy(out, x) });
+    defer zero mut&.drop(a);
+    try expect_equal_slices(zero.memory, [0.0, 0.0]&);
+    ends := proc(x: *[]f64, out: *mut []f64) {
+        for i: in 0..x.len {
+            sum := 0.0;
+            if i > 0 { sum += x[i]* - x[i - 1]* }
+            if i + 1 < x.len { sum += x[i]* - x[i + 1]* }
+            out[i]* = sum;
+        }
+    };
+    without := sci.solve_by_steps(a, [1.0, 2.0, 3.0, 5.0]&, ends);
+    try expect(without.err == .no_convergence or without.err == .singular);
+    return .ok;
+};
