@@ -43,13 +43,9 @@ the same mistakes made in NumPy, Julia and Fortran.
 
 ## Getting started
 
-sci needs a Nox newer than its last release, built from the repository; for now
-from its branch `claude/sci-needs`, until what sci needs is merged
-([383](https://github.com/Neperion/nox/pull/383),
-[384](https://github.com/Neperion/nox/pull/384),
-[398](https://github.com/Neperion/nox/pull/398) and
-[418](https://github.com/Neperion/nox/pull/418) with those before it). In a folder of your
-program:
+sci needs a Nox newer than its last release, built from the
+[main branch of its repository](https://github.com/Neperion/nox). In a folder of
+your program:
 
 ```
 nox fetch --save sci https://github.com/Neperion/sci/archive/main.tar.gz
