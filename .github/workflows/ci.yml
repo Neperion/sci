@@ -26,9 +26,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Neperion/nox
-          # Nox's main branch with the changes that sci needs and that aren't
-          # in it yet. To be removed when they are.
-          ref: claude/sci-needs
           path: nox
       - id: nox
         run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
