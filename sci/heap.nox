@@ -1,0 +1,87 @@
+// Things numbered from 0, of which the one with the least key comes out first. Unlike in
+// `std`'s, the key of one that is waiting can change. (Used inside sci only.)
+
+export { Heap }
+
+NONE := import("pattern.nox").NONE;
+
+// Make one with `place` full of `NONE`. Each array has an item for each thing.
+Heap := proc(K: type) -> type {
+    return struct {
+        keys: *mut []K,
+        // the things that wait, each no later than the two at twice its place
+        list: *mut []u32,
+        // where each thing is in `list`, `NONE` for those that aren't
+        place: *mut []u32,
+        count: usize = 0,
+    };
+};
+
+with K: type {
+    // Puts thing `j` where `key` belongs, whether it waited already or not.
+    Heap(K).set := proc(this: *mut Self, j: u32, key: K) {
+        this*.keys[j]* = key;
+        if this*.place[j]* == NONE {
+            this*.count += 1;
+            this.rise(j, this*.count - 1);
+        } else {
+            this.settle(j, usize.from(this*.place[j]*));
+        }
+    };
+
+    // Takes out the first one. There must be one.
+    Heap(K).take := proc(this: *mut Self) -> u32 {
+        first := this*.list[0]*;
+        this.remove(first);
+        return first;
+    };
+
+    // Takes out thing `j`, if it waits.
+    Heap(K).remove := proc(this: *mut Self, j: u32) {
+        at := this*.place[j]*;
+        if at == NONE {
+            return;
+        }
+        this*.place[j]* = NONE;
+        this*.count -= 1;
+        if at < this*.count { this.settle(this*.list[this*.count]*, usize.from(at)) }
+    };
+
+    // Moves thing `j` from place `at` to where it belongs.
+    Heap(K).settle := proc(this: *mut Self, j: u32, at: usize) {
+        h := this*;
+        key := h.keys[j]*;
+        if at > 0 and key < h.keys[h.list[(at - 1) / 2]*]* {
+            this.rise(j, at);
+            return;
+        }
+        to := at;
+        while 2 * to + 1 < h.count {
+            down := 2 * to + 1;
+            if down + 1 < h.count and h.keys[h.list[down + 1]*]* < h.keys[h.list[down]*]* { down += 1 }
+            other := h.list[down]*;
+            if key <= h.keys[other]* { break }
+            h.list[to]* = other;
+            h.place[other]* = u32.from(to);
+            to = down;
+        }
+        h.list[to]* = j;
+        h.place[j]* = u32.from(to);
+    };
+
+    Heap(K).rise := proc(this: *mut Self, j: u32, at: usize) {
+        h := this*;
+        key := h.keys[j]*;
+        to := at;
+        while to > 0 {
+            up := (to - 1) / 2;
+            other := h.list[up]*;
+            if h.keys[other]* <= key { break }
+            h.list[to]* = other;
+            h.place[other]* = u32.from(to);
+            to = up;
+        }
+        h.list[to]* = j;
+        h.place[j]* = u32.from(to);
+    };
+}

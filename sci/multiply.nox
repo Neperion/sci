@@ -10,7 +10,7 @@
 // they are read, and a small *kernel* multiplies two strips with every number
 // it works on kept in registers. The kernel is chosen in `kernels.nox`.
 
-export { Options, SHARED, add_product, add_below, add_scaled, share, replace_by_product }
+export { Options, SHARED, add_product, add_above, add_below, add_scaled, share, replace_by_product }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -167,6 +167,12 @@ with T: type {
         return add_part(a, out, k, x, y, .below, options);
     };
 
+    // The same, only the items on and above the diagonal, of an `out` that may be wider than
+    // it is high; and some below it get something.
+    add_above := proc(a: Allocator, out: Matrix(T), k: T, x: Matrix(T), y: Matrix(T), options: Options) -> Result(Error) {
+        return add_part(a, out, k, x, y, .above, options);
+    };
+
     // out = x · y, where `out` may be one of the two: what is read of it is copied before
     // anything is written there. `x` has no more than DEPTH columns.
     replace_by_product := proc(a: Allocator, out: Matrix(T), x: Matrix(T), y: Matrix(T), options: Options) -> Result(Error) {
@@ -183,7 +189,7 @@ with T: type {
         if columns == 1 and what != .instead {
             return add_to_vector(out.column(0), k, x, y.column(0), options);
         }
-        if what != .below and columns > 1 and (rows == 1 or math.abs(out.strides[1]) > math.abs(out.strides[0])) {
+        if what != .below and what != .above and columns > 1 and (rows == 1 or math.abs(out.strides[1]) > math.abs(out.strides[0])) {
             // the kernel writes rows: of a transposed result, (x·y)ᵀ = yᵀ·xᵀ
             return add_part(a, out.transpose(), k, y.transpose(), x.transpose(), what, options);
         }
@@ -230,7 +236,8 @@ with T: type {
                     .packed_y = strips,
                     .packed_x = buffer[..block_room * rooms],
                     .room = 0 if rooms == 1 else block_room,
-                    .diagonal = left if what == .below else null,
+                    .diagonal = left if what == .below or what == .above else null,
+                    .above = what == .above,
                     .instead = what == .instead,
                 };
                 if pool? => on: {
@@ -249,8 +256,8 @@ with T: type {
 }
 
 // What becomes of the items of the result: the product is added to all of them, or to those
-// on and below the diagonal, or takes their place.
-What := union { all:, below:, instead: };
+// on and below the diagonal or on and above it, or takes their place.
+What := union { all:, below:, above:, instead: };
 
 // One round of `add_product`: a part of `x` no deeper than DEPTH, times one of
 // `y` no wider than COLUMNS.
@@ -268,9 +275,10 @@ Work := proc(T: type) -> type {
         packed_x: *mut []T,
         // from one block's room in `packed_x` to the next's
         room: usize,
-        // to make only what is on and below the diagonal: the row that has its
-        // item of the diagonal in column 0
+        // to make only what is on one side of the diagonal: the row that has its
+        // item of the diagonal in column 0, and which side
         diagonal: ?usize,
+        above: bool,
         // whether the product takes the place of what is in `out`
         instead: bool,
     };
@@ -304,7 +312,14 @@ with T: type {
         for block: in from..to {
             top := block * work.block;
             count := math.min(work.block, rows - top);
-            if work.diagonal? => first: {
+            begin: usize = 0;
+            if work.diagonal? => first: and work.above {
+                whole := work.kernel.registers * work.kernel.lane;
+                begin = (top - math.min(first, top)) / whole * whole;
+                if begin >= columns {
+                    continue;
+                }
+            } else if work.diagonal? => first: {
                 if top + count <= first {
                     continue;
                 }
@@ -323,7 +338,7 @@ with T: type {
                     }
                 }
             }
-            j: usize = 0;
+            j := begin;
             while j < end {
                 wide := width(work.kernel, columns - j);
                 run := work.kernel.run[wide / work.kernel.lane - 1];
@@ -332,8 +347,10 @@ with T: type {
                 for tile_at: in 0..parts(count, high) {
                     i := tile_at * high;
                     m := math.min(high, count - i);
-                    if work.diagonal? => first: and top + i + m <= first + j {
-                        continue;
+                    if work.diagonal? => first: {
+                        if work.above and top + i >= first + j + n or !work.above and top + i + m <= first + j {
+                            continue;
+                        }
                     }
                     from := packed[i * depth..].ptr;
                     to_here := work.out.data + isize.from(top + i) * step[0] + isize.from(j) * step[1];

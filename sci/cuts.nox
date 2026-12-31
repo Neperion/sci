@@ -1,0 +1,802 @@
+// Where to cut a large system in two so that few unknowns lie on the cut, and the halves
+// again, and so on: solving for what is on the cuts last keeps the parts from filling each
+// other ("nested dissection", George 1973). For a body of n points in space this takes work
+// that grows with n², while the order of the fewest neighbours takes ever more. (Used inside
+// sci only.)
+//
+// A cut is found on a small copy of the net first, in which neighbours are joined two by
+// two again and again, and is then improved on each larger copy by moving unknowns across it
+// one at a time, also ones that make it worse if that leads to a better one (Hendrickson and
+// Leland 1995; Karypis and Kumar 1998; Fiduccia and Mattheyses 1982).
+
+export { cut_up }
+
+std := import("std.nox");
+errors := import("errors.nox");
+Guarded := import("guarded.nox").Guarded;
+Heap := import("heap.nox").Heap;
+multiply := import("multiply.nox");
+pattern := import("pattern.nox");
+sparse := import("sparse.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+NONE := pattern.NONE;
+Options := multiply.Options;
+Pattern := pattern.Pattern;
+freed := sparse.freed;
+room := sparse.room;
+
+// Parts of so many unknowns or fewer are left whole: the order of the fewest neighbours is as
+// good for them.
+WHOLE := 2000;
+// The first cut is made with about so many nodes.
+COARSEST := 60;
+// How many first cuts are tried.
+TRIES := 8;
+// How often a net this many times smaller than the first one is cut anew, by joining other
+// neighbours, for the best of all.
+ROUNDS := 5;
+SMALLER := 30;
+// The neighbours of the nodes of a net smaller than this are joined in a random order.
+MIXED := 20_000;
+// How much a tie that is cut counts, beside an unknown on the cut and all its ties.
+TIED := 0.5;
+// The larger side of a cut has at most this part of the whole.
+UNEVEN := 0.6;
+// and before there is a cut
+EVEN := 0.55;
+// A search for a better cut ends after so many moves for each node on the cut, or in all,
+// without one.
+PATIENCE := 2;
+MOST_PATIENCE := 300;
+// What is on the cut, rather than on side 0 or 1.
+CUT := u8.from(2);
+
+// A net of nodes that stand for `weights` unknowns each, whose `ties` say how many neighbours
+// were joined to one. The neighbours of node i are `others[starts[i]..starts[i + 1]]`.
+Net := struct {
+    starts: *mut []usize = []mut&,
+    others: *mut []u32 = []mut&,
+    ties: *mut []u32 = []mut&,
+    weights: *mut []u32 = []mut&,
+};
+
+Net.len := proc(self: Self) -> usize { return self.weights.len };
+
+Net.new := proc(a: Allocator, nodes: usize, ends: usize) -> Result(Error, Self) {
+    out: Self = .{ };
+    @undo defer out mut&.drop(a);
+    out.starts = try room(a, usize, nodes + 1);
+    out.weights = try room(a, u32, nodes);
+    out.others = try room(a, u32, ends);
+    out.ties = try room(a, u32, ends);
+    break @undo;
+    return out;
+};
+
+Net.drop := proc(this: *mut Self, a: Allocator) {
+    freed(a, this*.starts);
+    freed(a, this*.others);
+    freed(a, this*.ties);
+    freed(a, this*.weights);
+    this* = .{ };
+};
+
+// A part of the system: its net, and which unknown each node is.
+Part := struct { net: Net = .{ }, names: *mut []u32 = []mut&, by_ties: bool = false };
+
+Part.drop := proc(this: *mut Self, a: Allocator) {
+    this*.net mut&.drop(a);
+    freed(a, this*.names);
+    this*.names = []mut&;
+};
+
+// The parts that are there after a number of cuts, and the ones that they are cut into, two
+// for each. No two of them have an unknown in common.
+Round := struct {
+    a: Allocator,
+    parts: *mut []Part,
+    halves: *mut []Part,
+    // the cut that each unknown is on: 1 for the first one
+    cuts: *mut []u32,
+    number: u32,
+    failed: *mut std.atomic.Value(u32),
+};
+
+// When to solve for each unknown: 0 for what lies in the parts, then the cuts, the last ones
+// first.
+cut_up := proc(a: Allocator, p: *Pattern, options: Options) -> Result(Error, *mut []u32) {
+    n := p*.starts.len - 1;
+    cuts := try room(a, u32, n);
+    @undo defer freed(a, cuts);
+    for c: in cuts { c* = 0 }
+    guarded := Guarded.new(a);
+    defer guarded mut&.drop();
+    parts: std.List(Part) = .{ };
+    defer {
+        for part: in parts.elems { part.drop(a) }
+        parts mut&.drop(a);
+    }
+    try parts mut&.append(a, .{ });
+    // unknowns with the same neighbours, as those of one point of a body, stay together
+    twins := try twins_of(a, p);
+    defer freed(a, twins);
+    try parts.elems[0].begin(a, p, twins);
+    number: u32 = 1;
+    while parts.elems.len > 0 {
+        many := parts.elems.len;
+        try parts mut&.reserve(a, 2 * many);
+        halves := try room(a, Part, 2 * many);
+        defer freed(a, halves);
+        for half: in halves { half* = .{ } }
+        failed: std.atomic.Value(u32) = .{ .raw = 0 };
+        round := Round{ .a = a, .parts = parts.elems, .halves = halves, .cuts = cuts, .number = number, .failed = failed mut& };
+        if options.pool? => pool: and many > 1 {
+            round.a = guarded mut&.allocator();
+            switch pool.each(many, 1, some_parts, round) {
+                .ok do { }
+                .err do { failed mut&.store(1, .relaxed) }
+            }
+        } else {
+            some_parts(0, many, round);
+        }
+        for part: in parts.elems { part.drop(a) }
+        parts mut&.clear();
+        for half: in halves {
+            // (one that isn't there has no unknowns)
+            if failed&.load(.relaxed) != 0 or half*.names.len <= WHOLE {
+                half.drop(a);
+            } else {
+                try parts mut&.append(a, half*);
+            }
+        }
+        if failed&.load(.relaxed) != 0 {
+            return .out_of_memory;
+        }
+        number += 1;
+    }
+    for c: in cuts, i: in 0.. { c* = cuts[twins[i]*]* }
+    for c: in cuts { c* = number - c* if c* != 0 else 0 }
+    break @undo;
+    return cuts;
+};
+
+// For each unknown, the first one with the same neighbours, both counted among their own.
+twins_of := proc(a: Allocator, p: *Pattern) -> Result(Error, *mut []u32) {
+    n := p*.starts.len - 1;
+    twins := try room(a, u32, n);
+    @undo defer freed(a, twins);
+    sums := try room(a, u32, n);
+    defer freed(a, sums);
+    seen := try room(a, u32, n);
+    defer freed(a, seen);
+    for s: in sums, i: in 0.. {
+        s* = u32.from(i);
+        for j: in p.neighbours(i) { s* = u32.wrapping.add(s*, j*) }
+    }
+    for x: in seen { x* = NONE }
+    for i: in 0..n {
+        twins[i]* = u32.from(i);
+        for j: in p.neighbours(i) {
+            if j* >= i or sums[j*]* != sums[i]* or twins[j*]* != j* or p.neighbours(j*).len != p.neighbours(i).len { continue }
+            if seen[i]* != i {
+                seen[i]* = u32.from(i);
+                for k: in p.neighbours(i) { seen[k*]* = u32.from(i) }
+            }
+            same := true;
+            for k: in p.neighbours(j*) {
+                if seen[k*]* != i {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                twins[i]* = j*;
+                break;
+            }
+        }
+    }
+    break @undo;
+    return twins;
+};
+
+// The whole system, but for unknowns that go with another, and those that have so many
+// neighbours that they would be on every cut.
+Part.begin := proc(this: *mut Self, a: Allocator, p: *Pattern, twins: *[]u32) -> Result(Error) {
+    n := p*.starts.len - 1;
+    most := math.max(16, usize.from(10.0 * math.sqrt(f64.from(n))));
+    sides := try room(a, u8, n);
+    defer freed(a, sides);
+    sizes := try room(a, u32, n);
+    defer freed(a, sizes);
+    for x: in sizes { x* = 0 }
+    for j: in twins { sizes[j*]* += 1 }
+    for s: in sides, i: in 0.. { s* = 0 if twins[i]* == i and p.neighbours(i).len <= most else CUT }
+    this*.net = try part_of(a, .{ .starts = p*.starts, .others = p*.others, .weights = sizes }, sides, 0);
+    this*.names = try room(a, u32, this*.net.len());
+    to: usize = 0;
+    for s: in sides, i: in 0.. {
+        if s* == 0 {
+            this*.names[to]* = u32.from(i);
+            to += 1;
+        }
+    }
+    return .ok;
+};
+
+some_parts := proc(from: usize, to: usize, round: Round) {
+    for k: in from..to {
+        switch round.parts[k].cut(round, k) {
+            .ok do { }
+            .err do { round.failed.store(1, .relaxed) }
+        }
+    }
+};
+
+// Cuts part `k` in two, if there is a good cut.
+Part.cut := proc(this: *Self, round: Round, k: usize) -> Result(Error) {
+    a := round.a;
+    size := this*.net.len();
+    if size <= WHOLE {
+        return .ok;
+    }
+    sides := try room(a, u8, size);
+    defer freed(a, sides);
+    signs := std.random.Xoshiro256.new(k);
+    random := signs mut&.random();
+    small := math.max(size / SMALLER, 2 * COARSEST);
+    by_ties := this*.by_ties;
+    if round.number > 1 {
+        try split(a, this*.net&, sides, small, by_ties, random);
+        if by_ties { try separate(a, this*.net&, sides) }
+    } else {
+        // Both ways are tried on the whole, and the parts are cut in the better one. Where
+        // points have neighbours along a slant too, counting ties finds much smaller cuts.
+        // Where they don't, it finds straight ones, and slanted ones have fewer points.
+        try split(a, this*.net&, sides, small, false, random);
+        other := try room(a, u8, size);
+        defer freed(a, other);
+        try split(a, this*.net&, other, small, true, random);
+        try separate(a, this*.net&, other);
+        (on_one: usize, on_other: usize) = (0, 0);
+        for s: in sides, t: in other, w: in this*.net.weights {
+            on_one += w* if s* == CUT else 0;
+            on_other += w* if t* == CUT else 0;
+        }
+        if on_other * 20 < on_one * 19 {
+            by_ties = true;
+            std.mem.copy(sides, other);
+        }
+    }
+    counts: [3]usize = [0, 0, 0];
+    for s: in sides { counts[s*] += 1 }
+    // (without one, all are close to all others)
+    if counts[0] == 0 or counts[1] == 0 or counts[2] > size / 5 {
+        return .ok;
+    }
+    for s: in sides, name: in this*.names {
+        if s* == CUT { round.cuts[name*]* = round.number }
+    }
+    for side: in 0..usize.from(2) {
+        half := round.halves[2 * k + side];
+        half*.net = try part_of(a, this*.net, sides, u8.from(side));
+        half*.by_ties = by_ties;
+        half*.names = try room(a, u32, counts[side]);
+        to: usize = 0;
+        for s: in sides, name: in this*.names {
+            if s* == side {
+                half*.names[to]* = name*;
+                to += 1;
+            }
+        }
+    }
+    return .ok;
+};
+
+// The nodes of `net` that are on `side`, and what is between them.
+part_of := proc(a: Allocator, net: Net, sides: *[]u8, side: u8) -> Result(Error, Net) {
+    n := net.starts.len - 1;
+    numbers := try room(a, u32, n);
+    defer freed(a, numbers);
+    count: usize = 0;
+    ends: usize = 0;
+    for i: in 0..n {
+        if sides[i]* != side { continue }
+        numbers[i]* = u32.from(count);
+        count += 1;
+        for j: in net.others[net.starts[i]*..net.starts[i + 1]*] { ends += 1 if sides[j*]* == side else 0 }
+    }
+    out := try Net.new(a, count, ends);
+    (at: usize, to: usize) = (0, 0);
+    for i: in 0..n {
+        if sides[i]* != side { continue }
+        out.starts[at]* = to;
+        out.weights[at]* = net.weights[i]*;
+        for k: in net.starts[i]*..net.starts[i + 1]* {
+            j := net.others[k]*;
+            if sides[j]* == side {
+                out.others[to]* = numbers[j]*;
+                out.ties[to]* = net.ties[k]* if net.ties.len > 0 else 1;
+                to += 1;
+            }
+        }
+        at += 1;
+    }
+    out.starts[count]* = to;
+    return out;
+};
+
+// Puts each node of `net` on a side, or on the cut between them; with `by_ties`, on a side
+// so that few ties go across. A net of no more than `small` nodes is cut several times.
+split := proc(a: Allocator, net: *Net, sides: *mut []u8, small: usize, by_ties: bool, random: std.random.Random) -> Result(Error) {
+    n := net*.len();
+    if n <= COARSEST {
+        return begin(a, net, sides, by_ties, random);
+    }
+    if n > small {
+        return split_once(a, net, sides, small, by_ties, random);
+    }
+    some := try room(a, u8, n);
+    defer freed(a, some);
+    least := f64.inf;
+    for _ in 0..ROUNDS {
+        try split_once(a, net, some, 0, by_ties, random);
+        size := cost(net, some);
+        if size < least {
+            least = size;
+            std.mem.copy(sides, some);
+        }
+    }
+    return .ok;
+};
+
+split_once := proc(a: Allocator, net: *Net, sides: *mut []u8, small: usize, by_ties: bool, random: std.random.Random) -> Result(Error) {
+    to := try room(a, u32, net*.len());
+    defer freed(a, to);
+    half := try halve(a, net, to, random);
+    defer half mut&.drop(a);
+    if half.len() * 10 > net*.len() * 9 {
+        return begin(a, net, sides, by_ties, random);
+    }
+    some := try room(a, u8, half.len());
+    defer freed(a, some);
+    if small > 0 or half.len() <= COARSEST { try split(a, half&, some, small, by_ties, random) } else { try split_once(a, half&, some, 0, by_ties, random) }
+    for s: in sides, h: in to { s* = some[h*]* }
+    if by_ties {
+        return straighten(a, net, sides);
+    }
+    return improve(a, net, sides);
+};
+
+// A net of about half as many nodes, each made of two neighbours with many ties: node i goes
+// into node `to[i]`.
+halve := proc(a: Allocator, net: *Net, to: *mut []u32, random: std.random.Random) -> Result(Error, Net) {
+    n := net*.len();
+    small := try room(a, u32, 4 * n);
+    defer freed(a, small);
+    (one:, two:, alone:, order:) = (small[..n], small[n..2 * n], small[2 * n..3 * n], small[3 * n..]);
+    for x: in order, i: in 0.. { x* = u32.from(i) }
+    // (in a large net that would only cost time)
+    if n < MIXED { random.shuffle(order) }
+    total: usize = 0;
+    for w: in net*.weights { total += w* }
+    most := math.max(total * 3 / (2 * COARSEST), 2);
+    for x: in to { x* = NONE }
+    for x: in alone { x* = NONE }
+    count: usize = 0;
+    for next: in order {
+        i := usize.from(next*);
+        if to[i]* != NONE { continue }
+        mine := usize.from(net*.weights[i]*);
+        best := i;
+        tie: u32 = 0;
+        nearest := NONE;
+        strongest: u32 = 0;
+        for k: in net*.starts[i]*..net*.starts[i + 1]* {
+            (j:, t:) = (net*.others[k]*, net*.ties[k]*);
+            if t > strongest {
+                strongest = t;
+                nearest = j;
+            }
+            if to[j]* != NONE or t < tie or mine + net*.weights[j]* > most { continue }
+            if t > tie or net*.weights[j]* < net*.weights[best]* {
+                best = j;
+                tie = t;
+            }
+        }
+        if best == i and nearest != NONE {
+            // Its neighbours are taken. Two like that around the same one go together, or the
+            // points of a star would each stay alone.
+            other := alone[nearest]*;
+            if other != NONE and mine + net*.weights[one[other]*]* <= most {
+                two[other]* = u32.from(i);
+                to[i]* = other;
+                alone[nearest]* = NONE;
+                continue;
+            }
+            alone[nearest]* = u32.from(count);
+        }
+        one[count]* = u32.from(i);
+        two[count]* = u32.from(best) if best != i else NONE;
+        to[i]* = u32.from(count);
+        to[best]* = u32.from(count);
+        count += 1;
+    }
+
+    // where the new node's tie to each other one is, if it is after the start of its own
+    seen := try room(a, usize, count);
+    defer freed(a, seen);
+    for x: in seen { x* = usize.max }
+    out := try Net.new(a, count, net*.others.len);
+    at: usize = 0;
+    for c: in 0..count {
+        start := at;
+        out.starts[c]* = at;
+        out.weights[c]* = 0;
+        for i: in [one[c]*, two[c]*] {
+            if i == NONE { continue }
+            out.weights[c]* += net*.weights[i]*;
+            for k: in net*.starts[i]*..net*.starts[usize.from(i) + 1]* {
+                j := to[net*.others[k]*]*;
+                if j == c { continue }
+                place := seen[j]*;
+                if place != usize.max and place >= start {
+                    out.ties[place]* += net*.ties[k]*;
+                } else {
+                    seen[j]* = at;
+                    out.others[at]* = j;
+                    out.ties[at]* = net*.ties[k]*;
+                    at += 1;
+                }
+            }
+        }
+    }
+    out.starts[count]* = at;
+    return out;
+};
+
+// How bad a cut is: what lies on it, and also how many ties it cuts. On a square grid a
+// slanted cut is no longer than a straight one, but the parts have longer edges.
+cost := proc(net: *Net, sides: *[]u8) -> f64 {
+    (size: usize, cut: usize, all: usize, total: usize) = (0, 0, 0, 0);
+    for s: in sides, w: in net*.weights, i: in 0.. {
+        total += w*;
+        size += w* if s* == CUT else 0;
+        for k: in net*.starts[i]*..net*.starts[i + 1]* {
+            all += net*.ties[k]*;
+            cut += net*.ties[k]* if s* != sides[net*.others[k]*]* else 0;
+        }
+    }
+    return f64.from(size) + TIED * f64.from(cut) * f64.from(total) / f64.from(math.max(all, 1));
+};
+
+// The best of a few first cuts: each grows a side from some node until it has half of all.
+begin := proc(a: Allocator, net: *Net, sides: *mut []u8, by_ties: bool, random: std.random.Random) -> Result(Error) {
+    n := net*.len();
+    total: usize = 0;
+    for w: in net*.weights { total += w* }
+    small := try room(a, u32, n);
+    defer freed(a, small);
+    some := try room(a, u8, n);
+    defer freed(a, some);
+    least := f64.inf;
+    for _ in 0..TRIES {
+        for s: in some { s* = 1 }
+        grown: usize = 0;
+        (from: usize, to: usize) = (0, 0);
+        while 2 * grown < total {
+            if from == to {
+                // (another piece, that nothing leads to)
+                i := random.below(usize, n);
+                while some[i]* == 0 { i = (i + 1) % n }
+                some[i]* = 0;
+                small[to]* = u32.from(i);
+                to += 1;
+            }
+            i := small[from]*;
+            from += 1;
+            grown += net*.weights[i]*;
+            for j: in net*.others[net*.starts[i]*..net*.starts[usize.from(i) + 1]*] {
+                if some[j*]* == 1 {
+                    some[j*]* = 0;
+                    small[to]* = j*;
+                    to += 1;
+                }
+            }
+        }
+        // what was seen but not reached is around it: the cut, or on the other side
+        for i: in small[from..to] { some[i*]* = 1 if by_ties else CUT }
+        if by_ties { try straighten(a, net, some) } else { try improve(a, net, some) }
+        size := cost(net, some);
+        if size < least {
+            least = size;
+            std.mem.copy(sides, some);
+        }
+    }
+    return .ok;
+};
+
+// Whether node `i` has a neighbour on the other side.
+Net.is_on_edge := proc(this: *Self, sides: *[]u8, i: usize) -> bool {
+    for j: in this*.others[this*.starts[i]*..this*.starts[i + 1]*] {
+        if sides[j*]* != sides[i]* {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Puts the nodes on the edge of one side on the cut, those of the side that has fewer, and
+// then finds a better cut near it.
+separate := proc(a: Allocator, net: *Net, sides: *mut []u8) -> Result(Error) {
+    n := net*.len();
+    edge := try room(a, bool, n);
+    defer freed(a, edge);
+    edges: [2]usize = [0, 0];
+    for e: in edge, i: in 0.. {
+        e* = net.is_on_edge(sides, i);
+        edges[sides[i]*] += net*.weights[i]* if e* else 0;
+    }
+    side: u8 = 0 if edges[0] < edges[1] else 1;
+    for e: in edge, s: in sides {
+        if e* and s* == side { s* = CUT }
+    }
+    return improve(a, net, sides);
+};
+
+// Moves nodes from one of two sides to the other so that fewer ties go across. That changes
+// little by little, where what is on a cut changes only when a whole row of nodes has moved.
+straighten := proc(a: Allocator, net: *Net, sides: *mut []u8) -> Result(Error) {
+    n := net*.len();
+    small := try room(a, u32, 3 * n);
+    defer freed(a, small);
+    keys := try room(a, i64, 2 * n);
+    defer freed(a, keys);
+    moved := try room(a, u8, n);
+    defer freed(a, moved);
+    // how many ties each node has, and how many more go across after it moved
+    ties := keys[n..];
+    total: usize = 0;
+    for i: in 0..n {
+        total += net*.weights[i]*;
+        moved[i]* = 0;
+        (keys[i]*, ties[i]*) = (0, 0);
+        for k: in net*.starts[i]*..net*.starts[i + 1]* {
+            tie := i64.from(net*.ties[k]*);
+            ties[i]* += tie;
+            keys[i]* += tie if sides[net*.others[k]*]* == sides[i]* else -tie;
+        }
+    }
+    (changed:, list:, place:) = (small[..n], small[n..2 * n], small[2 * n..]);
+    for x: in place { x* = NONE }
+    most := usize.from(EVEN * f64.from(total));
+    for pass: in 1..9 {
+        sizes: [2]usize = [0, 0];
+        middle: usize = 0;
+        for s: in sides, w: in net*.weights {
+            sizes[s*] += w*;
+            middle += 1 if s* == 0 else 0;
+        }
+        // the nodes on the edge of each side (one is in one of the two at most, so they share
+        // their arrays)
+        heaps := [Heap(i64){ .keys = keys, .list = list[..middle], .place = place }, Heap(i64){ .keys = keys, .list = list[middle..], .place = place }];
+        for i: in 0..n {
+            if keys[i]* < ties[i]* { heaps[sides[i]*] mut&.set(u32.from(i), keys[i]*) }
+        }
+        (across: i64, best: i64) = (0, 0);
+        (kept: usize, moves: usize) = (0, 0);
+        while moves < kept + MOST_PATIENCE {
+            side: usize = 0;
+            if heaps[0].count == 0 { side = 1 }
+            if heaps[0].count > 0 and heaps[1].count > 0 and keys[heaps[1].list[0]*]* < keys[heaps[0].list[0]*]* { side = 1 }
+            if heaps[side].count == 0 { break }
+            if sizes[1 - side] + net*.weights[heaps[side].list[0]*]* > most {
+                side = 1 - side;
+                if heaps[side].count == 0 or sizes[1 - side] + net*.weights[heaps[side].list[0]*]* > most { break }
+            }
+            i := heaps[side] mut&.take();
+            across += keys[i]*;
+            sizes[side] -= net*.weights[i]*;
+            sizes[1 - side] += net*.weights[i]*;
+            changed[moves]* = i;
+            moves += 1;
+            moved[i]* = u8.from(pass);
+            net.bring_over(sides, keys, i);
+            for j: in net*.others[net*.starts[i]*..net*.starts[usize.from(i) + 1]*] {
+                if moved[j*]* != pass and keys[j*]* < ties[j*]* { heaps[sides[j*]*] mut&.set(j*, keys[j*]*) }
+            }
+            if across < best {
+                best = across;
+                kept = moves;
+            }
+        }
+        for heap: in heaps& {
+            for i: in heap*.list[..heap*.count] { place[i*]* = NONE }
+        }
+        for i: in changed[kept..moves] { net.bring_over(sides, keys, i*) }
+        if best == 0 { break }
+    }
+    return .ok;
+};
+
+// Moves node `i` to the other side.
+Net.bring_over := proc(this: *Self, sides: *mut []u8, keys: *mut []i64, i: u32) {
+    side := 1 - sides[i]*;
+    sides[i]* = side;
+    keys[i]* = -keys[i]*;
+    for k: in this*.starts[i]*..this*.starts[usize.from(i) + 1]* {
+        (j:, tie:) = (this*.others[k]*, i64.from(this*.ties[k]*));
+        keys[j]* += 2 * tie if sides[j]* == side else -2 * tie;
+    }
+};
+
+// A cut while it is made better. Moving a node from the cut to one side brings its neighbours
+// on the other side onto the cut.
+Mover := struct {
+    net: *Net,
+    sides: *mut []u8,
+    // the weight on each side, and on the cut
+    sizes: [3]usize,
+    // the weight of the neighbours that each node on the cut has on each side
+    near: [2]*mut []u32,
+    // the nodes on the cut, by how much heavier it is after they moved to side 0, and to 1
+    waiting: [2]Heap(i64),
+    // the pass in which each node was last moved, and it moves once in each
+    moved: *mut []u8,
+    // which nodes changed sides, and from where
+    changed: *mut []u32,
+    before: *mut []u8,
+    changes: usize = 0,
+};
+
+improve := proc(a: Allocator, net: *Net, sides: *mut []u8) -> Result(Error) {
+    n := net*.len();
+    small := try room(a, u32, 8 * n);
+    defer freed(a, small);
+    keys := try room(a, i64, 2 * n);
+    defer freed(a, keys);
+    bytes := try room(a, u8, 3 * n);
+    defer freed(a, bytes);
+    m: Mover = .{
+        .net = net,
+        .sides = sides,
+        .sizes = [0, 0, 0],
+        .near = [small[..n], small[n..2 * n]],
+        .waiting = [.{ .keys = keys[..n], .list = small[2 * n..3 * n], .place = small[3 * n..4 * n] }, .{ .keys = keys[n..], .list = small[4 * n..5 * n], .place = small[5 * n..6 * n] }],
+        .moved = bytes[..n],
+        .changed = small[6 * n..],
+        .before = bytes[n..],
+    };
+    for x: in small[3 * n..4 * n] { x* = NONE }
+    for x: in small[5 * n..6 * n] { x* = NONE }
+    for x: in m.moved { x* = 0 }
+    heaviest: usize = 0;
+    for s: in sides, w: in net*.weights {
+        m.sizes[s*] += w*;
+        heaviest = math.max(heaviest, usize.from(w*));
+    }
+    total := m.sizes[0] + m.sizes[1] + m.sizes[2];
+    most := usize.from(UNEVEN * f64.from(total)) + heaviest;
+    for pass: in 1..11 {
+        if !m mut&.pass(u8.from(pass), most) { break }
+    }
+    return .ok;
+};
+
+// Moves nodes while that may lead to a better cut, and takes back the moves after the best
+// one. Whether it is better than before.
+Mover.pass := proc(this: *mut Self, number: u8, most: usize) -> bool {
+    m := this;
+    net := m*.net*;
+    for s: in m*.sides, i: in 0.. {
+        if s* == CUT { m.wait(u32.from(i)) }
+    }
+    m*.changes = 0;
+    best := m*.sizes;
+    begun := best;
+    kept: usize = 0;
+    idle: usize = 0;
+    patience := math.min(PATIENCE * m*.waiting[0].count, MOST_PATIENCE);
+    while idle < patience {
+        (left:, right:) = (m*.waiting[0]&, m*.waiting[1]&);
+        if left*.count == 0 and right*.count == 0 { break }
+        side: usize = 0;
+        if left*.count == 0 {
+            side = 1;
+        } else if right*.count > 0 {
+            (x:, y:) = (left*.keys[left*.list[0]*]*, right*.keys[right*.list[0]*]*);
+            if y < x or y == x and m*.sizes[1] < m*.sizes[0] { side = 1 }
+        }
+        v := m*.waiting[side].list[0]*;
+        w := net.weights[v]*;
+        if m*.sizes[side] + w > most {
+            side = 1 - side;
+            if m*.waiting[side].count == 0 { break }
+            v = m*.waiting[side].list[0]*;
+            w = net.weights[v]*;
+            if m*.sizes[side] + w > most { break }
+        }
+        m.move(v, side, number);
+        idle += 1;
+        if is_better(m*.sizes, best) {
+            best = m*.sizes;
+            kept = m*.changes;
+            idle = 0;
+        }
+    }
+    for heap: in m*.waiting mut& {
+        while heap*.count > 0 {
+            heap*.count -= 1;
+            heap*.place[heap*.list[heap*.count]*]* = NONE;
+        }
+    }
+    for k: in kept..m*.changes by -1 { m*.sides[m*.changed[k]*]* = m*.before[k]* }
+    m*.sizes = best;
+    return is_better(best, begun);
+};
+
+// Whether there is less on the cut, or as much and the sides were far from even. (A straight
+// cut through a grid would turn into a slanted one that makes them wholly even.)
+is_better := proc(x: [3]usize, y: [3]usize) -> bool {
+    if x[2] != y[2] {
+        return x[2] < y[2];
+    }
+    (more:, less:) = (math.max(y[0], y[1]), math.min(y[0], y[1]));
+    return math.max(x[0], x[1]) < more and (more - less) * 10 > more;
+};
+
+// Puts node `i` of the cut among those that may move.
+Mover.wait := proc(this: *mut Self, i: u32) {
+    net := this*.net*;
+    near: [2]u32 = [0, 0];
+    for j: in net.others[net.starts[i]*..net.starts[usize.from(i) + 1]*] {
+        s := this*.sides[j*]*;
+        if s != CUT { near[s] += net.weights[j*]* }
+    }
+    for side: in 0..usize.from(2) {
+        this*.near[side][i]* = near[side];
+        this*.waiting[side] mut&.set(i, i64.from(near[1 - side]) - i64.from(net.weights[i]*));
+    }
+};
+
+Mover.change := proc(this: *mut Self, i: u32, to: u8) {
+    from := this*.sides[i]*;
+    w := this*.net*.weights[i]*;
+    this*.changed[this*.changes]* = i;
+    this*.before[this*.changes]* = from;
+    this*.changes += 1;
+    this*.sizes[from] -= w;
+    this*.sizes[to] += w;
+    this*.sides[i]* = to;
+};
+
+// Moves node `v` from the cut to `side`, in pass `number`.
+Mover.move := proc(this: *mut Self, v: u32, side: usize, number: u8) {
+    m := this;
+    net := m*.net*;
+    other := 1 - side;
+    for heap: in m*.waiting mut& { heap.remove(v) }
+    m*.moved[v]* = number;
+    m.change(v, u8.from(side));
+    w := net.weights[v]*;
+    for u: in net.others[net.starts[v]*..net.starts[usize.from(v) + 1]*] {
+        if m*.sides[u*]* == CUT {
+            if m*.waiting[other].place[u*]* != NONE {
+                m*.near[side][u*]* += w;
+                m*.waiting[other] mut&.set(u*, i64.from(m*.near[side][u*]*) - i64.from(net.weights[u*]*));
+            }
+        } else if m*.sides[u*]* == other {
+            m.change(u*, CUT);
+            mine := net.weights[u*]*;
+            for k: in net.others[net.starts[u*]*..net.starts[usize.from(u*) + 1]*] {
+                if m*.waiting[side].place[k*]* != NONE {
+                    m*.near[other][k*]* -= mine;
+                    m*.waiting[side] mut&.set(k*, i64.from(m*.near[other][k*]*) - i64.from(net.weights[k*]*));
+                }
+            }
+            if m*.moved[u*]* != number { m.wait(u*) }
+        }
+    }
+};

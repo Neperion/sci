@@ -43,6 +43,15 @@ waves = np.sin(np.arange(1000.0))
 say("correlation with 0.1 everywhere", lambda: np.corrcoef(np.full(1000, 0.1), waves)[0, 1])
 say("covariance of 1000 days, 3 sensors", lambda: np.cov(np.outer(waves, [0, 1, 2])).shape)
 # (with SciPy)
+from scipy import sparse
+from scipy.sparse import linalg
+
+ring = sparse.diags_array([-1.0, -1, 2, -1, -1], offsets=[-49, -1, 0, 1, 49], shape=(50, 50), format="csc")
+say("50 pipes in a ring, 1 flows in", lambda: linalg.spsolve(ring, np.eye(50)[0])[[0, -1]])
+steep = sparse.diags_array([-10.1, 1], offsets=[-1, 0], shape=(400, 400), format="csc")
+say("each 10.1 times the last, all .1", lambda: linalg.spsolve(steep, steep @ np.full(400, 0.1))[[0, -1]])
+say("symmetric but for rounding: is", lambda: "LU, as every matrix")
+
 from scipy.integrate import solve_ivp
 
 def ode(f, start, end, **options):

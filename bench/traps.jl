@@ -41,6 +41,15 @@ say(() -> fit(Histogram, [1, 2, NaN, 9], 0:1:4).weights, "1, 2, NaN, 9 between 0
 waves = sin.(0:999)
 say(() -> cor(fill(0.1, 1000), waves), "correlation with 0.1 everywhere")
 say(() -> string(size(cov(waves * [0 1 2]))), "covariance of 1000 days, 3 sensors")
+using SparseArrays
+ring = spdiagm(-49 => fill(-1.0, 1), -1 => fill(-1.0, 49), 0 => fill(2.0, 50), 1 => fill(-1.0, 49), 49 => fill(-1.0, 1))
+say(() -> (ring \ [1.0; zeros(49)])[[1, end]], "50 pipes in a ring, 1 flows in")
+steep = spdiagm(-1 => fill(-10.1, 399), 0 => ones(400))
+say(() -> (steep \ (steep * fill(0.1, 400)))[[1, end]], "each 10.1 times the last, all .1")
+n = 200
+grid = spdiagm(-n => fill(-1.0, n * n - n), -1 => fill(-1.0, n * n - 1), 0 => fill(4.1, n * n), 1 => fill(-1.0, n * n - 1), n => fill(-1.0, n * n - n))
+grid[1, 2] *= 1 + 1e-15
+say(() -> string(nameof(typeof(factorize(grid)))), "symmetric but for rounding: is")
 # (with the packages of equations.jl)
 using OrdinaryDiffEqTsit5, OrdinaryDiffEqFIRK
 function ode(f, start, t, method; options...)

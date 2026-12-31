@@ -6,16 +6,26 @@
 // Floats get as many decimals as they need, six at most; very large and very
 // small ones are written with an exponent. Of an array of more than a thousand
 // items, only the first and the last three along each axis are printed.
+//
+// Sparse matrices are printed the same way when they fit on a page, with a point for each
+// item they don't hold. Others have a line for each item, the first and the last three if
+// there are more than a page of them:
+//
+//   1000000 x 1000000, 2999998 items
+//   (0, 0)  2.0
+//   (0, 1) -1.0
 
 export { }
 
 std := import("std.nox");
 array := import("array.nox");
+sparse := import("sparse.nox");
 builtin := import("builtin");
 Complex := std.math.Complex;
 Array := array.Array;
 Format := builtin.Format;
 Formatter := std.Formatter;
+Sparse := sparse.Sparse;
 math := std.math;
 
 // More items than this are not all printed.
@@ -40,11 +50,16 @@ with T: type, N: usize {
     };
 
     write := proc(this: *Array(T, N), out: *mut Formatter) {
-        style := Style{ .cut = this*.len() > MOST };
+        write_axis(this*, style_of(this*), 1, out);
+    };
+
+    // How to write the items of `items` so that they line up.
+    style_of := proc(items: Array(T, N)) -> Style {
+        style := Style{ .cut = items.len() > MOST };
         if T.is.float() or T == Complex(f64) or T == Complex(f32) {
             large := 0.0;
             small := f64.inf;
-            each_shown(this*, style, proc(x:) -> {
+            each_shown(items, style, proc(x:) -> {
                 for part: in parts_of(x) {
                     size := math.abs(part);
                     if size < f64.inf {
@@ -55,16 +70,16 @@ with T: type, N: usize {
             });
             style.exponent = large >= 1e8 or large > 0.0 and large < 1e-3 or large > 0.0 and large / small > 1e8 and large >= 1e4;
         }
-        each_shown(this*, style, proc(x:) -> {
+        each_shown(items, style, proc(x:) -> {
             n := decimals_of(x, style.exponent);
             if n > style.decimals { style.decimals = n }
         });
-        each_shown(this*, style, proc(x:) -> {
+        each_shown(items, style, proc(x:) -> {
             buffer: [64]u8;
             n := item_text(x, style, buffer mut&).len;
             if n > style.width { style.width = n }
         });
-        write_axis(this*, style, 1, out);
+        return style;
     };
 
     // Calls `f` with every item that is printed.
@@ -112,7 +127,71 @@ with T: type, N: usize {
     };
 }
 
+// The widest sparse matrix that is printed as a table, and the longest. Of others so many
+// items are printed one below the other, or the first and the last few of more.
+ACROSS := 24;
+DOWN := 48;
+
 with T: type {
+    // The matrix as text, in an f-string: `println(f"{m&.fmt()}")`.
+    Sparse(T).fmt := proc(this: *Self) -> Format {
+        written: *proc(value: *Sparse(T), out: *mut Formatter) = write_sparse&;
+        return Format.from(this, written);
+    };
+
+    write_sparse := proc(this: *Sparse(T), out: *mut Formatter) {
+        (rows:, columns:) = this*.shape;
+        count := this*.count();
+        style := style_of(array.Vector(T).over(this*.items, [count]));
+        buffer: [64]u8;
+        if rows <= DOWN and columns <= ACROSS {
+            // a table, whose points are where the others have theirs
+            out.write("["&);
+            for i: in 0..rows {
+                out.write("["& if i == 0 else ",\n ["&);
+                row := this*.row(i);
+                at: usize = 0;
+                for j: in 0..columns {
+                    if j > 0 { out.write(", "&) }
+                    if at < row.columns.len and row.columns[at]* == j {
+                        text := item_text(row.items[at]*, style, buffer mut&);
+                        for _ in text.len..style.width { out.write(" "&) }
+                        out.write(text);
+                        at += 1;
+                    } else {
+                        after := style.decimals + (4 if style.exponent else 0);
+                        for _ in after + 1..math.max(style.width, after + 1) { out.write(" "&) }
+                        out.write("."&);
+                        for _ in 0..after { out.write(" "&) }
+                    }
+                }
+                out.write("]"&);
+            }
+            out.write("]"&);
+            return;
+        }
+        style.cut = count > DOWN;
+        out.print(f"{rows} x {columns}, {count} {"item"& if count == 1 else "items"&#s}");
+        at: usize = 0;
+        for i: in 0..rows {
+            row := this*.row(i);
+            if style.cut and at >= EDGE and at + row.items.len + EDGE <= count {
+                at += row.items.len;
+                continue;
+            }
+            for j: in row.columns, x: in row.items {
+                if style.cut and at == EDGE { out.write("\n..."&) }
+                if !style.cut or at < EDGE or at + EDGE >= count {
+                    text := item_text(x*, style, buffer mut&);
+                    out.print(f"\n({i}, {j*}) ");
+                    for _ in text.len..style.width { out.write(" "&) }
+                    out.write(text);
+                }
+                at += 1;
+            }
+        }
+    };
+
     // The one or two numbers that an item is made of.
     parts_of := proc(x: T) -> [2]f64 {
         if T == Complex(f64) or T == Complex(f32) {

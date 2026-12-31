@@ -1,0 +1,447 @@
+// What solving for the unknowns of a system in a given order needs, found from the places of
+// its items alone: which unknowns are solved for together, as a small full matrix (a
+// *front*), which others each front changes, and which front waits for which.
+// (Used inside sci only.)
+//
+// The fronts are a tree (Liu 1990, "The role of elimination trees in sparse factorization"):
+// each one's changes are added to its parent, the front of the first unknown among them.
+// Fronts in different branches have nothing to do with each other. How many items each column
+// of the triangle has is counted without making them (Gilbert, Ng and Peyton 1994).
+
+export { Tree }
+
+std := import("std.nox");
+errors := import("errors.nox");
+sparse := import("sparse.nox");
+pattern := import("pattern.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+Pattern := pattern.Pattern;
+NONE := pattern.NONE;
+freed := sparse.freed;
+room := sparse.room;
+
+Tree := struct {
+    // the unknowns in the order they are solved for
+    order: *mut []u32 = []mut&,
+    // front f solves for those from `first[f]` up to `first[f + 1]` in this order
+    first: *mut []u32 = []mut&,
+    // and changes those of `others[starts[f]..starts[f + 1]]`, all later ones, in order
+    starts: *mut []usize = []mut&,
+    others: *mut []u32 = []mut&,
+    // the front that front f adds its changes to, a later one, or NONE
+    parent: *mut []u32 = []mut&,
+    // the fronts that add theirs to front f, as a list: `child[f]`, then `next` of each
+    child: *mut []u32 = []mut&,
+    next: *mut []u32 = []mut&,
+    // 0 for a front without a parent, 1 for its children, 0 for theirs, and so on
+    side: *mut []u8 = []mut&,
+    // how many items the triangle has, and how many multiplications it takes to make it
+    items: f64 = 0.0,
+    work: f64 = 0.0,
+};
+
+Tree.drop := proc(this: *mut Self, a: Allocator) {
+    freed(a, this*.order);
+    freed(a, this*.first);
+    freed(a, this*.starts);
+    freed(a, this*.others);
+    freed(a, this*.parent);
+    freed(a, this*.child);
+    freed(a, this*.next);
+    freed(a, this*.side);
+    this* = undefined;
+};
+
+Tree.fronts := proc(self: Self) -> usize { return self.parent.len };
+
+// How many unknowns front f solves for.
+Tree.own := proc.inline(self: Self, f: usize) -> usize { return usize.from(self.first[f + 1]* - self.first[f]*) };
+
+// How many others it changes.
+Tree.rest := proc.inline(self: Self, f: usize) -> usize { return self.starts[f + 1]* - self.starts[f]* };
+
+// Each unknown with the next one that it changes, in the order `order`, which is put in
+// another one that is as good: every unknown right after those that lead to it.
+Links := struct {
+    parent: *mut []u32,
+    // how many items the column of each has in the triangle, the diagonal too
+    counts: *mut []u32,
+};
+
+Tree.new := proc(a: Allocator, p: *Pattern, order: *[]u32) -> Result(Error, Self) {
+    n := order.len;
+    out: Self = .{ };
+    @undo defer out mut&.drop(a);
+    out.order = try room(a, u32, n);
+    std.mem.copy(out.order, order);
+    links: Links = .{ .parent = try room(a, u32, n), .counts = []mut& };
+    defer freed(a, links.parent);
+    try sort_out(a, p, out.order, links.parent);
+    links.counts = try room(a, u32, n);
+    defer freed(a, links.counts);
+    try count(a, p, out.order, links);
+    for c: in links.counts {
+        out.items += c*;
+        out.work += f64.from(c*) * c*;
+    }
+    try out mut&.make_fronts(a, links);
+    try out mut&.fill_fronts(a, p);
+    break @undo;
+    return out;
+};
+
+// Finds the parent of each unknown, then puts them in an order where each comes right after
+// its last child.
+sort_out := proc(a: Allocator, p: *Pattern, order: *mut []u32, parent: *mut []u32) -> Result(Error) {
+    n := order.len;
+    small := try room(a, u32, 4 * n + 1);
+    defer freed(a, small);
+    place := small[..n];
+    up := small[n..2 * n];                       // shortcuts to a later ancestor
+    first := small[2 * n..3 * n + 1];            // the first child of each, of `n` those without a parent
+    next := small[3 * n + 1..4 * n + 1];
+    for i: in order, k: in 0.. { place[i*]* = u32.from(k) }
+    for k: in 0..n {
+        parent[k]* = NONE;
+        up[k]* = NONE;
+        for other: in p.neighbours(order[k]*) {
+            i := usize.from(place[other*]*);
+            while i < k {
+                further := up[i]*;
+                up[i]* = u32.from(k);
+                if further == NONE {
+                    parent[i]* = u32.from(k);
+                    break;
+                }
+                i = usize.from(further);
+            }
+        }
+    }
+    for x: in first { x* = NONE }
+    for k: in 0..n by -1 {
+        head := first[n if parent[k]* == NONE else usize.from(parent[k]*)];
+        next[k]* = head*;
+        head* = u32.from(k);
+    }
+    // down to a first child, then on to the next one's, and up when there is none
+    renamed := up;
+    done: usize = 0;
+    at := first[n]*;
+    while at != NONE {
+        while first[at]* != NONE { at = first[at]* }
+        while true {
+            renamed[at]* = u32.from(done);
+            done += 1;
+            if next[at]* != NONE {
+                at = next[at]*;
+                break;
+            }
+            at = parent[at]*;
+            if at == NONE { break }
+        }
+    }
+    for i: in order, k: in 0.. { place[renamed[k]*]* = i* }
+    for k: in 0..n { next[renamed[k]*]* = NONE if parent[k]* == NONE else renamed[parent[k]*]* }
+    std.mem.copy(order, place);
+    std.mem.copy(parent, next);
+    return .ok;
+};
+
+// Counts the items of each column of the triangle. Row i has one in the columns on the way
+// from each neighbour of i up to i. The ways of two neighbours meet where their first common
+// parent is, so that each new one adds a column's worth at its start and takes one away
+// there.
+count := proc(a: Allocator, p: *Pattern, order: *[]u32, links: Links) -> Result(Error) {
+    n := order.len;
+    small := try room(a, u32, 5 * n);
+    defer freed(a, small);
+    place := small[..n];
+    begins := small[n..2 * n];                   // the first unknown that leads to each
+    seen := small[2 * n..3 * n];                 // of row i, one more than the first of the last neighbour
+    before := small[3 * n..4 * n];               // of row i, the last neighbour that began a way
+    up := small[4 * n..5 * n];
+    for i: in order, k: in 0.. { place[i*]* = u32.from(k) }
+    for k: in 0..n {
+        begins[k]* = u32.from(k);
+        seen[k]* = 0;
+        before[k]* = NONE;
+        up[k]* = u32.from(k);
+        links.counts[k]* = 0;
+    }
+    for k: in 0..n {
+        q := links.parent[k]*;
+        if q != NONE and begins[k]* < begins[q]* { begins[q]* = begins[k]* }
+    }
+    // (the numbers go below 0 on the way, and come back)
+    counts := links.counts;
+    for k: in 0..n {
+        q := links.parent[k]*;
+        if begins[k]* == k { counts[k]* = u32.wrapping.add(counts[k]*, 1) }
+        if q != NONE { counts[q]* = u32.wrapping.sub(counts[q]*, 1) }
+        for other: in p.neighbours(order[k]*) {
+            i := usize.from(place[other*]*);
+            if i <= k or begins[k]* < seen[i]* {
+                continue;
+            }
+            seen[i]* = begins[k]* + 1;
+            counts[k]* = u32.wrapping.add(counts[k]*, 1);
+            if before[i]* != NONE {
+                top := usize.from(before[i]*);
+                while up[top]* != top { top = usize.from(up[top]*) }
+                x := usize.from(before[i]*);
+                while x != top {
+                    further := usize.from(up[x]*);
+                    up[x]* = u32.from(top);
+                    x = further;
+                }
+                counts[top]* = u32.wrapping.sub(counts[top]*, 1);
+            }
+            before[i]* = u32.from(k);
+        }
+        if q != NONE { up[k]* = q }
+    }
+    for k: in 0..n {
+        q := links.parent[k]*;
+        if q != NONE { counts[q]* = u32.wrapping.add(counts[q]*, counts[k]*) }
+    }
+    return .ok;
+};
+
+// When a front takes in a child, both become one that also holds some zeros: worth it for the
+// smallest, which take longer to begin and to add up than to compute.
+is_worth := proc(own: f64, rest: f64, zeros: f64) -> bool {
+    items := own * (own + 1.0) / 2.0 + own * rest;
+    share := 0.0;
+    if own <= 4.0 {
+        return true;
+    } else if own <= 16.0 {
+        share = 0.8;
+    } else if own <= 48.0 {
+        share = 0.1;
+    } else {
+        share = 0.05;
+    }
+    return zeros < share * items;
+};
+
+// The unknowns that are solved for together, and an order in which the changes that wait to
+// be added need little memory.
+Tree.make_fronts := proc(this: *mut Self, a: Allocator, links: Links) -> Result(Error) {
+    n := this*.order.len;
+    Part := struct {
+        // its first unknown, and how many it solves for, those of the parts it took in too
+        from: u32,
+        own: u32,
+        rest: u32,
+        // the part that its changes go to, and the one that took it in
+        parent: u32 = NONE,
+        into: u32 = NONE,
+        // its children, as a list linked by `next`
+        child: u32 = NONE,
+        next: u32 = NONE,
+        zeros: f64 = 0.0,
+        // the memory that it needs before it is done, and that its changes need after
+        most: f64 = 0.0,
+        left: f64 = 0.0,
+    };
+    small := try room(a, u32, n);
+    defer freed(a, small);
+    part_of := small;
+    many: usize = 0;
+    for k: in 0..n {
+        joins := k > 0 and links.parent[k - 1]* == k and links.counts[k - 1]* == links.counts[k]* + 1;
+        many += 0 if joins else 1;
+        part_of[k]* = u32.from(many - 1);
+    }
+    parts := try room(a, Part, many);
+    defer freed(a, parts);
+    for k: in 0..n {
+        p := parts[part_of[k]*];
+        if k == 0 or part_of[k - 1]* != part_of[k]* {
+            p* = .{ .from = u32.from(k), .own = 0, .rest = 0 };
+        }
+        p*.own += 1;
+        p*.rest = links.counts[k]* - 1;
+        p*.parent = NONE if links.parent[k]* == NONE else part_of[links.parent[k]*]*;
+    }
+
+    // children come before their parents, so that they have taken in all they do
+    kept: usize = many;
+    for p: in parts, s: in 0.. {
+        child := p*.child;
+        p*.child = NONE;
+        while child != NONE {
+            c := parts[child];
+            next := c*.next;
+            zeros := p*.zeros + c*.zeros + f64.from(c*.own) * (f64.from(p*.own) + p*.rest - c*.rest);
+            if is_worth(f64.from(p*.own) + c*.own, p*.rest, zeros) {
+                c*.into = u32.from(s);
+                p*.own += c*.own;
+                p*.zeros = zeros;
+                kept -= 1;
+                // the children that it didn't take in are children of `p` now
+                grandchild := c*.child;
+                while grandchild != NONE {
+                    after := parts[grandchild]*.next;
+                    parts[grandchild]*.next = p*.child;
+                    parts[grandchild]*.parent = u32.from(s);
+                    p*.child = grandchild;
+                    grandchild = after;
+                }
+            } else {
+                c*.next = p*.child;
+                p*.child = child;
+            }
+            child = next;
+        }
+        if p*.parent != NONE {
+            up := parts[p*.parent];
+            p*.next = up*.child;
+            up*.child = u32.from(s);
+        }
+    }
+
+    // The children whose work needs much memory and leaves little go first (Liu 1986).
+    children: std.List(u32) = .{ };
+    defer children mut&.drop(a);
+    top := NONE;
+    for p: in parts, s: in 0.. {
+        if p*.into != NONE { continue }
+        children mut&.clear();
+        c := p*.child;
+        while c != NONE {
+            try children mut&.append(a, c);
+            c = parts[c]*.next;
+        }
+        std.sort.sort_by(children.elems, proc(x:, y:) -> {
+            (one:, two:) = (parts[x]*.most - parts[x]*.left, parts[y]*.most - parts[y]*.left);
+            return one > two or one == two and x < y;
+        });
+        held := 0.0;
+        for x: in children.elems {
+            p*.most = math.max(p*.most, held + parts[x*]*.most);
+            held += parts[x*]*.left;
+        }
+        p*.left = f64.from(p*.rest) * p*.rest;
+        p*.most = math.max(p*.most, held + p*.left);
+        p*.child = NONE;
+        for x: in children.elems by -1 {
+            parts[x*]*.next = p*.child;
+            p*.child = x*;
+        }
+        if p*.parent == NONE {
+            p*.next = top;
+            top = u32.from(s);
+        }
+    }
+
+    // the fronts in this order
+    this*.first = try room(a, u32, kept + 1);
+    this*.parent = try room(a, u32, kept);
+    this*.starts = try room(a, usize, kept + 1);
+    renamed := try room(a, u32, many);
+    defer freed(a, renamed);
+    done: usize = 0;
+    at := top;
+    while at != NONE {
+        while parts[at]*.child != NONE { at = parts[at]*.child }
+        while true {
+            renamed[at]* = u32.from(done);
+            done += 1;
+            p := parts[at];
+            at = p*.next;
+            if at != NONE { break }
+            at = p*.parent;
+            if at == NONE { break }
+        }
+    }
+    for p: in parts, s: in 0.. {
+        if p*.into == NONE {
+            f := renamed[s]*;
+            this*.first[f]* = p*.own;
+            this*.starts[f]* = p*.rest;
+            this*.parent[f]* = NONE if p*.parent == NONE else renamed[p*.parent]*;
+        }
+    }
+    // (the last part comes last, so that each finds the name of the one that took it in)
+    for s: in 0..many by -1 {
+        if parts[s]*.into != NONE { renamed[s]* = renamed[parts[s]*.into]* }
+    }
+    sum: u32 = 0;
+    total: usize = 0;
+    for f: in 0..kept {
+        (own:, rest:) = (this*.first[f]*, this*.starts[f]*);
+        this*.first[f]* = sum;
+        this*.starts[f]* = total;
+        sum += own;
+        total += rest;
+    }
+    this*.first[kept]* = sum;
+    this*.starts[kept]* = total;
+    // (`first` is where the next unknown of each front goes, and is put back)
+    out := links.counts;
+    for k: in 0..n {
+        slot := this*.first[renamed[part_of[k]*]*];
+        out[slot*]* = this*.order[k]*;
+        slot* += 1;
+    }
+    for f: in 0..kept by -1 { this*.first[f + 1]* = this*.first[f]* }
+    this*.first[0]* = 0;
+    std.mem.copy(this*.order, out);
+    return .ok;
+};
+
+// Which unknowns each front changes: those that its children do and that it doesn't solve
+// for, and the neighbours of its own.
+Tree.fill_fronts := proc(this: *mut Self, a: Allocator, p: *Pattern) -> Result(Error) {
+    n := this*.order.len;
+    many := this*.fronts();
+    small := try room(a, u32, 2 * n);
+    defer freed(a, small);
+    place := small[..n];
+    seen := small[n..];
+    this*.child = try room(a, u32, many);
+    this*.next = try room(a, u32, many);
+    (child:, next:) = (this*.child, this*.next);
+    for i: in this*.order, k: in 0.. { place[i*]* = u32.from(k) }
+    for x: in seen { x* = NONE }
+    for x: in child { x* = NONE }
+    this*.others = try room(a, u32, this*.starts[many]*);
+    for f: in 0..many {
+        end := this*.first[f + 1]*;
+        to := this*.starts[f]*;
+        c := child[f]*;
+        while c != NONE {
+            for i: in this*.others[this*.starts[c]*..this*.starts[usize.from(c) + 1]*] {
+                if i* >= end and seen[i*]* != f {
+                    seen[i*]* = u32.from(f);
+                    this*.others[to]* = i*;
+                    to += 1;
+                }
+            }
+            c = next[c]*;
+        }
+        for k: in usize.from(this*.first[f]*)..usize.from(end) {
+            for other: in p.neighbours(this*.order[k]*) {
+                i := place[other*]*;
+                if i >= end and seen[i]* != f {
+                    seen[i]* = u32.from(f);
+                    this*.others[to]* = i;
+                    to += 1;
+                }
+            }
+        }
+        std.sort.sort(this*.others[this*.starts[f]*..to]);
+        if this*.parent[f]* != NONE {
+            head := child[this*.parent[f]*];
+            next[f]* = head*;
+            head* = u32.from(f);
+        }
+    }
+    this*.side = try room(a, u8, many);
+    for f: in 0..many by -1 { this*.side[f]* = 0 if this*.parent[f]* == NONE else 1 - this*.side[this*.parent[f]*]* }
+    return .ok;
+};

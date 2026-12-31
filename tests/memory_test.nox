@@ -3,6 +3,9 @@
 std := import("std.nox");
 using std.prelude;
 sci := import("../sci.nox");
+cut_up := import("../sci/cuts.nox").cut_up;
+nets := import("nets.nox");
+Pattern := import("../sci/pattern.nox").Pattern;
 math := std.math;
 testing := std.testing;
 Allocator := std.mem.Allocator;
@@ -24,6 +27,75 @@ run_short := proc(work: proc(a: Allocator) -> Result(sci.Error)) -> Result(Error
         }
     }
     return .{ .err = .{ .std = testing.fail() } };
+};
+
+test_sparse := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(31);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 2 });
+    defer pool.stop();
+    for kind: in 0..nets.KINDS {
+        m := try nets.some(f64, a, g, kind, 30);
+        defer m mut&.drop(a);
+        b := try Vector(f64).full(a, [30], 1.0);
+        defer b mut&.drop(a);
+        try run_short(proc(l:) -> {
+            f := try m.factor(l);
+            defer f mut&.drop(l);
+            try f mut&.renew(l, m);
+            if !f.is_singular() {
+                x := try f.solve(l, b);
+                x mut&.drop(l);
+                _ = try f.log_determinant(l);
+            }
+            return .ok;
+        });
+    }
+    m := try nets.grid(f64, a, 46, 2, 0.0);
+    defer m mut&.drop(a);
+    windy := try nets.grid(f64, a, 46, 2, 0.5);
+    defer windy mut&.drop(a);
+    try run_short(proc(l:) -> {
+        for one: in [m, windy] {
+            f := try one.factor(l, .{ .pool = pool });
+            f mut&.drop(l);
+        }
+        for way: in 0..5 {
+            x := if_way(l, m, windy, way);
+            y := try x;
+            y mut&.drop(l);
+        }
+        text := f"{m&.fmt()}".allocate(l).ok orelse return .out_of_memory;
+        l.free(text);
+        return .ok;
+    });
+    // cutting takes many small pieces of memory: it runs out at some of them
+    p := try Pattern.of_symmetric(a, m.shape[0], m.starts, m.columns);
+    defer p mut&.drop(a);
+    room: usize = 0;
+    while true {
+        failing := std.heap.FailingAllocator.new(testing.allocator, room);
+        cuts := cut_up(failing mut&.allocator(), p&, .{ });
+        if cuts.ok => stages: {
+            failing mut&.allocator().free(stages);
+            break;
+        }
+        try testing.expect(cuts.err == .out_of_memory);
+        room += room / 8 + 1;
+    }
+    return .ok;
+};
+
+// One matrix from another, or from two.
+if_way := proc(l: Allocator, m: sci.Sparse(f64), other: sci.Sparse(f64), way: usize) -> Result(sci.Error, sci.Sparse(f64)) {
+    switch way {
+        0 do { return m.transpose(l) }
+        1 do { return m.add(l, other) }
+        2 do { return m.mul_sparse(l, other) }
+        3 do { return m.take(l, 1, [5, 3, 3]&) }
+        else { return m.filter(l, proc(row:, column:, x:) -> { return row > column }) }
+    }
 };
 
 test_equations := proc() -> Result(Error) {

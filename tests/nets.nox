@@ -1,0 +1,191 @@
+// Sparse matrices to try things on: random ones of several kinds, and grids of points.
+export { KINDS, circuit, grid, plant, solid, some }
+
+std := import("std.nox");
+sci := import("../sci.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Entry := sci.Entry;
+Error := sci.Error;
+Result := std.Result;
+Sparse := sci.Sparse;
+
+KINDS := 8;
+
+// A random n x n matrix. Even kinds have small whole numbers, which cancel out, odd ones
+// numbers of very different sizes. Kinds 0 and 1 have items anywhere, 2 and 3 are
+// symmetric with a corner of zeros, 4 and 5 are positive definite, 6 and 7 fall apart
+// into groups that depend on each other in one direction only, with their rows mixed.
+some := proc(T: compl type, a: Allocator, random: std.random.Random, kind: usize, n: usize) -> Result(Error, Sparse(T)) {
+    list: std.List(Entry(T)) = .{ };
+    defer list mut&.drop(a);
+    value := proc() -> T {
+        return T.from(random.below(i32, 7)) - 3.0 if kind % 2 == 0 else math.exp(6.0 * random.float(T)) * (1.0 if random.boolean() else -1.0);
+    };
+    put := proc(i: usize, j: usize, x: T) -> Result(Error) {
+        try list mut&.append(a, .{ .row = i, .column = j, .item = x });
+        return .ok;
+    };
+    if kind < 2 {
+        for _ in 0..n * (1 + random.below(usize, 5)) { try put(random.below(usize, n), random.below(usize, n), value()) }
+        for i: in 0..n {
+            if random.below(usize, 3) > 0 { try put(i, i, value()) }
+        }
+    } else if kind < 4 {
+        m := n * 2 / 3;
+        for _ in 0..2 * n {
+            (i:, j:) = (random.below(usize, n), random.below(usize, m + 1));
+            x := value();
+            try put(i, j, x);
+            if i != j { try put(j, i, x) }
+        }
+        for i: in 0..m { try put(i, i, 4.0) }
+    } else if kind < 6 {
+        for i: in 0..n { try put(i, i, 0.5) }
+        for _ in 0..2 * n {
+            (i:, j:) = (random.below(usize, n), random.below(usize, n));
+            if i == j { continue }
+            x := value();
+            try put(i, j, x);
+            try put(j, i, x);
+            try put(i, i, math.abs(x));
+            try put(j, j, math.abs(x));
+        }
+    } else {
+        mixed := proc(i: usize) -> usize { return (i * 7 + 3) % n if n % 7 != 0 else i };
+        for i: in 0..n {
+            try put(mixed(i), i, 1.0 + math.abs(value()));
+            for _ in 0..random.below(usize, 4) { try put(mixed(random.below(usize, i + 1)), i, value()) }
+            if i > 0 and random.below(usize, 4) == 0 { try put(mixed(i), i - 1, value()) }
+        }
+    }
+    return Sparse(T).from_entries(a, [n, n], list.elems);
+};
+
+// What flows between the points of a grid of n x n x ... points in `axes` directions, and
+// with a wind (`wind` other than 0) more of it one way than the other.
+grid := proc(T: compl type, a: Allocator, n: usize, axes: usize, wind: T) -> Result(Error, Sparse(T)) {
+    line := try Sparse(T).from_diagonals(a, [n, n], [-1, 0, 1]&, [-1.0 - wind, 2.0, -1.0 + wind]&);
+    defer line mut&.drop(a);
+    one := try Sparse(T).identity(a, n);
+    defer one mut&.drop(a);
+    out := try line.copy(a);
+    for _ in 1..axes {
+        same := try Sparse(T).identity(a, out.shape[0]);
+        defer same mut&.drop(a);
+        (x:, y:) = (try out.kronecker(a, one), try same.kronecker(a, line));
+        defer x mut&.drop(a);
+        defer y mut&.drop(a);
+        out mut&.drop(a);
+        out = try x.add(a, y);
+    }
+    return out;
+};
+
+// A block of n x n x n elastic cubes, held at one side: what a push at each corner of a cube
+// moves the others by, in three directions.
+solid := proc(T: compl type, a: Allocator, n: usize) -> Result(Error, Sparse(T)) {
+    // steel's share of shape change and of volume change, for a stiffness of 1
+    (shape:, volume:) = (0.385, 0.577);
+    near := 1.0 / math.sqrt(3.0);
+    // the stiffness of one cube, summed up over 2 x 2 x 2 points of it
+    one: [24][24]f64 = [[0.0].repeat(24)].repeat(24);
+    side := proc(corner: usize, axis: usize) -> f64 { return 1.0 if corner >> axis & 1 == 1 else -1.0 };
+    for point: in 0..usize.from(8) {
+        slopes: [8][3]f64 = undefined;
+        for corner: in 0..usize.from(8) {
+            for axis: in 0..usize.from(3) {
+                slope := 0.25 * side(corner, axis);
+                for other: in 0..usize.from(3) {
+                    if other != axis { slope *= 1.0 + side(corner, other) * side(point, other) * near }
+                }
+                slopes[corner][axis] = slope;
+            }
+        }
+        for i: in 0..usize.from(24) {
+            for j: in 0..usize.from(24) {
+                (p:, q:) = (slopes[i / 3], slopes[j / 3]);
+                (u:, v:) = (i % 3, j % 3);
+                sum := volume * p[u] * q[v] + shape * p[v] * q[u];
+                if u == v { sum += shape * (p[0] * q[0] + p[1] * q[1] + p[2] * q[2]) }
+                one[i][j] += sum / 8.0;
+            }
+        }
+    }
+    list: std.List(Entry(T)) = .{ };
+    defer list mut&.drop(a);
+    try list mut&.reserve(a, 576 * n * n * n);
+    points := n + 1;
+    // (the points of the side that is held aren't among the unknowns)
+    number := proc(cube: usize, corner: usize) -> usize {
+        (x:, y:, z:) = (cube % n + (corner & 1), cube / n % n + (corner >> 1 & 1), cube / n / n + (corner >> 2));
+        return usize.max if x == 0 else ((z * points + y) * n + x - 1) * 3;
+    };
+    for cube: in 0..n * n * n {
+        for i: in 0..usize.from(24) {
+            row := number(cube, i / 3);
+            if row == usize.max { continue }
+            for j: in 0..usize.from(24) {
+                column := number(cube, j / 3);
+                if column == usize.max { continue }
+                try list mut&.append(a, .{ .row = row + i % 3, .column = column + j % 3, .item = T.from(one[i][j]) });
+            }
+        }
+    }
+    return Sparse(T).from_entries(a, [n * points * points * 3, n * points * points * 3], list.elems);
+};
+
+// A circuit of n nodes: resistors of very different sizes between nodes that are mostly near
+// each other, a few nodes that very many are connected to, and amplifiers, whose current
+// depends on the voltage elsewhere.
+circuit := proc(T: compl type, a: Allocator, random: std.random.Random, n: usize) -> Result(Error, Sparse(T)) {
+    list: std.List(Entry(T)) = .{ };
+    defer list mut&.drop(a);
+    size := proc(least: f64, most: f64) -> T { return T.from(math.pow(10.0, least + (most - least) * random.float(f64))) };
+    resistor := proc(i: usize, j: usize, x: T) -> Result(Error) {
+        try list mut&.append(a, .{ .row = i, .column = i, .item = x });
+        try list mut&.append(a, .{ .row = j, .column = j, .item = x });
+        try list mut&.append(a, .{ .row = i, .column = j, .item = -x });
+        try list mut&.append(a, .{ .row = j, .column = i, .item = -x });
+        return .ok;
+    };
+    // how far away the other end is: nearly always close
+    steps := proc(mean: f64) -> usize { return 1 + usize.from(-mean * math.log(1.0 - random.float(f64))) };
+    for i: in 0..n {
+        try resistor(i, (i + steps(50.0)) % n, size(-4.0, 2.0));
+        try resistor(i, (i + steps(5.0)) % n, size(-4.0, 2.0));
+        try list mut&.append(a, .{ .row = i, .column = i, .item = 1e-9 });
+        if i % 20 == 0 { try resistor(random.below(usize, n), random.below(usize, 20) * (n / 20), size(-6.0, -2.0)) }
+        if i % 4 == 0 {
+            j := random.below(usize, n);
+            try list mut&.append(a, .{ .row = j, .column = (j + random.below(usize, 60) + n - 30) % n, .item = size(-3.0, 1.0) });
+        }
+    }
+    return Sparse(T).from_entries(a, [n, n], list.elems);
+};
+
+// A plant of `units` in a row, each with `n` unknowns in equations of no order, which depend
+// on the unit before, and a few on one much later.
+plant := proc(T: compl type, a: Allocator, random: std.random.Random, units: usize, n: usize) -> Result(Error, Sparse(T)) {
+    list: std.List(Entry(T)) = .{ };
+    defer list mut&.drop(a);
+    size := proc(least: f64, most: f64) -> T {
+        return T.from(math.pow(10.0, least + (most - least) * random.float(f64))) * (1.0 if random.boolean() else -1.0);
+    };
+    order := try a.alloc(usize, n);
+    defer a.free(order);
+    for u: in 0..units {
+        first := u * n;
+        for x: in order, i: in 0.. { x* = i }
+        random.shuffle(order);
+        for j: in order, i: in 0.. { try list mut&.append(a, .{ .row = first + i, .column = first + j*, .item = size(0.7, 3.0) }) }
+        for _ in 0..5 * n { try list mut&.append(a, .{ .row = first + random.below(usize, n), .column = first + random.below(usize, n), .item = size(-3.0, 0.5) }) }
+        if u > 0 {
+            for _ in 0..n / 3 { try list mut&.append(a, .{ .row = first + random.below(usize, n), .column = first - n + random.below(usize, n), .item = size(-1.0, 0.0) }) }
+        }
+        if u % 10 == 0 and u + 9 < units {
+            for _ in 0..usize.from(3) { try list mut&.append(a, .{ .row = first + random.below(usize, n), .column = first + 9 * n + random.below(usize, n), .item = size(-1.0, 0.0) }) }
+        }
+    }
+    return Sparse(T).from_entries(a, [units * n, units * n], list.elems);
+};

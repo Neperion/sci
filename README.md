@@ -1,8 +1,9 @@
 # sci
 
 Scientific computing for [Nox](https://github.com/Neperion/nox), written in Nox:
-arrays, linear algebra, eigenvalues, Fourier transforms, differential equations, fitting curves,
-finding lowest points and zeros, and NumPy's files. No BLAS, no LAPACK, no FFTW, no C compiler.
+arrays, linear algebra, sparse matrices, eigenvalues, Fourier transforms, differential
+equations, fitting curves, finding lowest points and zeros, and NumPy's files. No BLAS, no
+LAPACK, no FFTW, no C compiler.
 
 ```nox
 std := import("std.nox");
@@ -39,6 +40,8 @@ main := proc() -> Result(sci.Error) {
 - **Curves, lowest points and equations without options to get right**: all 54 fits of NIST's
   collection come out as they should from the starts that come with it, where SciPy's `curve_fit`
   finds 29. One that can't be found is an error, not a number with a flag beside it.
+- **Sparse matrices are solved the best way for each**, which it finds by itself: a circuit
+  of 200,000 nodes takes 0.9 s, with SciPy 20 s and with Fortran's MUMPS 1.9 s.
 - **Nothing is copied, stretched or started that you didn't write**: no hidden
   copies, no repeated rows, no threads but those you pass.
 - **The same bits** with any number of threads, and on every processor for those
@@ -74,6 +77,8 @@ with the program above as `program.nox`.
 | sum up, all or along an axis | `sum`, `mean`, `min`, `max`, `norm`, `dot`, `fold`, `sum_axis`, `index_of_max` | [arrays](examples/arrays.nox) |
 | multiply matrices | `m.mul(a, other)` | [threads](examples/threads.nox) |
 | solve a system | `m.solve(a, b)`, or `m.lu(a)` to solve several; `m.cholesky(a)` for a symmetric one, twice as fast | [solve](examples/solve.nox) |
+| solve one with many unknowns, each of which has to do with only a few others | `Sparse(f64).from_entries(a, shape, entries)`, then `m.solve(a, b)`, or `m.factor(a)` to solve several and `renew` for new numbers | [plate](examples/plate.nox) |
+| compute with such a matrix | `m.mul(a, x)`, `m.mul_sparse(a, other)`, `add_scaled`, `transpose`, `take`, `filter`, `kronecker` | [plate](examples/plate.nox) |
 | fit a curve, and see how sure its parameters are | `sci.fit(a, places, values, start, curve)` | [coffee](examples/coffee.nox) |
 | the same where the unknowns only multiply something: no start is needed | `m.least_squares(a, b)` | [fit](examples/fit.nox) |
 | find the lowest point of a function of many numbers | `sci.minimize(a, start, height)`, `minimize_with_slopes` if you know them, `minimize_squares` for a sum of squares | [warehouse](examples/warehouse.nox) |
@@ -120,8 +125,8 @@ Build programs that compute with `-O fast`.
 
 ## What isn't there yet
 
-Sparse matrices come next. There
-are no systems of equations with complex numbers, and nothing on the graphics card.
+Systems of millions of unknowns in space, which are solved step by step, come next. There are no
+systems of equations with complex numbers, and nothing on the graphics card.
 [The whole list](docs/design.md#what-isnt-there), and what is slower than it
 should be.
 

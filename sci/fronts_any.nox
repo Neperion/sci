@@ -1,0 +1,707 @@
+// The two triangles of a sparse matrix that needn't be symmetric, front by front: each is a
+// small full matrix, which is worked on as such. (Used inside sci only.)
+//
+// A front has a row and a column for each of the unknowns that it solves for, and one for
+// each other one that they change. The ones that it solves for can change places among each
+// other, so that no number that is divided by is much smaller than others of its row. Where
+// all of them are, the row waits, and is solved for in the parent's front ("delayed pivots",
+// Duff and Reid 1984), where there is more to choose from: the answer is as exact as if all
+// rows had been looked at, and what was found out about the places stays right but for these.
+//
+// It is held in three parts. `rows`: those that it solves for, whole. `sides`: the columns
+// that it solves for, below those rows, each side by side in memory. `changes`: the rest,
+// which is added to the parent's front.
+
+export { Front, System, Turn, Turns, factor_any, solve_any, solve_turned }
+
+std := import("std.nox");
+builtin := import("builtin");
+branches := import("branches.nox");
+errors := import("errors.nox");
+Guarded := import("guarded.nox").Guarded;
+multiply := import("multiply.nox");
+pattern := import("pattern.nox");
+small := import("small.nox");
+sparse := import("sparse.nox");
+tree_of := import("tree.nox");
+cpu := std.cpu;
+math := std.math;
+Vec := builtin.Vec;
+Allocator := std.mem.Allocator;
+Branches := branches.Branches;
+Child := branches.Child;
+Desk := branches.Desk;
+Error := errors.Error;
+NONE := pattern.NONE;
+Options := multiply.Options;
+Range := branches.Range;
+Result := std.Result;
+Sparse := sparse.Sparse;
+Tree := tree_of.Tree;
+freed := sparse.freed;
+room := sparse.room;
+size_of := branches.size_of;
+take := branches.take;
+wide_step := branches.wide_step;
+
+// A number may be divided by when it is no more than this many times smaller than the
+// largest of its row.
+SMALLER := 10.0;
+// Up to so many rows are worked on one by one; more are split in halves.
+FEW := 8;
+
+// The matrix, scaled and with its rows in another order, whose unknowns are solved for in the
+// order of a tree.
+System := proc(T: type) -> type {
+    return struct {
+        m: Sparse(T),
+        // the row that goes with each unknown
+        rows: *[]u32,
+        // what each row and each column is multiplied by
+        row_scales: *[]T,
+        column_scales: *[]T,
+        // where each unknown is in the order
+        place: *[]u32,
+        // the items below the diagonal, column by column, all in this order
+        starts: *[]usize,
+        below: *[]u32,
+        items: *[]T,
+        // Unknowns of different groups don't share a front (empty: they are all in one).
+        group: *[]u32,
+    };
+};
+
+// The part of the triangles that a front makes.
+Front := proc(T: type) -> type {
+    return struct {
+        // how many it solves for, and how many rows it had for that, of those that waited too
+        pivots: u32 = 0,
+        own: u32 = 0,
+        rows: [*mut]T = undefined,
+        sides: [*mut]T = undefined,
+        // which row and which column each of them is, in the order of the tree
+        row_names: [*mut]u32 = undefined,
+        column_names: [*mut]u32 = undefined,
+        // memory of its own, when some rows had to wait
+        memory: *mut []T = []mut&,
+        names: *mut []u32 = []mut&,
+    };
+};
+
+Job := proc(T: type) -> type {
+    return struct {
+        a: Allocator,
+        s: *System(T),
+        tree: *Tree,
+        fronts: *mut []Front(T),
+        items: *mut []T,
+        at: *[]usize,
+        row_names: *mut []u32,
+        column_names: *mut []u32,
+        changes: *mut []*mut []T,
+        is_apart: *mut []bool,
+        list: *[]branches.Branch,
+        failed: *mut std.atomic.Value(u32),
+        options: Options,
+    };
+};
+
+with T: type {
+    // Fills `fronts`: the numbers of front f start at `items[at[f]]`, first `rows`, then
+    // `sides`. `.singular` when there are no numbers left to divide by.
+    factor_any := proc(a: Allocator, s: *System(T), tree: *Tree, fronts: *mut []Front(T), items: *mut []T, at: *[]usize, row_names: *mut []u32, column_names: *mut []u32, options: Options) -> Result(Error) {
+        many := tree*.fronts();
+        changes := try room(a, *mut []T, many);
+        defer freed(a, changes);
+        for c: in changes { c* = []mut& }
+        is_apart := try room(a, bool, many);
+        defer freed(a, is_apart);
+        for x: in is_apart { x* = false }
+        parts := try Branches.new(a, tree, options);
+        defer parts mut&.drop(a);
+        for b: in parts.list.elems {
+            for f: in b*.from..b*.to { is_apart[f]* = tree*.parent[f]* != NONE and tree*.parent[f]* >= b*.to }
+        }
+        defer {
+            for c: in changes, own: in is_apart {
+                if own* { freed(a, c*) }
+            }
+        }
+        failed: std.atomic.Value(u32) = .{ .raw = 0 };
+        job := Job(T){ .a = a, .s = s, .tree = tree, .fronts = fronts, .items = items, .at = at, .row_names = row_names, .column_names = column_names, .changes = changes, .is_apart = is_apart, .list = parts.list.elems, .failed = failed mut&, .options = options };
+        if options.pool? => pool: and parts.list.elems.len > 1 {
+            guarded := Guarded.new(a);
+            defer guarded mut&.drop();
+            alone := job;
+            alone.a = guarded mut&.allocator();
+            alone.options.pool = null;
+            try pool.each(parts.list.elems.len, 1, proc(from: usize, to: usize, job: Job(T)) {
+                for b: in job.list[from..to] { job.note(some(job, .{ .from = b*.from, .to = b*.to })) }
+            }, alone);
+        } else {
+            for b: in parts.list.elems { job.note(some(job, .{ .from = b*.from, .to = b*.to })) }
+        }
+        if failed&.load(.relaxed) == 0 and parts.top.elems.len > 0 { job.note(some(job, .{ .list = parts.top.elems })) }
+        switch failed&.load(.relaxed) {
+            0 do { return .ok }
+            1 do { return .singular }
+            else { return .out_of_memory }
+        }
+    };
+
+    Job(T).note := proc(self: Self, done: Result(Error)) {
+        switch done {
+            .ok do { }
+            .err => e: do {
+                // (running out of memory says nothing about the matrix)
+                _ = self.failed.fetch_max(1 if e == .singular else 2, .relaxed);
+            }
+        }
+    };
+
+    some := proc(job: Job(T), list: Range) -> Result(Error) {
+        if job.options.same_everywhere {
+            return some_on(cpu.common, job, list);
+        }
+        switch cpu.best() {
+            .common => on: do { return some_on(on, job, list) }
+            .avx2 => on: do { return some_on(on, job, list) }
+            .avx512 => on: do { return some_on(on, job, list) }
+        }
+    };
+
+    swap := proc.inline(x: *mut T, y: *mut T) { (x*, y*) = (y*, x*) };
+}
+
+with T: type, L: compl cpu.Level {
+    some_on := proc(on: cpu.On(L), job: Job(T), list: Range) -> Result(Error) {
+        a := job.a;
+        tree := job.tree;
+        desk := try Desk(T).new(a, tree, list&, proc(f:) -> { return size_of(T, tree*.rest(f)) }, proc(f:) -> { return job.is_apart[f]* });
+        defer desk mut&.drop(a);
+        for i: in 0..list.len() {
+            if job.failed.load(.relaxed) != 0 {
+                return .ok;
+            }
+            try one(on, job, desk mut&, list.at(i));
+        }
+        return .ok;
+    };
+
+    one := proc(on: cpu.On(L), job: Job(T), desk: *mut Desk(T), f: usize) -> Result(Error) {
+        a := job.a;
+        tree := job.tree;
+        (first:, end:) = (tree*.first[f]*, tree*.first[f + 1]*);
+        r := tree*.rest(f);
+        planned := tree*.own(f);
+        others := tree*.others[tree*.starts[f]*..][0..r];
+        front := job.fronts[f];
+        front*.memory = []mut&;
+        front*.names = []mut&;
+        front*.pivots = 0;
+
+        // rows of the children that had to wait come after its own
+        k := planned;
+        c := tree*.child[f]*;
+        while c != NONE {
+            child := job.fronts[c];
+            k += child*.own - child*.pivots;
+            c = tree*.next[c]*;
+        }
+        w := k + r;
+        front*.own = u32.from(k);
+        if k == planned {
+            front*.rows = job.items[job.at[f]*..].ptr;
+            front*.row_names = job.row_names[first..].ptr;
+            front*.column_names = job.column_names[first..].ptr;
+        } else {
+            front*.memory = try room(a, T, k * w + k * r + small.BESIDE);
+            front*.names = try room(a, u32, 2 * k);
+            front*.rows = front*.memory.ptr;
+            front*.row_names = front*.names.ptr;
+            front*.column_names = front*.names.ptr + k;
+        }
+        rows := front*.rows;
+        sides := rows + k * w;
+        front*.sides = sides;
+        for g: in first..end, p: in 0.. {
+            front*.row_names[p]* = g;
+            front*.column_names[p]* = g;
+        }
+        for i: in others, p: in 0.. { desk*.local[i*]* = u32.from(k + p) }
+
+        step := wide_step(T, r);
+        waits_apart := job.is_apart[f]*;
+        if waits_apart {
+            job.changes[f]* = try room(a, T, size_of(T, r));
+        } else {
+            side := tree*.side[f]*;
+            from := desk*.used[side];
+            desk*.used[side] += size_of(T, r);
+            job.changes[f]* = desk*.waiting[side][from..desk*.used[side]];
+        }
+        changes := job.changes[f]*.ptr;
+        if k == planned {
+            children := desk.open(tree, f, first, end, job.changes);
+            for p: in 0..k {
+                for x: in (rows + p * w)[0..w] { x* = 0.0 }
+                for x: in (sides + p * r)[0..r] { x* = 0.0 }
+                job.own_items(desk*.local, first, end, p, rows, w, sides, r);
+                for c: in children {
+                    i := c*.next;
+                    if i < c*.own and c*.to[i]* == p {
+                        c*.next = i + 1;
+                        add_run(on, c, c*.changes + i * c*.step, 0, c*.to.len, rows + p * w);
+                    }
+                }
+            }
+            for p: in 0..r {
+                to := changes + p * step;
+                for x: in to[0..r] { x* = 0.0 }
+                for c: in children {
+                    i := c*.next;
+                    if i == c*.to.len or c*.to[i]* != k + p { continue }
+                    c*.next = i + 1;
+                    from := c*.changes + i * c*.step;
+                    for q: in c*.to[..c*.own], x: in from[0..c*.own] { sides[usize.from(q*) * r + p]* += x* }
+                    add_run(on, c, from, c*.own, c*.to.len, to - k);
+                }
+            }
+        } else {
+            for x: in rows[0..k * w + k * r] { x* = 0.0 }
+            for x: in changes[0..r * step] { x* = 0.0 }
+            for p: in 0..planned { job.own_items(desk*.local, first, end, p, rows, w, sides, r) }
+            waiting := planned;
+            c := tree*.child[f]*;
+            while c != NONE {
+                child := job.fronts[c];
+                late := usize.from(child*.own - child*.pivots);
+                some := tree*.others[tree*.starts[c]*..tree*.starts[usize.from(c) + 1]*];
+                n := late + some.len;
+                from := job.changes[c]*.ptr;
+                // where the child's row and column `i` go
+                place := proc(i: usize) -> usize {
+                    if i < late {
+                        return waiting + i;
+                    }
+                    g := some[i - late]*;
+                    return usize.from(g - first if g < end else desk*.local[g]*);
+                };
+                for i: in 0..n {
+                    p := place(i);
+                    x := from + i * wide_step(T, n);
+                    for j: in 0..n {
+                        q := place(j);
+                        to := rows + p * w + q if p < k else sides + q * r + (p - k) if q < k else changes + (p - k) * step + (q - k);
+                        to[0]* += x[j]*;
+                    }
+                }
+                for i: in 0..late {
+                    front*.row_names[waiting + i]* = child*.row_names[usize.from(child*.pivots) + i]*;
+                    front*.column_names[waiting + i]* = child*.column_names[usize.from(child*.pivots) + i]*;
+                }
+                waiting += late;
+                c = tree*.next[c]*;
+            }
+        }
+        // the children's changes are used up
+        c = tree*.child[f]*;
+        while c != NONE {
+            if job.is_apart[c]* {
+                freed(a, job.changes[c]*);
+                job.is_apart[c]* = false;
+            } else {
+                desk*.used[tree*.side[c]*] -= job.changes[c]*.len;
+            }
+            job.changes[c]* = []mut&;
+            c = tree*.next[c]*;
+        }
+
+        // the rows, as long as one more can be solved for
+        done: usize = 0;
+        while done < k {
+            more := try rows_down(on, job, front, w, r, done, k);
+            if more == 0 { break }
+            done += more;
+        }
+        front*.pivots = u32.from(done);
+        if done < k and (r == 0 or tree*.parent[f]* == NONE) {
+            return .singular;
+        }
+        if r == 0 {
+            return .ok;
+        }
+        try sides_down(on, a, rows, w, sides, r, 0, done, job.options);
+        if done < k { try take(on, a, sides + done * r, r, rows + done, 1, w, sides, r, k - done, r, done, false, job.options) }
+        try take(on, a, changes, step, sides, 1, r, rows + k, w, r, r, done, false, job.options);
+        if done == k {
+            return .ok;
+        }
+
+        // the rows that wait, and their columns, go before the changes
+        late := k - done;
+        n := late + r;
+        all := try room(a, T, size_of(T, n));
+        for i: in 0..n {
+            to := all.ptr + i * wide_step(T, n);
+            if i < late {
+                for x: in to[0..n], y: in (rows + (done + i) * w + done)[0..n] { x* = y* }
+            } else {
+                for q: in 0..late { to[q]* = sides[(done + q) * r + i - late]* }
+                for x: in to[late..n], y: in (changes + (i - late) * step)[0..r] { x* = y* }
+            }
+        }
+        if waits_apart {
+            freed(a, job.changes[f]*);
+        } else {
+            desk*.used[tree*.side[f]*] -= job.changes[f]*.len;
+        }
+        job.changes[f]* = all;
+        job.is_apart[f]* = true;
+        return .ok;
+    };
+
+    // Adds the columns `from..until` of a row `x` of a child's changes to the front's.
+    add_run := proc.inline(_on: cpu.On(L), c: *mut Child(T), x: [*]T, from: usize, until: usize, to: [*mut]T) {
+        if c*.in_runs {
+            j := from;
+            while j < until {
+                many := usize.from(c*.run[j]*);
+                for y: in (to + c*.to[j]*)[0..many], z: in (x + j)[0..many] { y* += z* }
+                j += many;
+            }
+        } else {
+            for q: in c*.to[from..until], z: in (x + from)[0..until - from] { (to + q*)[0]* += z* }
+        }
+    };
+
+    // Solves for as many of the rows `top..bottom` as can be, in which those before are done.
+    // They come first afterwards, and their number is the answer. The others are up to date
+    // with them.
+    rows_down := proc(on: cpu.On(L), job: Job(T), front: *mut Front(T), w: usize, r: usize, top: usize, bottom: usize) -> Result(Error, usize) {
+        k := usize.from(front*.own);
+        rows := front*.rows;
+        if bottom - top <= FEW {
+            done := top;
+            end := bottom;
+            while done < end {
+                row := rows + done * w;
+                (best:, size:) = largest(on, row, done, k);
+                rest := largest(on, row, k, w).1;
+                if !(size * SMALLER >= rest) or !(size > 0.0) {
+                    end -= 1;
+                    front.swap_rows(w, done, end);
+                    continue;
+                }
+                if math.abs(row[done]*) * 2.0 >= size { best = done }
+                if best != done { front.swap_columns(w, r, best, done) }
+                times := 1.0 / row[done]*;
+                for i: in done + 1..bottom {
+                    other := rows + i * w;
+                    l := other[done]* * times;
+                    other[done]* = l;
+                    if l != 0.0 {
+                        for x: in other[done + 1..w], y: in row[done + 1..w] { x* -= l * y* }
+                    }
+                }
+                done += 1;
+            }
+            return done - top;
+        }
+        half := top + (bottom - top) / 2;
+        one := try rows_down(on, job, front, w, r, top, half);
+        if one > 0 { try rows_below(on, job.a, rows, w, top, top + one, half, bottom, job.options) }
+        // those that can't be solved for go last
+        late := half - top - one;
+        for i: in 0..late {
+            (x:, y:) = (top + one + late - 1 - i, bottom - 1 - i);
+            if x < y { front.swap_rows(w, x, y) }
+        }
+        from := top + one;
+        two := try rows_down(on, job, front, w, r, from, bottom - late);
+        if two > 0 and late > 0 { try rows_below(on, job.a, rows, w, from, from + two, bottom - late, bottom, job.options) }
+        return one + two;
+    };
+
+    // Which of the items `from..to` is the largest, and how large it is.
+    largest := proc(_on: cpu.On(L), row: [*]T, from: usize, to: usize) -> (usize, T) {
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        size: T = 0.0;
+        j := from;
+        if to - from >= W {
+            most := V.splat(0.0);
+            while j + W <= to {
+                most = math.vec.max(most, math.vec.abs(V.from(row[j..j + W])));
+                j += W;
+            }
+            size = most.max();
+        }
+        for x: in row[j..to] { size = math.max(size, math.abs(x*)) }
+        for i: in from..to {
+            if math.abs(row[i]*) == size {
+                return (i, size);
+            }
+        }
+        return (from, size);
+    };
+
+    // Brings the rows `from..to` up to date with the rows `top..bottom`, which are solved for.
+    rows_below := proc(on: cpu.On(L), a: Allocator, rows: [*mut]T, w: usize, top: usize, bottom: usize, from: usize, to: usize, options: Options) -> Result(Error) {
+        try multipliers(on, a, rows, w, top, bottom, from, to, options);
+        return take(on, a, rows + from * w + bottom, w, rows + from * w + top, w, 1, rows + top * w + bottom, w, to - from, w - bottom, bottom - top, false, options);
+    };
+
+    // Makes the items of the rows `from..to` in the columns `top..bottom` what the rows of
+    // these numbers have to be multiplied by.
+    multipliers := proc(on: cpu.On(L), a: Allocator, rows: [*mut]T, w: usize, top: usize, bottom: usize, from: usize, to: usize, options: Options) -> Result(Error) {
+        if bottom - top <= FEW {
+            times: [FEW]T = undefined;
+            for q: in top..bottom { times[q - top] = 1.0 / rows[q * w + q]* }
+            for i: in from..to {
+                row := rows + i * w;
+                for q: in top..bottom {
+                    l := row[q]* * times[q - top];
+                    row[q]* = l;
+                    for x: in row[q + 1..bottom], y: in (rows + q * w)[q + 1..bottom] { x* -= l * y* }
+                }
+            }
+            return .ok;
+        }
+        half := top + ((bottom - top) / 2 + FEW - 1) / FEW * FEW;
+        try multipliers(on, a, rows, w, top, half, from, to, options);
+        try take(on, a, rows + from * w + half, w, rows + from * w + top, w, 1, rows + top * w + half, w, to - from, bottom - half, half - top, false, options);
+        return multipliers(on, a, rows, w, half, bottom, from, to, options);
+    };
+
+    // The same for the columns below, `r` items each: those of the numbers `top..bottom`.
+    sides_down := proc(on: cpu.On(L), a: Allocator, rows: [*mut]T, w: usize, sides: [*mut]T, r: usize, top: usize, bottom: usize, options: Options) -> Result(Error) {
+        if bottom - top <= 4 * FEW {
+            q := top;
+            while q < bottom {
+                high := math.min(bottom - q, 4);
+                to := sides + q * r;
+                if q > top { small.take_product(on, to, r, rows + top * w + q, 1, w, sides + top * r, r, high, r, q - top, false) }
+                for p: in q..q + high {
+                    x := (sides + p * r)[0..r];
+                    for i: in q..p {
+                        l := rows[i * w + p]*;
+                        for y: in x, z: in (sides + i * r)[0..r] { y* -= l * z* }
+                    }
+                    times := 1.0 / rows[p * w + p]*;
+                    for y: in x { y* *= times }
+                }
+                q += high;
+            }
+            return .ok;
+        }
+        half := top + ((bottom - top) / 2 + FEW - 1) / FEW * FEW;
+        try sides_down(on, a, rows, w, sides, r, top, half, options);
+        try take(on, a, sides + half * r, r, rows + top * w + half, 1, w, sides + top * r, r, bottom - half, r, half - top, false, options);
+        return sides_down(on, a, rows, w, sides, r, half, bottom, options);
+    };
+}
+
+with T: type {
+    // Adds the items of the matrix that belong to the unknown `first + p` of a front.
+    Job(T).own_items := proc.inline(self: Self, local: *[]u32, first: u32, end: u32, p: usize, rows: [*mut]T, w: usize, sides: [*mut]T, r: usize) {
+        s := self.s;
+        k := w - r;
+        unknown := usize.from(self.tree*.order[first + p]*);
+        i := s*.rows[unknown]*;
+        row := s*.m.row(i);
+        to := rows + p * w;
+        scale := s*.row_scales[i]*;
+        for j: in row.columns, x: in row.items {
+            g := s*.place[j*]*;
+            if g < first or s*.group.len > 0 and s*.group[j*]* != s*.group[unknown]* { continue }
+            to[g - first if g < end else local[g]*]* += x* * scale * s*.column_scales[j*]*;
+        }
+        for at: in s*.starts[first + p]*..s*.starts[first + p + 1]* {
+            g := s*.below[at]*;
+            if g >= end { (sides + p * r)[local[g]* - k]* += s*.items[at]* }
+        }
+    };
+
+    Front(T).swap_rows := proc(this: *mut Self, w: usize, i: usize, j: usize) {
+        if i == j {
+            return;
+        }
+        for x: in (this*.rows + i * w)[0..w], y: in (this*.rows + j * w)[0..w] { swap(x, y) }
+        (p:, q:) = (this*.row_names[i], this*.row_names[j]);
+        (p*, q*) = (q*, p*);
+    };
+
+    Front(T).swap_columns := proc(this: *mut Self, w: usize, r: usize, i: usize, j: usize) {
+        for row: in 0..usize.from(this*.own) { swap(this*.rows[row * w + i], this*.rows[row * w + j]) }
+        for x: in (this*.sides + i * r)[0..r], y: in (this*.sides + j * r)[0..r] { swap(x, y) }
+        (p:, q:) = (this*.column_names[i], this*.column_names[j]);
+        (p*, q*) = (q*, p*);
+    };
+}
+
+// Fronts that are solved for in one go, and what their equations have of unknowns that aren't
+// theirs: the items of row g are `items[starts[g]..starts[g + 1]]`, all of earlier turns.
+Turns := proc(T: type) -> type {
+    return struct {
+        list: *[]Turn,
+        starts: *[]usize,
+        columns: *[]u32,
+        items: *[]T,
+    };
+};
+Turn := struct { from: u32, to: u32 };
+
+with T: type {
+    // Solves for `x`, in the order of the tree: `b` is the right side, which is used up.
+    // `beside` has room for the widest front, and BESIDE more.
+    solve_any := proc(tree: *Tree, fronts: *[]Front(T), turns: *Turns(T), b: *mut []T, x: *mut []T, beside: *mut []T, options: Options) {
+        if options.same_everywhere {
+            solve_on(cpu.common, tree, fronts, turns, b, x, beside);
+            return;
+        }
+        switch cpu.best() {
+            .common => on: do { solve_on(on, tree, fronts, turns, b, x, beside) }
+            .avx2 => on: do { solve_on(on, tree, fronts, turns, b, x, beside) }
+            .avx512 => on: do { solve_on(on, tree, fronts, turns, b, x, beside) }
+        }
+    };
+
+    // The same for the matrix with its rows as columns.
+    solve_turned := proc(tree: *Tree, fronts: *[]Front(T), turns: *Turns(T), b: *mut []T, x: *mut []T, beside: *mut []T, options: Options) {
+        if options.same_everywhere {
+            turned_on(cpu.common, tree, fronts, turns, b, x, beside);
+            return;
+        }
+        switch cpu.best() {
+            .common => on: do { turned_on(on, tree, fronts, turns, b, x, beside) }
+            .avx2 => on: do { turned_on(on, tree, fronts, turns, b, x, beside) }
+            .avx512 => on: do { turned_on(on, tree, fronts, turns, b, x, beside) }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    solve_on := proc(on: cpu.On(L), tree: *Tree, fronts: *[]Front(T), turns: *Turns(T), b: *mut []T, x: *mut []T, beside: *mut []T) {
+        z := beside.ptr;
+        for turn: in turns*.list {
+            if turns*.items.len > 0 {
+                for g: in usize.from(tree*.first[turn*.from]*)..usize.from(tree*.first[turn*.to]*) {
+                    for at: in turns*.starts[g]*..turns*.starts[g + 1]* { b[g]* -= turns*.items[at]* * x[turns*.columns[at]*]* }
+                }
+            }
+            for f: in usize.from(turn*.from)..usize.from(turn*.to) {
+                front := fronts[f];
+                (k:, done:, r:) = (usize.from(front*.own), usize.from(front*.pivots), tree*.rest(f));
+                w := k + r;
+                for i: in 0..k { z[i]* = b[front*.row_names[i]*]* }
+                // (four at a time: the products of all before with them, then among them)
+                q: usize = 0;
+                while q < k {
+                    high := math.min(k - q, 4);
+                    before := math.min(q, done);
+                    if before > 0 { less_dots(on, high, front*.rows + q * w, w, z, before, z + q) }
+                    for i: in q + 1..q + high {
+                        for j: in q..math.min(i, done) { z[i]* -= front*.rows[i * w + j]* * z[j]* }
+                    }
+                    q += high;
+                }
+                for i: in 0..k { b[front*.row_names[i]*]* = z[i]* }
+                if r > 0 {
+                    for y: in z[k..w] { y* = 0.0 }
+                    small.take_product(on, z + k, w, z, 0, 1, front*.sides, r, 1, r, done, false);
+                    for i: in tree*.others[tree*.starts[f]*..][0..r], y: in z[k..w] { b[i*]* += y* }
+                }
+            }
+            for f: in usize.from(turn*.from)..usize.from(turn*.to) by -1 {
+                front := fronts[f];
+                (k:, done:, r:) = (usize.from(front*.own), usize.from(front*.pivots), tree*.rest(f));
+                w := k + r;
+                for i: in 0..done { z[i]* = b[front*.row_names[i]*]* }
+                for i: in done..k { z[i]* = x[front*.column_names[i]*]* }
+                for i: in tree*.others[tree*.starts[f]*..][0..r], y: in z[k..w] { y* = x[i*]* }
+                q := done;
+                while q > 0 {
+                    high := (q - 1) % 4 + 1;
+                    after := q;
+                    q -= high;
+                    if after < w { less_dots(on, high, front*.rows + q * w + after, w, z + after, w - after, z + q) }
+                    for p: in q..after by -1 {
+                        left := z[p]*;
+                        for i: in p + 1..after { left -= front*.rows[p * w + i]* * z[i]* }
+                        z[p]* = left / front*.rows[p * w + p]*;
+                    }
+                }
+                for i: in 0..done { x[front*.column_names[i]*]* = z[i]* }
+            }
+        }
+    };
+
+    turned_on := proc(on: cpu.On(L), tree: *Tree, fronts: *[]Front(T), turns: *Turns(T), b: *mut []T, x: *mut []T, beside: *mut []T) {
+        z := beside.ptr;
+        for turn: in turns*.list by -1 {
+            for f: in usize.from(turn*.from)..usize.from(turn*.to) {
+                front := fronts[f];
+                (k:, done:, r:) = (usize.from(front*.own), usize.from(front*.pivots), tree*.rest(f));
+                w := k + r;
+                for i: in 0..k { z[i]* = b[front*.column_names[i]*]* }
+                for y: in z[k..w] { y* = 0.0 }
+                q: usize = 0;
+                while q < done {
+                    high := math.min(done - q, 4);
+                    for p: in q..q + high {
+                        left := z[p]*;
+                        for i: in q..p { left -= z[i]* * front*.rows[i * w + p]* }
+                        z[p]* = left / front*.rows[p * w + p]*;
+                    }
+                    after := q + high;
+                    if after < w { small.take_product(on, z + after, w, z + q, 0, 1, front*.rows + q * w + after, w, 1, w - after, high, false) }
+                    q = after;
+                }
+                for i: in 0..k { b[front*.column_names[i]*]* = z[i]* }
+                for i: in tree*.others[tree*.starts[f]*..][0..r], y: in z[k..w] { b[i*]* += y* }
+            }
+            for f: in usize.from(turn*.from)..usize.from(turn*.to) by -1 {
+                front := fronts[f];
+                (k:, done:, r:) = (usize.from(front*.own), usize.from(front*.pivots), tree*.rest(f));
+                w := k + r;
+                for i: in 0..done { z[i]* = b[front*.column_names[i]*]* }
+                for i: in done..k { z[i]* = x[front*.row_names[i]*]* }
+                if r > 0 {
+                    for i: in tree*.others[tree*.starts[f]*..][0..r], y: in z[k..w] { y* = x[i*]* }
+                    q: usize = 0;
+                    while q < done {
+                        high := math.min(done - q, 4);
+                        less_dots(on, high, front*.sides + q * r, r, z + k, r, z + q);
+                        q += high;
+                    }
+                }
+                for i: in 1..k by -1 {
+                    y := z[i]*;
+                    for to: in z[0..math.min(i, done)], l: in (front*.rows + i * w)[0..math.min(i, done)] { to* -= y * l* }
+                }
+                for i: in 0..done { x[front*.row_names[i]*]* = z[i]* }
+            }
+            if turns*.items.len > 0 {
+                for g: in usize.from(tree*.first[turn*.from]*)..usize.from(tree*.first[turn*.to]*) {
+                    for at: in turns*.starts[g]*..turns*.starts[g + 1]* { b[turns*.columns[at]*]* -= turns*.items[at]* * x[g]* }
+                }
+            }
+        }
+    };
+
+    // to[i] -= row i · x, for up to four rows of `n` items.
+    less_dots := proc.inline(on: cpu.On(L), high: usize, rows: [*]T, step: usize, x: [*]T, n: usize, to: [*mut]T) {
+        sums: [4]T = undefined;
+        if high == 4 {
+            sums = small.dots(on, 4, rows, step, x, n);
+        } else if high == 3 {
+            sums = small.dots(on, 3, rows, step, x, n);
+        } else if high == 2 {
+            sums = small.dots(on, 2, rows, step, x, n);
+        } else {
+            sums = small.dots(on, 1, rows, step, x, n);
+        }
+        for i: in 0..high { to[i]* -= sums[i] }
+    };
+}

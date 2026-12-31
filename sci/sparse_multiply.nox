@@ -1,0 +1,437 @@
+// Products of sparse matrices: with vectors, with matrices, and with each other.
+
+export { }
+
+std := import("std.nox");
+array := import("array.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+Guarded := import("guarded.nox").Guarded;
+multiply := import("multiply.nox");
+sparse := import("sparse.nox");
+going := import("walk.nox");
+cpu := std.cpu;
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Error := errors.Error;
+Options := multiply.Options;
+Result := std.Result;
+SHARED := multiply.SHARED;
+Sparse := sparse.Sparse;
+Vec := builtin.Vec;
+freed := sparse.freed;
+room := sparse.room;
+
+with T: type, M: usize {
+    require(M == 1 or M == 2, "a sparse matrix is multiplied by a vector or a matrix");
+
+    // The matrix product self · other, for a vector or a matrix `other`.
+    // `.shape_mismatch` when `other` doesn't have as many items along its first axis as
+    // `self` has columns.
+    Sparse(T).mul := proc(self: Self, a: Allocator, other: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        shape := other.shape;
+        shape[0] = self.shape[0];
+        if self.shape[1] != other.shape[0] {
+            return .shape_mismatch;
+        }
+        out := try Array(T, M).new(a, shape);
+        @undo defer out mut&.drop(a);
+        try self.mul_into(out, other, options);
+        break @undo;
+        return out;
+    };
+
+    // `mul` into an array that exists, of the result's shape and apart from `other`.
+    Sparse(T).mul_into := proc(self: Self, out: Array(T, M), other: Array(T, M), options: Options = .{ }) -> Result(Error) {
+        shape := other.shape;
+        shape[0] = self.shape[0];
+        if self.shape[1] != other.shape[0] or out.shape != shape {
+            return .shape_mismatch;
+        }
+        if going.repeats(out) or going.overlaps(out, other) {
+            return .overlap;
+        }
+        work := Work(T, M){ .m = self, .out = out, .v = other };
+        size := self.items.len * (1 if M == 1 else math.max(shape[M - 1], 1));
+        if options.pool? => pool: and size >= SHARED / 4 {
+            // (reading the items is most of the work: parts of as many of them)
+            work.parts = 4 * (pool*&.thread_count() + 1);
+            try pool.each(work.parts, 1, proc(from: usize, to: usize, w: Work(T, M)) {
+                add_rows(w, w.m.row_of_part(from, w.parts), w.m.row_of_part(to, w.parts));
+            }, work);
+        } else {
+            add_rows(work, 0, self.shape[0]);
+        }
+        return .ok;
+    };
+
+    // out[from..to] = (m · v)[from..to]
+    add_rows := proc(w: Work(T, M), from: usize, to: usize) {
+        (m:, out:, v:) = (w.m, w.out, w.v);
+        if M == 1 {
+            if v.strides[0] == 1 {
+                for i: in from..to { out.item([i])* = dot(m, i, v.data) }
+            } else {
+                for i: in from..to {
+                    sum: T = 0.0;
+                    row := m.row(i);
+                    for j: in row.columns, x: in row.items { sum += x* * v.at([j*]) }
+                    out.item([i])* = sum;
+                }
+            }
+        } else {
+            n := v.shape[M - 1];
+            if out.strides[M - 1] == 1 and v.strides[M - 1] == 1 {
+                switch cpu.best() {
+                    .common => on: do { fill_rows(on, m, out, v, from, to) }
+                    .avx2 => on: do { fill_rows(on, m, out, v, from, to) }
+                    .avx512 => on: do { fill_rows(on, m, out, v, from, to) }
+                }
+                return;
+            }
+            for i: in from..to {
+                row := m.row(i);
+                for c: in 0..n {
+                    sum: T = 0.0;
+                    for j: in row.columns, x: in row.items { sum += x* * v.at([j*, c]) }
+                    out.item([i, c])* = sum;
+                }
+            }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    // out[from..to] = (m · v)[from..to], where the items of each row of both lie side by side:
+    // a few registers of columns at a time, which stay in registers until the row is done.
+    // (Without rounding only once where a processor can: that isn't what takes the time, and
+    // so all processors give the same.)
+    fill_rows := proc(_on: cpu.On(L), m: Sparse(T), out: array.Matrix(T), v: array.Matrix(T), from: usize, to: usize) {
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        zero := V.splat(0.0);
+        n := v.shape[1];
+        step := v.strides[0];
+        for i: in from..to {
+            row := m.row(i);
+            y := out.data + isize.from(i) * out.strides[0];
+            c: usize = 0;
+            while c + 4 * W <= n {
+                (s0:, s1:, s2:, s3:) = (zero, zero, zero, zero);
+                for j: in row.columns, x: in row.items {
+                    (k:, z:) = (V.splat(x*), v.data + isize.from(j*) * step + c);
+                    s0 += k * V.from(z[0..W]);
+                    s1 += k * V.from(z[W..2 * W]);
+                    s2 += k * V.from(z[2 * W..3 * W]);
+                    s3 += k * V.from(z[3 * W..4 * W]);
+                }
+                s0.store(y[c..c + W]);
+                s1.store(y[c + W..c + 2 * W]);
+                s2.store(y[c + 2 * W..c + 3 * W]);
+                s3.store(y[c + 3 * W..c + 4 * W]);
+                c += 4 * W;
+            }
+            while c + W <= n {
+                s0 := zero;
+                for j: in row.columns, x: in row.items { s0 += V.splat(x*) * V.from((v.data + isize.from(j*) * step + c)[0..W]) }
+                s0.store(y[c..c + W]);
+                c += W;
+            }
+            while c < n {
+                s0: T = 0.0;
+                for j: in row.columns, x: in row.items { s0 += x* * (v.data + isize.from(j*) * step + c)[0]* }
+                y[c]* = s0;
+                c += 1;
+            }
+        }
+    };
+}
+
+Work := proc(T: type, M: usize) -> type {
+    return struct { m: Sparse(T), out: Array(T, M), v: Array(T, M), parts: usize = 1 };
+};
+
+with T: type {
+    // Row i of m, times `v`, summed up in two sums: twice as fast as one on rows of any
+    // length, while more of them are slower on rows of five.
+    dot := proc.inline(m: Sparse(T), i: usize, v: [*mut]T) -> T {
+        (from:, to:) = (m.starts[i]*, m.starts[i + 1]*);
+        (columns:, items:) = (m.columns.ptr, m.items.ptr);
+        (one: T, two: T) = (0.0, 0.0);
+        at := from;
+        while at + 2 <= to {
+            one += items[at]* * v[usize.from(columns[at]*)]*;
+            two += items[at + 1]* * v[usize.from(columns[at + 1]*)]*;
+            at += 2;
+        }
+        if at < to { one += items[at]* * v[usize.from(columns[at]*)]* }
+        return one + two;
+    };
+
+    // The first row of part `part` of `parts` that have about as many items each.
+    Sparse(T).row_of_part := proc(self: Self, part: usize, parts: usize) -> usize {
+        n := self.shape[0];
+        if part == parts {
+            return n;
+        }
+        // the first row that starts at `wanted` or later
+        wanted := self.items.len / parts * part + self.items.len % parts * part / parts;
+        (low: usize, high:) = (0, n);
+        while low < high {
+            middle := low + (high - low) / 2;
+            if self.starts[middle]* < wanted { low = middle + 1 } else { high = middle }
+        }
+        return low if part > 0 else 0;
+    };
+
+    // The matrix product self · other of two sparse matrices, which holds an item wherever
+    // one can come out other than 0. `.shape_mismatch` when `self` doesn't have as many
+    // columns as `other` has rows.
+    Sparse(T).mul_sparse := proc(self: Self, a: Allocator, other: Self, options: Options = .{ }) -> Result(Error, Self) {
+        if self.shape[1] != other.shape[0] {
+            return .shape_mismatch;
+        }
+        (rows:, columns:) = (self.shape[0], other.shape[1]);
+        // how many multiplications come before each row
+        before := try room(a, usize, rows + 1);
+        defer freed(a, before);
+        before[0]* = 0;
+        for i: in 0..rows {
+            count: usize = 0;
+            for k: in self.row(i).columns { count += other.starts[usize.from(k*) + 1]* - other.starts[k*]* }
+            before[i + 1]* = before[i]* + count;
+        }
+        parts: usize = 1;
+        if options.pool? => pool: and before[rows]* >= SHARED / 4 { parts = math.min(pool*&.thread_count() + 1, 64) }
+        words := Marks.room(columns);
+        marks := try room(a, u64, parts * words);
+        defer freed(a, marks);
+        for w: in marks { w* = 0 }
+        sums := try room(a, T, parts * columns);
+        defer freed(a, sums);
+        for x: in sums { x* = 0.0 }
+        bits := try Bits.of(a, other.starts, other.columns);
+        defer bits mut&.drop(a);
+
+        out: Sparse(T) = .{ .shape = [rows, columns], .starts = []mut&, .columns = []mut&, .items = []mut& };
+        out.starts = try room(a, usize, rows + 1);
+        @undo_starts defer freed(a, out.starts);
+        // the columns of each part's rows, until it is known where they go
+        found := try room(a, std.List(u32), parts);
+        for f: in found { f* = .{ } }
+        defer {
+            for f: in found { f* mut&.drop(a) }
+            freed(a, found);
+        }
+        product: Product(T) = .{ .x = self, .y = other, .bits = bits, .out = out, .before = before, .marks = marks, .sums = sums, .found = found };
+        guarded := Guarded.new(a);
+        defer guarded mut&.drop();
+        product.a = guarded mut&.allocator() if parts > 1 else a;
+        failed: std.atomic.Value(u32) = .{ .raw = 0 };
+        product.failed = failed mut&;
+        try product.on_threads(options, proc(p: Product(T), part: usize, marks: Marks, sums: *mut []T) { p.find(part, marks) });
+        if failed&.load(.relaxed) != 0 {
+            return .out_of_memory;
+        }
+        out.starts[0]* = 0;
+        for i: in 0..rows { out.starts[i + 1]* += out.starts[i]* }
+        product.out.columns = try room(a, u32, out.starts[rows]*);
+        @undo_columns defer freed(a, product.out.columns);
+        product.out.items = try room(a, T, out.starts[rows]*);
+        @undo_items defer freed(a, product.out.items);
+        try product.on_threads(options, proc(p: Product(T), part: usize, marks: Marks, sums: *mut []T) { p.fill(part, sums) });
+        break @undo_starts;
+        break @undo_columns;
+        break @undo_items;
+        return product.out;
+    };
+}
+
+// A product of two sparse matrices while it is made: first the columns of the items in each
+// row, then the items. Each part of the rows has its own marks and sums.
+Product := proc(T: type) -> type {
+    return struct {
+        x: Sparse(T),
+        y: Sparse(T),
+        bits: Bits,
+        out: Sparse(T),
+        before: *[]usize,
+        marks: *mut []u64,
+        sums: *mut []T,
+        found: *mut []std.List(u32),
+        a: Allocator = undefined,
+        failed: *mut std.atomic.Value(u32) = undefined,
+    };
+};
+
+with T: type {
+    Product(T).on_threads := proc(self: Self, options: Options, f: proc(p: Product(T), part: usize, marks: Marks, sums: *mut []T)) -> Result(Error) {
+        one := proc(from: usize, to: usize, p: Product(T)) {
+            for part: in from..to {
+                n := p.y.shape[1];
+                words := Marks.room(n);
+                marks := Marks.over(p.marks[part * words..(part + 1) * words], n);
+                f(p, part, marks, p.sums[part * n..(part + 1) * n]);
+            }
+        };
+        if self.found.len == 1 {
+            one(0, 1, self);
+            return .ok;
+        }
+        if options.pool? => pool: { try pool.each(self.found.len, 1, one, self) }
+        return .ok;
+    };
+
+    // Where a part begins, so that all have about as many multiplications.
+    Product(T).first_row := proc(self: Self, part: usize) -> usize {
+        rows := self.x.shape[0];
+        if part == self.found.len {
+            return rows;
+        }
+        wanted := self.before[rows]* / self.found.len * part;
+        (low: usize, high:) = (0, rows);
+        while low < high {
+            middle := low + (high - low) / 2;
+            if self.before[middle]* < wanted { low = middle + 1 } else { high = middle }
+        }
+        return low if part > 0 else 0;
+    };
+
+    // Finds the columns in which the rows of a part have items.
+    Product(T).find := proc(self: Self, part: usize, marks: Marks) {
+        out: std.List(u32) = .{ };
+        defer { self.found[part]* = out }
+        for i: in self.first_row(part)..self.first_row(part + 1) {
+            for k: in self.x.row(i).columns {
+                (from:, to:) = (self.bits.starts[k*]*, self.bits.starts[usize.from(k*) + 1]*);
+                for w: in self.bits.words[from..to], some: in self.bits.bits[from..to] { marks.add(w*, some*) }
+            }
+            most := math.min(self.before[i + 1]* - self.before[i]*, self.y.shape[1]);
+            switch out mut&.reserve(self.a, most) {
+                .ok do { }
+                .err do {
+                    self.failed.store(1, .relaxed);
+                    return;
+                }
+            }
+            count := marks.take(out.elems.ptr + out.elems.len);
+            out.elems = out.elems.ptr[0..out.elems.len + count];
+            self.out.starts[i + 1]* = count;
+        }
+    };
+
+    Product(T).fill := proc(self: Self, part: usize, sums: *mut []T) {
+        (first:, last:) = (self.first_row(part), self.first_row(part + 1));
+        if first == last { return }
+        std.mem.copy(self.out.columns[self.out.starts[first]*..self.out.starts[last]*], self.found[part]*.elems);
+        for i: in first..last {
+            row := self.x.row(i);
+            for k: in row.columns, x: in row.items {
+                other := self.y.row(k*);
+                for j: in other.columns, y: in other.items { sums[j*]* += x* * y* }
+            }
+            (start:, end:) = (self.out.starts[i]*, self.out.starts[i + 1]*);
+            for j: in self.out.columns[start..end], y: in self.out.items[start..end] {
+                y* = sums[j*]*;
+                sums[j*]* = 0.0;
+            }
+        }
+    };
+}
+
+// The columns of each row of a matrix as bits: which words of 64 columns have any, and which
+// ones. Rows whose items lie side by side, as those of most matrices do, take far fewer words
+// than items.
+Bits := struct { starts: *mut []usize = []mut&, words: *mut []u32 = []mut&, bits: *mut []u64 = []mut& };
+
+Bits.of := proc(a: Allocator, starts: *[]usize, columns: *[]u32) -> Result(Error, Self) {
+    out: Self = .{ };
+    @undo defer out mut&.drop(a);
+    out.starts = try room(a, usize, starts.len);
+    count: usize = 0;
+    for i: in 0..starts.len - 1 {
+        out.starts[i]* = count;
+        last: u32 = u32.max;
+        for j: in columns[starts[i]*..starts[i + 1]*] {
+            count += 1 if j* >> 6 != last else 0;
+            last = j* >> 6;
+        }
+    }
+    out.starts[starts.len - 1]* = count;
+    out.words = try room(a, u32, count);
+    out.bits = try room(a, u64, count);
+    for i: in 0..starts.len - 1 {
+        to := out.starts[i]*;
+        last: u32 = u32.max;
+        for j: in columns[starts[i]*..starts[i + 1]*] {
+            bit := u64.from(1) << u6.truncate(j*);
+            if j* >> 6 != last {
+                last = j* >> 6;
+                out.words[to]* = last;
+                out.bits[to]* = bit;
+                to += 1;
+            } else {
+                out.bits[to - 1]* |= bit;
+            }
+        }
+    }
+    break @undo;
+    return out;
+};
+
+Bits.drop := proc(this: *mut Self, a: Allocator) {
+    freed(a, this*.starts);
+    freed(a, this*.words);
+    freed(a, this*.bits);
+    this* = .{ };
+};
+
+// A set of columns that gives them back in order: a bit for each one, a bit for each word of
+// those that isn't 0, and once more, so that the few words that have any are found at once.
+Marks := struct {
+    bits: *mut []u64,
+    words: *mut []u64,
+    groups: *mut []u64,
+};
+
+Marks.room := proc(n: usize) -> usize { return n / 64 + 1 + n / 4096 + 1 + n / 262144 + 1 };
+
+Marks.over := proc(memory: *mut []u64, n: usize) -> Self {
+    (one:, two:) = (n / 64 + 1, n / 4096 + 1);
+    return .{ .bits = memory[..one], .words = memory[one..one + two], .groups = memory[one + two..] };
+};
+
+// Adds the columns of word `at` whose bits are set.
+Marks.add := proc.inline(self: Self, at: u32, some: u64) {
+    old := self.bits[at]*;
+    self.bits[at]* = old | some;
+    if old == 0 {
+        self.words[at >> 6]* |= u64.from(1) << u6.truncate(at);
+        self.groups[at >> 12]* |= u64.from(1) << u6.truncate(at >> 6);
+    }
+};
+
+// Empties the set into `out`, where there is room for all. How many there were.
+Marks.take := proc(self: Self, out: [*mut]u32) -> usize {
+    count: usize = 0;
+    for group: in self.groups, g: in 0.. {
+        while group* != 0 {
+            w := g << 6 | usize.from(math.ctz(group*));
+            group* &= group* - 1;
+            while self.words[w]* != 0 {
+                b := w << 6 | usize.from(math.ctz(self.words[w]*));
+                self.words[w]* &= self.words[w]* - 1;
+                left := self.bits[b]*;
+                while left != 0 {
+                    out[count]* = u32.from(b << 6 | usize.from(math.ctz(left)));
+                    count += 1;
+                    left &= left - 1;
+                }
+                self.bits[b]* = 0;
+            }
+        }
+    }
+    return count;
+};

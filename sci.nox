@@ -8,6 +8,7 @@ export {
     Cholesky,
     Convolution,
     Eigen,
+    Entry,
     Error,
     Fit,
     FitOptions,
@@ -25,6 +26,8 @@ export {
     Qr,
     Solution,
     Span,
+    Sparse,
+    SparseFactors,
     Svd,
     SymmetricEigen,
     Vector,
@@ -75,6 +78,9 @@ Solution := import("sci/squares.nox").Solution;
 solve_equations := import("sci/squares.nox").solve_equations;
 minimize_squares := import("sci/squares.nox").minimize_squares;
 minimize_with_slopes := import("sci/minimize.nox").minimize_with_slopes;
+Entry := import("sci/sparse.nox").Entry;
+Sparse := import("sci/sparse.nox").Sparse;
+SparseFactors := import("sci/sparse_solve.nox").SparseFactors;
 npy := import("sci/npy.nox");
 Fourier := import("sci/fourier_one.nox").Fourier;
 
@@ -91,4 +97,5 @@ import("sci/quantiles.nox");
 import("sci/running.nox");
 import("sci/spread.nox");
 import("sci/sums.nox");
+import("sci/sparse_multiply.nox");
 import("sci/text.nox");

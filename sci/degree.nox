@@ -1,0 +1,436 @@
+// The order in which to solve for the unknowns of a system so that few zeros of its matrix
+// become numbers: the one with the fewest neighbours first. (Used inside sci only.)
+//
+// Solving for an unknown makes all its neighbours neighbours of each other. Writing that down
+// would take more and more memory, so an unknown that is done stays as a *clique*, which
+// stands for all pairs of its neighbours, and takes in the cliques it was part of. How many
+// neighbours are left is not counted, but bounded from above, at a cost of one step for each
+// clique (Amestoy, Davis and Duff, "An approximate minimum degree ordering algorithm", 1996).
+// Unknowns with the same neighbours are found and go on as one.
+
+export { least_degree }
+
+std := import("std.nox");
+errors := import("errors.nox");
+sparse := import("sparse.nox");
+pattern := import("pattern.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+Pattern := pattern.Pattern;
+NONE := pattern.NONE;
+freed := sparse.freed;
+room := sparse.room;
+
+// What is known of the unknowns that are left, and of the cliques.
+Graph := struct {
+    n: usize,
+    // The list of node i is `list[at[i]..][..count[i]]`: of a clique, its unknowns; of an
+    // unknown, first the `cliques[i]` cliques it is in, then its other neighbours.
+    list: *mut []u32,
+    free: usize = 0,
+    at: *mut []usize,
+    count: *mut []u32,
+    cliques: *mut []u32,
+    // how many unknowns it stands for: 0 for one that goes with another
+    weight: *mut []u32,
+    // at most so many unknowns are neighbours; of a clique, exactly so many are in it
+    degree: *mut []u32,
+    // what was seen when: see `stamp`. 0 for a clique that was taken in by another
+    mark: *mut []u32,
+    stamp: u32 = 2,
+    // the unknown, or the clique, that it goes with
+    with_: *mut []u32,
+    // the unknowns of each degree, as lists linked both ways
+    first: *mut []u32,
+    next: *mut []u32,
+    last: *mut []u32,
+    // which stage each unknown is of (empty: there is only one), and the one that is on
+    stages: *[]u32,
+    stage: u32 = 0,
+    // unknowns whose lists have the same sum, linked by `next`
+    bucket: *mut []u32,
+    room: *mut []u32,
+};
+
+// More neighbours than this times the root of n: such an unknown is solved for at the end, as
+// nearly all are its neighbours by then anyway.
+DENSE := 10.0;
+
+// The unknowns in the order to solve for them. With `stages`, those of stage 0 come first,
+// then those of stage 1..., but for ones that make no difference.
+least_degree := proc(a: Allocator, p: *Pattern, stages: *[]u32) -> Result(Error, *mut []u32) {
+    n := p*.starts.len - 1;
+    order := try room(a, u32, n);
+    @undo defer freed(a, order);
+    if n == 0 {
+        break @undo;
+        return order;
+    }
+    small := try room(a, u32, 10 * n + 1);
+    defer freed(a, small);
+    at := try room(a, usize, n);
+    defer freed(a, at);
+    list := try room(a, u32, p*.others.len + p*.others.len / 5 + n);
+    g: Graph = .{
+        .n = n,
+        .list = list,
+        .free = p*.others.len,
+        .at = at,
+        .count = small[..n],
+        .cliques = small[n..2 * n],
+        .weight = small[2 * n..3 * n],
+        .degree = small[3 * n..4 * n],
+        .mark = small[4 * n..5 * n],
+        .with_ = small[5 * n..6 * n],
+        .first = small[6 * n..7 * n + 1],
+        .next = small[7 * n + 1..8 * n + 1],
+        .last = small[8 * n + 1..9 * n + 1],
+        .bucket = small[9 * n + 1..10 * n + 1],
+        .stages = stages,
+        .room = list,
+    };
+    defer freed(a, g.room);
+    std.mem.copy(g.list[..p*.others.len], p*.others);
+    for x: in g.first { x* = NONE }
+    for x: in g.bucket { x* = NONE }
+    // the pivots, one after the other, and the dense ones after them
+    pivots := order;
+    many: usize = 0;
+    done: usize = 0;
+    most := math.max(16, usize.from(DENSE * math.sqrt(f64.from(n))));
+    dense: u32 = NONE;
+    for i: in 0..n {
+        d := p*.starts[i + 1]* - p*.starts[i]*;
+        g.at[i]* = p*.starts[i]*;
+        g.count[i]* = u32.from(d);
+        g.cliques[i]* = 0;
+        g.weight[i]* = 1;
+        g.degree[i]* = u32.from(d);
+        g.mark[i]* = 1;
+        g.with_[i]* = NONE;
+        if d == 0 {
+            g.weight[i]* = 0;
+            pivots[many]* = u32.from(i);
+            many += 1;
+            done += 1;
+        } else if d > most {
+            // they all go with the first of them
+            g.weight[i]* = 0;
+            g.with_[i]* = dense;
+            if dense == NONE { dense = u32.from(i) }
+            done += 1;
+        } else {
+            g mut&.link(i);
+        }
+    }
+    least: usize = 0;
+    while done < n {
+        while least <= n and g.first[least]* == NONE { least += 1 }
+        if least > n {
+            // (those that wait for this stage weren't in the lists)
+            g.stage += 1;
+            for s: in stages, i: in 0.. {
+                if s* == g.stage and g.weight[i]* > 0 { g mut&.link(i) }
+            }
+            least = 0;
+            continue;
+        }
+        k := usize.from(g.first[least]*);
+        g mut&.unlink(k);
+        pivots[many]* = u32.from(k);
+        many += 1;
+        try g mut&.make_clique(a, k, least);
+        done += g.weight[k]*;
+        g mut&.count_outside(k);
+        done += g mut&.prune(k);
+        g mut&.join_twins(k);
+        least = math.min(least, g mut&.settle(k, n - done));
+    }
+    if dense != NONE {
+        pivots[many]* = dense;
+        many += 1;
+    }
+
+    // each unknown right after the pivot it goes with: `next` counts them, `last` says which
+    // pivot
+    for x: in g.next { x* = 0 }
+    for k: in pivots[..many], i: in 0.. { g.last[k*]* = u32.from(i) }
+    for i: in 0..n {
+        root := i;
+        while g.with_[root]* != NONE { root = usize.from(g.with_[root]*) }
+        // (the next one finds it at once)
+        node := i;
+        while g.with_[node]* != NONE {
+            up := usize.from(g.with_[node]*);
+            g.with_[node]* = u32.from(root);
+            node = up;
+        }
+        g.next[g.last[root]*]* += 1;
+    }
+    sum: u32 = 0;
+    for x: in g.next[..many] {
+        here := x*;
+        x* = sum;
+        sum += here;
+    }
+    ranks := g.count;
+    for i: in 0..n {
+        root := i if g.with_[i]* == NONE else usize.from(g.with_[i]*);
+        slot := g.next[g.last[root]*];
+        ranks[slot*]* = u32.from(i);
+        slot* += 1;
+    }
+    std.mem.copy(order, ranks);
+    break @undo;
+    return order;
+};
+
+Graph.is_later := proc.inline(self: Self, i: usize) -> bool { return self.stages.len > 0 and self.stages[i]* > self.stage };
+
+Graph.link := proc.inline(this: *mut Self, i: usize) {
+    if this*.is_later(i) {
+        return;
+    }
+    d := this*.degree[i]*;
+    head := this*.first[d]*;
+    this*.next[i]* = head;
+    this*.last[i]* = NONE;
+    if head != NONE { this*.last[head]* = u32.from(i) }
+    this*.first[d]* = u32.from(i);
+};
+
+Graph.unlink := proc.inline(this: *mut Self, i: usize) {
+    if this*.is_later(i) {
+        return;
+    }
+    (next:, last:) = (this*.next[i]*, this*.last[i]*);
+    if next != NONE { this*.last[next]* = last }
+    if last != NONE {
+        this*.next[last]* = next;
+    } else {
+        this*.first[this*.degree[i]*]* = next;
+    }
+};
+
+// Solves for unknown k: it becomes the clique of its neighbours, `most` of them at most.
+Graph.make_clique := proc(this: *mut Self, a: Allocator, k: usize, most: usize) -> Result(Error) {
+    if this*.cliques[k]* > 0 and this*.free + most > this*.list.len {
+        try this.make_room(a, most);
+    }
+    this.tick(1);
+    g := this*;
+    now := g.stamp;
+    g.mark[k]* = now;
+    size: u32 = 0;
+    cliques := usize.from(g.cliques[k]*);
+    mine := g.list[g.at[k]*..][0..g.count[k]*];
+    // (without cliques, the list stays where it is)
+    from := g.at[k]* if cliques == 0 else g.free;
+    to := from;
+    for i: in 0..cliques + 1 {
+        some := g.list[g.at[mine[i]*]*..][0..g.count[mine[i]*]*] if i < cliques else mine[cliques..];
+        for j: in some {
+            w := g.weight[j*]*;
+            if w == 0 or g.mark[j*]* == now {
+                continue;
+            }
+            g.mark[j*]* = now;
+            size += w;
+            this.unlink(j*);
+            g.list[to]* = j*;
+            to += 1;
+        }
+        if i < cliques { g.mark[mine[i]*]* = 0 }
+    }
+    if cliques > 0 { this*.free = to }
+    g.at[k]* = from;
+    g.count[k]* = u32.from(to - from);
+    g.degree[k]* = size;
+    return .ok;
+};
+
+// Makes room for `most` more at the end of the list, without what is no longer needed.
+Graph.make_room := proc(this: *mut Self, a: Allocator, most: usize) -> Result(Error) {
+    total: usize = 0;
+    for i: in 0..this*.n {
+        if this*.is_there(i) { total += this*.count[i]* }
+    }
+    list := try room(a, u32, total + total / 5 + most + this*.n);
+    to: usize = 0;
+    for i: in 0..this*.n {
+        if !this*.is_there(i) { continue }
+        n := usize.from(this*.count[i]*);
+        std.mem.copy(list[to..to + n], this*.list[this*.at[i]*..][0..n]);
+        this*.at[i]* = to;
+        to += n;
+    }
+    freed(a, this*.room);
+    this*.list = list;
+    this*.room = list;
+    this*.free = to;
+    return .ok;
+};
+
+// Whether node i is an unknown still to solve for, or a clique that wasn't taken in.
+Graph.is_there := proc.inline(self: Self, i: usize) -> bool { return self.with_[i]* == NONE and self.mark[i]* != 0 };
+
+// Later than all marks so far, which are at most `past` beyond the last stamp.
+Graph.tick := proc.inline(this: *mut Self, past: u32) {
+    if this*.stamp > u32.max - past - this*.stamp / 2 {
+        for m: in this*.mark { m* = 1 if m* != 0 else 0 }
+        this*.stamp = 2;
+        return;
+    }
+    this*.stamp += past;
+};
+
+// Marks each clique that has unknowns in common with the new one, k, with the stamp plus how
+// many it has besides.
+Graph.count_outside := proc(this: *mut Self, k: usize) {
+    g := this*;
+    now := g.stamp;
+    for i: in g.list[g.at[k]*..][0..g.count[k]*] {
+        w := g.weight[i*]*;
+        for c: in g.list[g.at[i*]*..][0..g.cliques[i*]*] {
+            m := g.mark[c*];
+            if m* >= now {
+                m* -= w;
+            } else if m* != 0 {
+                m* = now + g.degree[c*]* - w;
+            }
+        }
+    }
+};
+
+// Takes what clique k stands for out of the lists of its unknowns, and puts it in them.
+// Those that have no other neighbours are solved for along with it: the answer is how many.
+Graph.prune := proc(this: *mut Self, k: usize) -> usize {
+    g := this*;
+    now := g.stamp;
+    along: u32 = 0;
+    for i: in g.list[g.at[k]*..][0..g.count[k]*] {
+        from := g.at[i*]*;
+        to := from;
+        cliques := usize.from(g.cliques[i*]*);
+        d: u32 = 0;
+        sum: usize = 0;
+        for c: in g.list[from..][0..cliques] {
+            m := g.mark[c*]*;
+            if m == 0 {
+                continue;
+            }
+            if m == now {
+                // all its unknowns are in k too
+                g.mark[c*]* = 0;
+                continue;
+            }
+            d += m - now;
+            sum += c*;
+            g.list[to]* = c*;
+            to += 1;
+        }
+        middle := to;
+        for j: in g.list[from + cliques..from + g.count[i*]*] {
+            w := g.weight[j*]*;
+            if w == 0 or g.mark[j*]* == now {
+                continue;
+            }
+            d += w;
+            sum += j*;
+            g.list[to]* = j*;
+            to += 1;
+        }
+        if d == 0 {
+            along += g.weight[i*]*;
+            g.weight[i*]* = 0;
+            g.with_[i*]* = u32.from(k);
+            continue;
+        }
+        g.degree[i*]* = math.min(g.degree[i*]*, d);
+        // (k itself, or a clique that it took in, left a place)
+        g.list[to]* = g.list[middle]*;
+        g.list[middle]* = g.list[from]*;
+        g.list[from]* = u32.from(k);
+        g.cliques[i*]* = u32.from(middle - from + 1);
+        g.count[i*]* = u32.from(to - from + 1);
+        slot := sum % g.n;
+        g.next[i*]* = g.bucket[slot]*;
+        g.bucket[slot]* = i*;
+        g.last[i*]* = u32.from(slot);
+    }
+    g.degree[k]* -= along;
+    return along;
+};
+
+// Of the unknowns of clique k, those whose lists are the same go on as one.
+Graph.join_twins := proc(this: *mut Self, k: usize) {
+    // (the marks of `count_outside` go up to the size of the largest clique beyond the stamp)
+    this.tick(u32.from(this*.n) + 1);
+    g := this*;
+    for start: in g.list[g.at[k]*..][0..g.count[k]*] {
+        if g.weight[start*]* == 0 {
+            continue;
+        }
+        slot := g.last[start*]*;
+        one := g.bucket[slot]*;
+        g.bucket[slot]* = NONE;
+        while one != NONE and g.next[one]* != NONE {
+            this.tick(1);
+            now := this*.stamp;
+            (count:, cliques:) = (g.count[one]*, g.cliques[one]*);
+            for x: in g.list[g.at[one]*..][1..count] { g.mark[x*]* = now }
+            before := one;
+            two := g.next[one]*;
+            while two != NONE {
+                same := g.count[two]* == count and g.cliques[two]* == cliques;
+                if same {
+                    for x: in g.list[g.at[two]*..][1..count] {
+                        if g.mark[x*]* != now {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                after := g.next[two]*;
+                if same {
+                    g.with_[two]* = one;
+                    g.weight[one]* += g.weight[two]*;
+                    g.weight[two]* = 0;
+                    g.next[before]* = after;
+                } else {
+                    before = two;
+                }
+                two = after;
+            }
+            one = g.next[one]*;
+        }
+    }
+};
+
+// Puts the unknowns of clique k that are left back among the others, `left` in all. The
+// answer is the fewest neighbours that one of them has.
+Graph.settle := proc(this: *mut Self, k: usize, left: usize) -> usize {
+    g := this*;
+    from := g.at[k]*;
+    to := from;
+    least := g.n;
+    for i: in g.list[from..][0..g.count[k]*] {
+        w := g.weight[i*]*;
+        if w == 0 {
+            continue;
+        }
+        d := math.min(usize.from(g.degree[i*]*) + g.degree[k]* - w, left - w);
+        g.degree[i*]* = u32.from(d);
+        this.link(i*);
+        least = math.min(least, d);
+        g.list[to]* = i*;
+        to += 1;
+    }
+    if g.free == from + g.count[k]* { this*.free = to }
+    g.count[k]* = u32.from(to - from);
+    g.weight[k]* = 0;
+    g.mark[k]* = 1 if to > from else 0;
+    return least;
+};
