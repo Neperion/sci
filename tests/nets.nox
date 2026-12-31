@@ -1,5 +1,5 @@
 // Sparse matrices to try things on: random ones of several kinds, and grids of points.
-export { KINDS, circuit, grid, plant, solid, some }
+export { KINDS, body, circuit, grid, ground, plant, solid, some }
 
 std := import("std.nox");
 sci := import("../sci.nox");
@@ -82,9 +82,47 @@ grid := proc(T: compl type, a: Allocator, n: usize, axes: usize, wind: T) -> Res
     return out;
 };
 
-// A block of n x n x n elastic cubes, held at one side: what a push at each corner of a cube
-// moves the others by, in three directions.
+// The same grid in space, in ground of layers and lumps through which it flows a thousand times as
+// fast, or as slowly. What flows between two points is limited by the slower one.
+ground := proc(T: compl type, a: Allocator, n: usize) -> Result(Error, Sparse(T)) {
+    list: std.List(Entry(T)) = .{ };
+    defer list mut&.drop(a);
+    ease := proc(p: [3]usize) -> f64 {
+        if p[2] * 7 / n % 3 == 1 { return 1e-3 }
+        return 1e3 if p[0] * 5 / n % 2 == 1 and p[1] * 4 / n % 2 == 1 else 1.0;
+    };
+    for i: in 0..n * n * n {
+        p: [3]usize = [i % n, i / n % n, i / n / n];
+        for axis: in 0..usize.from(3) {
+            step := [1, n, n * n][axis];
+            for up: in [false, true] {
+                if up and p[axis] + 1 == n { continue }
+                // (nothing flows through the sides, but the lowest one)
+                if !up and p[axis] == 0 {
+                    if axis == 2 { try list mut&.append(a, .{ .row = i, .column = i, .item = T.from(2.0 * ease(p)) }) }
+                    continue;
+                }
+                q := p;
+                q[axis] = p[axis] + 1 if up else p[axis] - 1;
+                (one:, other:) = (ease(p), ease(q));
+                flow := T.from(2.0 * one * other / (one + other));
+                try list mut&.append(a, .{ .row = i, .column = i, .item = flow });
+                try list mut&.append(a, .{ .row = i, .column = i + step if up else i - step, .item = -flow });
+            }
+        }
+    }
+    return Sparse(T).from_entries(a, [n * n * n, n * n * n], list.elems);
+};
+
+// A block of n x n x n elastic cubes, held at one side.
 solid := proc(T: compl type, a: Allocator, n: usize) -> Result(Error, Sparse(T)) {
+    return body(T, a, [n, n, n], proc(x:, _:, _:) -> { return x == 0 });
+};
+
+// A block of elastic cubes, held at some corners of them: what a push at each other corner
+// moves the others by, in three directions.
+body := proc(T: compl type, a: Allocator, shape: [3]usize, hold: proc(x: usize, y: usize, z: usize) -> bool) -> Result(Error, Sparse(T)) {
+    (n:, ny:, nz:) = (shape[0], shape[1], shape[2]);
     // steel's share of shape change and of volume change, for a stiffness of 1
     (shape:, volume:) = (0.385, 0.577);
     near := 1.0 / math.sqrt(3.0);
@@ -114,14 +152,21 @@ solid := proc(T: compl type, a: Allocator, n: usize) -> Result(Error, Sparse(T))
     }
     list: std.List(Entry(T)) = .{ };
     defer list mut&.drop(a);
-    try list mut&.reserve(a, 576 * n * n * n);
-    points := n + 1;
-    // (the points of the side that is held aren't among the unknowns)
+    try list mut&.reserve(a, 576 * n * ny * nz);
+    names := try a.alloc(u32, (n + 1) * (ny + 1) * (nz + 1));
+    defer a.free(names);
+    count: u32 = 0;
+    for k: in 0..names.len {
+        is_held := hold(k % (n + 1), k / (n + 1) % (ny + 1), k / (n + 1) / (ny + 1));
+        names[k]* = u32.max if is_held else count;
+        if !is_held { count += 1 }
+    }
     number := proc(cube: usize, corner: usize) -> usize {
-        (x:, y:, z:) = (cube % n + (corner & 1), cube / n % n + (corner >> 1 & 1), cube / n / n + (corner >> 2));
-        return usize.max if x == 0 else ((z * points + y) * n + x - 1) * 3;
+        (x:, y:, z:) = (cube % n + (corner & 1), cube / n % ny + (corner >> 1 & 1), cube / n / ny + (corner >> 2));
+        k := names[(z * (ny + 1) + y) * (n + 1) + x]*;
+        return usize.max if k == u32.max else usize.from(k) * 3;
     };
-    for cube: in 0..n * n * n {
+    for cube: in 0..n * ny * nz {
         for i: in 0..usize.from(24) {
             row := number(cube, i / 3);
             if row == usize.max { continue }
@@ -132,7 +177,8 @@ solid := proc(T: compl type, a: Allocator, n: usize) -> Result(Error, Sparse(T))
             }
         }
     }
-    return Sparse(T).from_entries(a, [n * points * points * 3, n * points * points * 3], list.elems);
+    size := usize.from(count) * 3;
+    return Sparse(T).from_entries(a, [size, size], list.elems);
 };
 
 // A circuit of n nodes: resistors of very different sizes between nodes that are mostly near

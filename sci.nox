@@ -28,6 +28,8 @@ export {
     Span,
     Sparse,
     SparseFactors,
+    SparseSolver,
+    StepsOptions,
     Svd,
     SymmetricEigen,
     Vector,
@@ -40,6 +42,7 @@ export {
     minimize_with_slopes,
     npy,
     ode_error,
+    solve_by_steps,
     solve_equations,
     solve_ode,
 }
@@ -75,12 +78,15 @@ Fit := import("sci/fit.nox").Fit;
 FitOptions := import("sci/fit.nox").FitOptions;
 fit := import("sci/fit.nox").fit;
 Solution := import("sci/squares.nox").Solution;
+solve_by_steps := import("sci/matrix_free.nox").solve_by_steps;
+StepsOptions := import("sci/matrix_free.nox").StepsOptions;
 solve_equations := import("sci/squares.nox").solve_equations;
 minimize_squares := import("sci/squares.nox").minimize_squares;
 minimize_with_slopes := import("sci/minimize.nox").minimize_with_slopes;
 Entry := import("sci/sparse.nox").Entry;
 Sparse := import("sci/sparse.nox").Sparse;
 SparseFactors := import("sci/sparse_solve.nox").SparseFactors;
+SparseSolver := import("sci/sparse_steps.nox").SparseSolver;
 npy := import("sci/npy.nox");
 Fourier := import("sci/fourier_one.nox").Fourier;
 

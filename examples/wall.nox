@@ -1,0 +1,108 @@
+// Where a house gets mouldy: how warm the inside of an outer corner is, where two walls and a
+// flat roof meet, with the roof insulated as the walls are and without. The corner is cut into
+// 75,000 cubes of 2 cm, one unknown each. Solving for all of them step by step is six times as
+// fast here as taking the matrix apart, and `solve` finds that out by itself.
+//
+//   nox run -O fast examples/wall.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+Entry := sci.Entry;
+Sparse := sci.Sparse;
+Vector := sci.Vector;
+
+SIZE := 0.02;                   // m, of a cube
+MANY: usize = 50;               // cubes along each side: 1 m
+INSULATION: usize = 5;          // the outer 10 cm
+WALL: usize = 13;               // with 16 cm of brick behind them
+// W that flow through 1 m² of 1 m for each degree
+SOFT := 0.035;
+BRICK := 0.5;
+// m² that let 1 W through for each degree between a surface and the air
+INSIDE := 0.13;
+OUTSIDE := 0.04;
+WARM := 20.0;
+COLD := -5.0;
+
+main := proc() -> Result(sci.Error) {
+    for is_insulated: in [true, false] {
+        found := try coldest(is_insulated);
+        said := "with "& if is_insulated else "without "&;
+        println(f"{said}insulation on the roof: {found#.1} degrees in the corner");
+    }
+    println("(at 50 % humidity, below 12.6 it gets mouldy, and below 9.3 wet)");
+    return .ok;
+};
+
+// The lowest temperature of the inner surface.
+coldest := proc(is_insulated: bool) -> Result(sci.Error, f64) {
+    a := std.heap.allocator;
+    // cube (x, y, z) is this far from the corner outside; those of the room aren't unknowns
+    place := proc(p: [3]usize) -> usize { return (p[2] * MANY + p[1]) * MANY + p[0] };
+    is_wall := proc(p: [3]usize) -> bool { return p[0] < WALL or p[1] < WALL or p[2] < WALL };
+    conducts := proc(p: [3]usize) -> f64 {
+        is_soft := p[0] < INSULATION or p[1] < INSULATION or p[2] < INSULATION and is_insulated;
+        return SOFT if is_soft else BRICK;
+    };
+    names := try Vector(u32).new(a, [MANY * MANY * MANY]);
+    defer names mut&.drop(a);
+    count: u32 = 0;
+    for i: in 0..names.memory.len {
+        names.memory[i]* = count;
+        if is_wall([i % MANY, i / MANY % MANY, i / MANY / MANY]) { count += 1 }
+    }
+
+    entries: std.List(Entry(f64)) = .{ };
+    defer entries mut&.drop(a);
+    heat := try Vector(f64).full(a, [usize.from(count)], 0.0);
+    defer heat mut&.drop(a);
+    for i: in 0..names.memory.len {
+        p: [3]usize = [i % MANY, i / MANY % MANY, i / MANY / MANY];
+        if !is_wall(p) { continue }
+        own := usize.from(names.memory[i]*);
+        half := 0.5 * SIZE / conducts(p);           // from its middle to its surface
+        for axis: in 0..3 {
+            if p[axis] == 0 {
+                flow := SIZE * SIZE / (half + OUTSIDE);
+                try entries mut&.append(a, .{ .row = own, .column = own, .item = flow });
+                heat.memory[own]* += flow * COLD;
+            }
+            if p[axis] + 1 == MANY { continue }         // (as warm as what is next to it)
+            q := p;
+            q[axis] += 1;
+            if !is_wall(q) {
+                flow := SIZE * SIZE / (half + INSIDE);
+                try entries mut&.append(a, .{ .row = own, .column = own, .item = flow });
+                heat.memory[own]* += flow * WARM;
+                continue;
+            }
+            flow := SIZE * SIZE / (half + 0.5 * SIZE / conducts(q));
+            other := usize.from(names.memory[place(q)]*);
+            for pair: in [[own, other], [other, own]] {
+                try entries mut&.append(a, .{ .row = pair[0], .column = pair[0], .item = flow });
+                try entries mut&.append(a, .{ .row = pair[0], .column = pair[1], .item = -flow });
+            }
+        }
+    }
+    m := try Sparse(f64).from_entries(a, [usize.from(count), usize.from(count)], entries.elems);
+    defer m mut&.drop(a);
+    warmth := try m.solve(a, heat);
+    defer warmth mut&.drop(a);
+
+    // the surface lies between the outermost cube and the room
+    out := WARM;
+    for i: in 0..names.memory.len {
+        p: [3]usize = [i % MANY, i / MANY % MANY, i / MANY / MANY];
+        if !is_wall(p) { continue }
+        for axis: in 0..3 {
+            q := p;
+            q[axis] += 1;
+            if q[axis] == MANY or is_wall(q) { continue }
+            inner := warmth.memory[names.memory[i]*]*;
+            half := 0.5 * SIZE / conducts(p);
+            out = math.min(out, inner + (WARM - inner) * half / (half + INSIDE));
+        }
+    }
+    return out;
+};

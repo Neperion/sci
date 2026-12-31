@@ -1,0 +1,58 @@
+// The largest systems of equations, solved step by step: how long it takes from the matrix to
+// one answer. The same with SciPy, Julia and Fortran (hypre): steps.py, steps.jl, steps.f90, which
+// read the matrices from files:
+//
+//   nox run -O fast bench/steps.nox -- write DIRECTORY
+//   nox run -O fast bench/steps.nox -- [THREADS]
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+nets := import("../tests/nets.nox");
+write := import("sparse.nox").write;
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Sparse := sci.Sparse;
+Error := sci.Error;
+
+NAMES: [5]*str = ["heat"&, "ground"&, "solid"&, "wind"&, "flat"&];
+
+make := proc(a: Allocator, name: *str) -> Result(Error, Sparse(f64)) {
+    if name.eq("heat"&) { return nets.grid(f64, a, 100, 3, 0.0) }        // a grid of 100 x 100 x 100 points
+    if name.eq("ground"&) { return nets.ground(f64, a, 60) }             // one of layers and lumps
+    if name.eq("solid"&) { return nets.solid(f64, a, 40) }               // elastic cubes, 3 unknowns a point
+    if name.eq("wind"&) { return nets.grid(f64, a, 60, 3, 0.6) }         // not symmetric
+    return nets.grid(f64, a, 1000, 2, 0.0);                              // a grid of 1000 x 1000
+};
+
+main := proc() -> Result(Error) {
+    a := std.heap.allocator;
+    args := std.process.args();
+    clock := std.Stream.blocking();
+    options: sci.Options = .{ };
+    if args.len == 2 { options.pool = std.jobs.Pool.start(a, .{ .threads = (usize.parse(args[1]*).ok orelse 1) - 1 }).ok orelse return .out_of_memory }
+    if args.len < 3 { println(f"{""&#<8}{"unknowns"&#>10}{"items"&#>10}{"ms"&#>10}{"wrong by"&#>10}") }
+    for name: in NAMES& {
+        m := try make(a, name*);
+        defer m mut&.drop(a);
+        if args.len > 2 {
+            try write(a, args[2]*, name*, m);
+            continue;
+        }
+        n := m.shape[0];
+        answer := try sci.Vector(f64).build(a, [n], proc(at:) -> { return f64.from(at[0] * 7919 % 1000) / 1000.0 });
+        defer answer mut&.drop(a);
+        b := try m.mul(a, answer);
+        defer b mut&.drop(a);
+        (best:, off:) = (i64.max, 0.0);
+        for _ in 0..3 {
+            start := clock.now(.monotonic);
+            x := try m.solve(a, b, options);
+            best = math.min(best, clock.now(.monotonic) - start);
+            for y: in x.memory, z: in answer.memory { off = math.max(off, math.abs(y* - z*)) }
+            x mut&.drop(a);
+        }
+        println(f"{name*#<8}{n#10}{m.count()#10}{f64.from(best) / 1e6#10.0}{off#10.1e}");
+    }
+    return .ok;
+};

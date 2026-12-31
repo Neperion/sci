@@ -1,0 +1,589 @@
+// A system and ever smaller ones made from it, which together get close to its answer in the
+// time of a few products (algebraic multigrid by smoothed aggregation: Vanek, Mandel and
+// Brezina 1996). (Used inside sci only.)
+//
+// A sweep over the equations, each solved for its own unknown, removes the part of a mistake
+// that changes from one unknown to the next, and hardly the rest, which nearly is the same
+// for neighbours. So the next system has one unknown for each group of neighbours, whose
+// numbers say how much of that rest there is, and so on until one is small enough to solve.
+//
+// `B` unknowns that belong together, as the movements of a point of a solid along x, y and z,
+// are a point, and stay one: a group of points is a point of the next system.
+
+export { Layers }
+
+std := import("std.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+rounds := import("rounds.nox");
+small := import("small.nox");
+sparse := import("sparse.nox");
+import("sparse_multiply.nox");
+SparseFactors := import("sparse_solve.nox").SparseFactors;
+math := std.math;
+Allocator := std.mem.Allocator;
+Layer := rounds.Layer;
+Options := multiply.Options;
+Result := std.Result;
+Error := errors.Error;
+Sparse := sparse.Sparse;
+freed := sparse.freed;
+room := sparse.room;
+
+NONE: u32 = u32.max;
+
+// Neighbours are in one group when the items between them are at least this part of the
+// largest ones of their rows (of the root of the product of both).
+STRONG := 0.25;
+// Smaller items than this part don't count when the groups' numbers are spread: they are
+// added to the diagonal. This keeps the smaller systems from filling up.
+KEPT := 0.05;
+// How far the groups' numbers are spread, as a part of what is safe.
+SPREAD := 4.0 / 3.0;
+// What is safe is found in so many rounds.
+ROUNDS := 6;
+// A system of so many unknowns is solved.
+SMALL := 500;
+// An equation whose other items add up to less than this part of the diagonal needs no help.
+ALONE := 0.2;
+// All layers together may have so many times the items of the first.
+MOST := 4;
+
+Layers := proc(B: usize) -> type {
+    return struct {
+        arena: std.heap.ArenaAllocator,
+        list: std.List(Layer(B)) = .{ },
+        last: ?SparseFactors(f64) = null,
+        // the last system's numbers, those of its unknowns once it is solved, and room for that
+        last_x: *mut []f32 = []mut&,
+        numbers: *mut []f64 = []mut&,
+        // the items of all layers
+        items: usize = 0,
+    };
+};
+
+with B: usize {
+    // Layers for `m`, whose diagonal is about 1 everywhere. `modes` says what the slow part of
+    // a mistake looks like: `B` numbers for each unknown. `null` when the systems don't get
+    // smaller fast enough to be of use. (It drops `m` and `modes`, whatever happens.)
+    Layers(B).new := proc(a: Allocator, first: Sparse(f64), first_modes: *mut []f64, options: Options) -> Result(Error, ?Self) {
+        (m:, modes:) = (first, first_modes);
+        defer {
+            m mut&.drop(a);
+            freed(a, modes);
+        }
+        if m.shape[0] <= SMALL { return null }
+        out: Self = .{ .arena = std.heap.ArenaAllocator.new(a) };
+        @undo defer out mut&.drop(a);
+        keep := out.arena mut&.allocator();
+        items := m.items.len;
+        try calm(a, m);
+        while m.shape[0] > SMALL {
+            links := try Links.of(a, B, m);
+            defer links mut&.drop(a);
+            groups := try gather(a, B, m, links&);
+            defer freed(a, groups.names);
+            if groups.count * 10 > links.most.len * 8 { return null }
+            next := try coarsen(a, B, m, modes, links&, groups, options);
+            defer {
+                next.up mut&.drop(a);
+                next.down mut&.drop(a);
+            }
+            // (the old ones go, whether the layer can be made or not)
+            (old:, old_modes:) = (m, modes);
+            (m, modes) = (next.m, next.modes);
+            defer {
+                old mut&.drop(a);
+                freed(a, old_modes);
+            }
+            try calm(a, m);
+            out.items += old.items.len;
+            if out.items + m.items.len > MOST * items { return null }
+            try out.list mut&.append(keep, try Layer(B).new(keep, old, next.up, next.down, a));
+        }
+        n := m.shape[0];
+        out.items += m.items.len;
+        out.last_x = try room(keep, f32, n + 8);
+        for x: in out.last_x { x* = 0.0 }
+        if n > 0 {
+            last := try m.factor(a, options);
+            out.last = last;
+            out.numbers = try room(keep, f64, 3 * n + last.widest + small.BESIDE);
+        }
+        break @undo;
+        return out;
+    };
+
+    Layers(B).drop := proc(this: *mut Self, a: Allocator) {
+        if this*.last? => last: {
+            gone := last;
+            gone mut&.drop(a);
+        }
+        this*.arena mut&.drop();
+        this* = undefined;
+    };
+
+    // At least how much a mistake can grow on its way through the system: that of the last one,
+    // which is singular when the first one is.
+    Layers(B).condition := proc(self: Self) -> f64 {
+        last := self.last? orelse return 1.0;
+        return last.condition;
+    };
+
+    // One round: makes `x` of the first layer an answer for its `b`, right to a digit or so.
+    // It changes nothing else that lasts, and is the same as multiplying by a matrix, a
+    // symmetric one when m is.
+    Layers(B).round := proc(this: *mut Self, options: Options) {
+        layers := this*.list.elems;
+        for l: in layers, k: in 0.. {
+            rounds.on_blocks(l, options, proc(l: *mut Layer(B), block: usize) { l.sweep_down(block) });
+            rounds.on_blocks(l, options, proc(l: *mut Layer(B), block: usize) { l.leave(block) });
+            rounds.multiply(l*.down, layers[k + 1]*.b if k + 1 < layers.len else this*.last_x, l*.r, false, options);
+        }
+        if this*.last? => last: {
+            n := last.m.shape[0];
+            for x: in this*.numbers[..n], y: in this*.last_x { x* = f64.from(y*) }
+            if !last.is_singular() { last.undo_with(this*.numbers[..n], this*.numbers[n..], false, options) }
+            for x: in this*.numbers[..n], y: in this*.last_x { y* = f32.from(x*) }
+        }
+        for k: in 0..layers.len by -1 {
+            l := layers[k];
+            rounds.multiply(l*.up, l*.x, layers[k + 1]*.x if k + 1 < layers.len else this*.last_x, true, options);
+            if l*.blocks.len > 2 { rounds.on_blocks(l, options, proc(l: *mut Layer(B), block: usize) { l.take_others(block) }) }
+            rounds.on_blocks(l, options, proc(l: *mut Layer(B), block: usize) { l.sweep_up(block) });
+        }
+    };
+}
+
+// Which points have items in common, and how large the largest one is.
+Links := struct {
+    starts: *mut []usize,
+    others: *mut []u32,
+    sizes: *mut []f32,
+    // the largest of each point
+    most: *mut []f32,
+};
+
+Links.drop := proc(this: *mut Self, a: Allocator) {
+    freed(a, this*.starts);
+    freed(a, this*.others);
+    freed(a, this*.sizes);
+    freed(a, this*.most);
+};
+
+// Of a matrix with `size` unknowns for each point.
+Links.of := proc(a: Allocator, size: usize, m: Sparse(f64)) -> Result(Error, Self) {
+    n := m.shape[0];
+    many := n / size;
+    out: Self = .{ .starts = []mut&, .others = []mut&, .sizes = []mut&, .most = []mut& };
+    @undo defer out mut&.drop(a);
+    // the scale of each unknown
+    scales := try room(a, f64, n);
+    defer freed(a, scales);
+    for i: in 0..n {
+        d := math.abs(m.at([i, i]));
+        scales[i]* = 1.0 / math.sqrt(d) if d > 0.0 else 1.0;
+    }
+    slots := try room(a, u32, many);
+    defer freed(a, slots);
+    for s: in slots { s* = NONE }
+    count: usize = m.items.len;
+    if size > 1 {
+        count = 0;
+        for p: in 0..many {
+            for j: in m.columns[m.starts[p * size]*..m.starts[(p + 1) * size]*] {
+                q := usize.from(j*) / size;
+                if slots[q]* != p {
+                    slots[q]* = u32.from(p);
+                    count += 1;
+                }
+            }
+        }
+        for s: in slots { s* = NONE }
+    }
+    out.starts = try room(a, usize, many + 1);
+    out.others = try room(a, u32, count);
+    out.sizes = try room(a, f32, count);
+    out.most = try room(a, f32, many);
+    at: usize = 0;
+    for p: in 0..many {
+        from := at;
+        out.starts[p]* = at;
+        most: f32 = 0.0;
+        for i: in p * size..(p + 1) * size {
+            row := m.row(i);
+            for j: in row.columns, x: in row.items {
+                q := j* if size == 1 else j* / u32.from(size);
+                if q == p { continue }
+                x_size := f32.from(math.abs(x*) * scales[i]* * scales[j*]*);
+                most = math.max(most, x_size);
+                if size > 1 and slots[q]* != NONE {
+                    s := out.sizes[from + slots[q]*];
+                    s* = math.max(s*, x_size);
+                    continue;
+                }
+                slots[q]* = u32.from(at - from);
+                out.others[at]* = q;
+                out.sizes[at]* = x_size;
+                at += 1;
+            }
+        }
+        for q: in out.others[from..at] { slots[q*]* = NONE }
+        out.most[p]* = most;
+    }
+    out.starts[many]* = at;
+    break @undo;
+    return out;
+};
+
+// Whether the items of link `at` of point p are at least `part` of the largest ones.
+Links.is := proc.inline(self: *Self, p: usize, at: usize, part: f32) -> bool {
+    (s:, one:, other:) = (self*.sizes[at]*, self*.most[p]*, self*.most[self*.others[at]*]*);
+    return s * s > part * part * one * other;
+};
+
+Groups := struct { names: *mut []u32, count: usize };
+
+// The number of the group each point is in, NONE for those that a sweep solves for alone,
+// and how many groups there are.
+gather := proc(a: Allocator, size: usize, m: Sparse(f64), links: *Links) -> Result(Error, Groups) {
+    many := links*.most.len;
+    names := try room(a, u32, many);
+    @undo defer freed(a, names);
+    ONE_ALONE: u32 = NONE - 1;
+    for p: in 0..many {
+        alone := true;
+        for i: in p * size..(p + 1) * size {
+            row := m.row(i);
+            (sum:, own:) = (0.0, 0.0);
+            for j: in row.columns, x: in row.items {
+                if j* == i { own = math.abs(x*) } else { sum += math.abs(x*) }
+            }
+            if sum > ALONE * own { alone = false }
+        }
+        names[p]* = ONE_ALONE if alone else NONE;
+    }
+    count: u32 = 0;
+    // one around each point whose neighbours are all free
+    for p: in 0..many {
+        if names[p]* != NONE { continue }
+        (free:, any:) = (true, false);
+        for at: in links*.starts[p]*..links*.starts[p + 1]* {
+            q := links*.others[at]*;
+            if names[q]* == ONE_ALONE or !links.is(p, at, STRONG) { continue }
+            any = true;
+            if names[q]* != NONE {
+                free = false;
+                break;
+            }
+        }
+        if !free or !any { continue }
+        names[p]* = count;
+        for at: in links*.starts[p]*..links*.starts[p + 1]* {
+            q := links*.others[at]*;
+            if names[q]* == NONE and links.is(p, at, STRONG) { names[q]* = count }
+        }
+        count += 1;
+    }
+    // the others go with the neighbour that means most to them
+    first := try room(a, u32, many);
+    defer freed(a, first);
+    std.mem.copy(first, names);
+    for p: in 0..many {
+        if names[p]* != NONE { continue }
+        best: f32 = 0.0;
+        for at: in links*.starts[p]*..links*.starts[p + 1]* {
+            q := links*.others[at]*;
+            if first[q]* < ONE_ALONE and links*.sizes[at]* > best and links.is(p, at, STRONG) {
+                best = links*.sizes[at]*;
+                names[p]* = first[q]*;
+            }
+        }
+    }
+    // or make groups of their own
+    for p: in 0..many {
+        if names[p]* != NONE { continue }
+        names[p]* = count;
+        for at: in links*.starts[p]*..links*.starts[p + 1]* {
+            q := links*.others[at]*;
+            if names[q]* == NONE and links.is(p, at, STRONG) { names[q]* = count }
+        }
+        count += 1;
+    }
+    for x: in names {
+        if x* == ONE_ALONE { x* = NONE }
+    }
+    break @undo;
+    return .{ .names = names, .count = usize.from(count) };
+};
+
+// Where what flows from one unknown to another, and not back, is so much that one of them would
+// get less when the other has more, as much is mixed as it takes that it doesn't: sweeps
+// would make mistakes grow there. (Discrete upwinding: Kuzmin and Turek 2002.)
+calm := proc(a: Allocator, m: Sparse(f64)) -> Result(Error) {
+    other := try m.transpose(a);
+    defer other mut&.drop(a);
+    for i: in 0..m.shape[0] {
+        (mine:, back:) = (m.row(i), other.row(i));
+        own: ?*mut f64 = null;
+        more := 0.0;
+        at: usize = 0;
+        for j: in mine.columns, x: in mine.items {
+            while at < back.columns.len and back.columns[at]* < j* { at += 1 }
+            if j* == i {
+                own = x;
+                continue;
+            }
+            y := back.items[at]* if at < back.columns.len and back.columns[at]* == j* else x*;
+            (both:, flow:) = (0.5 * (x* + y), 0.5 * math.abs(x* - y));
+            mixed := math.clamp(both + flow, 0.0, flow);
+            x* -= mixed;
+            more += mixed;
+        }
+        if own? => d: { d* += more }
+    }
+    return .ok;
+};
+
+Next := struct { m: Sparse(f64), modes: *mut []f64, up: Sparse(f64), down: Sparse(f64) };
+
+// The next system: down · m · up, where `up` makes the unknowns' numbers from the groups' and
+// `down` is its transpose.
+coarsen := proc(a: Allocator, size: usize, m: Sparse(f64), modes: *[]f64, links: *Links, groups: Groups, options: Options) -> Result(Error, Next) {
+    n := m.shape[0];
+    wide := groups.count * size;
+    // each group's modes, made to be at right angles, and what makes the old ones from them
+    parts := try room(a, f64, n * size);
+    defer freed(a, parts);
+    next_modes := try room(a, f64, wide * size);
+    @undo defer freed(a, next_modes);
+    try straighten(a, size, modes, groups, parts, next_modes);
+
+    up := try spread(a, size, m, modes, links, groups, parts);
+    @undo_up defer up mut&.drop(a);
+    down := try up.transpose(a);
+    @undo_down defer down mut&.drop(a);
+    half := try m.mul_sparse(a, up, options);
+    defer half mut&.drop(a);
+    next := try down.mul_sparse(a, half, options);
+    // (a group with fewer points than modes)
+    for i: in 0..wide {
+        row := next.row(i);
+        for j: in row.columns, x: in row.items {
+            if j* == i and x* == 0.0 { x* = 1.0 }
+        }
+    }
+    break @undo;
+    break @undo_up;
+    break @undo_down;
+    return .{ .m = next, .modes = next_modes, .up = up, .down = down };
+};
+
+// How much larger m · x can be than the sums of the sizes of the rows' items make x, about: 1
+// for a grid whose points only have neighbours across from each other, less for others. Found
+// from what a few rounds of it make of numbers without a pattern.
+stiffness := proc(a: Allocator, m: Sparse(f64)) -> Result(Error, f64) {
+    n := m.shape[0];
+    three := try room(a, f64, 3 * n);
+    defer freed(a, three);
+    (sums:, x:, y:) = (three[..n], three[n..2 * n], three[2 * n..]);
+    r := std.random.Xoshiro256.new(1);
+    random := r mut&.random();
+    for i: in 0..n {
+        sums[i]* = 0.0;
+        for z: in m.row(i).items { sums[i]* += math.abs(z*) }
+        x[i]* = random.float(f64) - 0.5;
+    }
+    most := 0.0;
+    for _ in 0..ROUNDS {
+        (one:, other:) = (0.0, 0.0);
+        for i: in 0..n {
+            row := m.row(i);
+            sum := 0.0;
+            for j: in row.columns, z: in row.items { sum += z* * x[j*]* }
+            y[i]* = sum / sums[i]* if sums[i]* > 0.0 else 0.0;
+            one += x[i]* * x[i]* * sums[i]*;
+            other += y[i]* * y[i]* * sums[i]*;
+        }
+        if !(one > 0.0) { break }
+        most = math.max(most, math.sqrt(other / one));
+        for u: in x, v: in y { u* = v* }
+    }
+    return math.clamp(1.1 * most, 0.25, 1.0);
+};
+
+// up = (1 - w · m / diagonal) · parts, row by row: all rows of a point have items for the same
+// groups.
+spread := proc(a: Allocator, size: usize, m: Sparse(f64), modes: *[]f64, links: *Links, groups: Groups, parts: *[]f64) -> Result(Error, Sparse(f64)) {
+    n := m.shape[0];
+    many := n / size;
+    far := SPREAD / (try stiffness(a, m) if size > 1 else 1.0);
+    starts := try room(a, u32, many + 1);
+    defer freed(a, starts);
+    seen := try room(a, u32, groups.count);
+    defer freed(a, seen);
+    for s: in seen { s* = NONE }
+    total: usize = 0;
+    most: usize = 0;
+    for p: in 0..many {
+        (own:, found: usize) = (groups.names[p]*, 0);
+        if own != NONE {
+            seen[own]* = u32.from(p);
+            found = 1;
+        }
+        for at: in links*.starts[p]*..links*.starts[p + 1]* {
+            g := groups.names[links*.others[at]*]*;
+            if g != NONE and seen[g]* != p and links.is(p, at, KEPT) {
+                seen[g]* = u32.from(p);
+                found += 1;
+            }
+        }
+        starts[p]* = u32.from(found);
+        total += found;
+        most = math.max(most, found);
+    }
+    up := try Sparse(f64).new(a, [n, groups.count * size], total * size * size);
+    @undo defer up mut&.drop(a);
+    kept := try room(a, bool, many);
+    defer freed(a, kept);
+    for x: in kept { x* = false }
+    list := try room(a, u32, most);
+    defer freed(a, list);
+    slots := seen;
+    to: usize = 0;
+    for p: in 0..many {
+        // its groups, in order
+        found: usize = 0;
+        put := proc(g: u32) {
+            for c: in list[..found] {
+                if c* == g { return }
+            }
+            c := found;
+            while c > 0 and list[c - 1]* > g {
+                list[c]* = list[c - 1]*;
+                c -= 1;
+            }
+            list[c]* = g;
+            found += 1;
+        };
+        if groups.names[p]* != NONE { put(groups.names[p]*) }
+        for at: in links*.starts[p]*..links*.starts[p + 1]* {
+            if !links.is(p, at, KEPT) { continue }
+            q := links*.others[at]*;
+            kept[q]* = true;
+            if groups.names[q]* != NONE { put(groups.names[q]*) }
+        }
+        kept[p]* = true;
+        for g: in list[..found], c: in 0.. { slots[g*]* = u32.from(c) }
+        for i: in p * size..(p + 1) * size {
+            up.starts[i]* = to;
+            for g: in list[..found], c: in 0.. {
+                for e: in 0..size { up.columns[to + c * size + e]* = g* * u32.from(size) + u32.from(e) }
+            }
+            out := up.items[to..][0..found * size];
+            to += found * size;
+            for x: in out { x* = 0.0 }
+            row := m.row(i);
+            // the mode that this unknown has most of: what it loses goes to the diagonal, so
+            // that this one stays as it is
+            mode: usize = 0;
+            for e: in 1..size {
+                if math.abs(modes[i * size + e]*) > math.abs(modes[i * size + mode]*) { mode = e }
+            }
+            (own:, sum:, lost:) = (0.0, 0.0, 0.0);
+            for j: in row.columns, x: in row.items {
+                q := j* if size == 1 else j* / u32.from(size);
+                if j* == i {
+                    own = x*;
+                } else if kept[q]* {
+                    sum += math.abs(x*);
+                    g := groups.names[q]*;
+                    if g != NONE {
+                        for e: in 0..size { out[usize.from(slots[g]*) * size + e]* += x* * parts[usize.from(j*) * size + e]* }
+                    }
+                } else {
+                    lost += x* * modes[usize.from(j*) * size + mode]*;
+                }
+            }
+            if modes[i * size + mode]* != 0.0 { own += lost / modes[i * size + mode]* }
+            // (nothing may be left of the diagonal)
+            w := far / (own + sum) if own > 0.0 else 0.0;
+            for x: in out { x* *= -w }
+            g := groups.names[p]*;
+            if g != NONE {
+                for e: in 0..size { out[usize.from(slots[g]*) * size + e]* += (1.0 - w * own) * parts[i * size + e]* }
+            }
+        }
+        for at: in links*.starts[p]*..links*.starts[p + 1]* { kept[links*.others[at]*]* = false }
+        kept[p]* = false;
+    }
+    up.starts[n]* = to;
+    break @undo;
+    return up;
+};
+
+// The modes of each group, at right angles and of length 1, or 0 when they depend on those
+// before; and for each group the `size` · `size` numbers that make the old ones from them.
+straighten := proc(a: Allocator, size: usize, modes: *[]f64, groups: Groups, parts: *mut []f64, made: *mut []f64) -> Result(Error) {
+    for x: in made { x* = 0.0 }
+    if size == 1 {
+        for g: in groups.names, x: in modes {
+            if g* != NONE { made[g*]* += x* * x* }
+        }
+        for x: in made { x* = math.sqrt(x*) }
+        for g: in groups.names, x: in modes, y: in parts { y* = x* / made[g*]* if g* != NONE and made[g*]* > 0.0 else 0.0 }
+        return .ok;
+    }
+    many := groups.names.len;
+    std.mem.copy(parts, modes);
+    // the points by groups
+    starts := try room(a, u32, groups.count + 1);
+    defer freed(a, starts);
+    list := try room(a, u32, many);
+    defer freed(a, list);
+    for s: in starts { s* = 0 }
+    for g: in groups.names {
+        if g* != NONE { starts[g* + 1]* += 1 }
+    }
+    for g: in 0..groups.count { starts[g + 1]* += starts[g]* }
+    for g: in groups.names, p: in 0.. {
+        if g* == NONE { continue }
+        list[starts[g*]*]* = u32.from(p);
+        starts[g*]* += 1;
+    }
+    for g: in 0..groups.count by -1 { starts[g + 1]* = starts[g]* }
+    starts[0]* = 0;
+    for g: in 0..groups.count {
+        mine := list[starts[g]*..starts[g + 1]*];
+        out := made[g * size * size..][0..size * size];
+        dot := proc(e: usize, f: usize) -> f64 {
+            sum := 0.0;
+            for p: in mine {
+                for i: in usize.from(p*) * size..(usize.from(p*) + 1) * size { sum += parts[i * size + e]* * parts[i * size + f]* }
+            }
+            return sum;
+        };
+        for e: in 0..size {
+            before := dot(e, e);
+            // (twice, as the first time leaves a little)
+            for _ in 0..2 {
+                for f: in 0..e {
+                    x := dot(e, f);
+                    if x == 0.0 { continue }
+                    out[f * size + e]* += x;
+                    for p: in mine {
+                        for i: in usize.from(p*) * size..(usize.from(p*) + 1) * size { parts[i * size + e]* -= x * parts[i * size + f]* }
+                    }
+                }
+            }
+            after := dot(e, e);
+            length := math.sqrt(after) if after > 1e-6 * before else 0.0;
+            out[e * size + e]* = length;
+            factor := 1.0 / length if length > 0.0 else 0.0;
+            for p: in mine {
+                for i: in usize.from(p*) * size..(usize.from(p*) + 1) * size { parts[i * size + e]* *= factor }
+            }
+        }
+    }
+    return .ok;
+};

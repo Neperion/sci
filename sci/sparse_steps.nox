@@ -1,0 +1,500 @@
+// Solving the largest systems of equations: the ones for which taking the matrix apart needs
+// far more time and memory than the matrix itself.
+//
+//   x := try m.solve(a, b);                 // m · x = b, once, in the way that is faster
+//
+//   s := try m.solver(a);                   // or for many `b`s
+//   defer s mut&.drop(a);
+//   x := try s mut&.solve(a, b);
+//   try s mut&.renew(a, other);             // another matrix, as the next step in time has
+//
+// Nothing has to be said about the matrix, and nothing chosen. Both ways give an answer that is
+// right to the last digits that the numbers of `m` and `b` allow; `m.factor` always takes the
+// matrix apart, for what only that can do.
+
+export { SparseSolver, begin, solve_by }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+measuring := import("condition.nox");
+multiply := import("multiply.nox");
+points := import("points.nox");
+rounds := import("rounds.nox");
+solving := import("sparse_solve.nox");
+sparse := import("sparse.nox");
+steps := import("steps.nox");
+Layers := import("layers.nox").Layers;
+math := std.math;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Blocks := rounds.Blocks;
+Error := errors.Error;
+Options := multiply.Options;
+Points := points.Points;
+Result := std.Result;
+Sparse := sparse.Sparse;
+SparseFactors := solving.SparseFactors;
+freed := sparse.freed;
+room := sparse.room;
+
+NONE: u32 = u32.max;
+
+// Smaller systems are always taken apart.
+LARGE := 10_000;
+// What takes how long, in billionths of a second on one thread: a multiplication for the
+// factors, all else that is done for each unknown, looking for the best order for each item if
+// it is as much work as that takes, and an item of the factors for each answer; and for the
+// steps, all that is done for each item before they begin, and for each answer. Only their
+// ratios matter.
+MULTIPLICATION := 0.022;
+UNKNOWN := 1200.0;
+ORDER := 1000.0;
+FACTOR := 1.5;
+LAYER := 130.0;
+STEPS := 170.0;
+// A matrix that isn't symmetric takes so many times as long, both ways.
+OTHER := 2.0;
+// The steps must look so many times as fast, as nobody knows how many it will be.
+WORTH := 1.5;
+// How many steps an answer takes, as a rule: if there is one number at each point, and if there
+// are more.
+USUAL := 25.0;
+USUAL_BODY := 60.0;
+// How many answers a solver is made for.
+ANSWERS := 10;
+// What may be left of the right side, in units of the last digit.
+LEFT := 2.0;
+
+// A system that is ready to be solved for one right side after the other.
+SparseSolver := proc(T: type) -> type {
+    return struct {
+        // the one that it goes by is there
+        factors: ?SparseFactors(T) = null,
+        steps: ?Steps = null,
+        // the matrix, as long as it may have to be taken apart after all
+        m: ?Sparse(T) = null,
+    };
+};
+
+// A system that is solved step by step, in places where the numbers of a point are side by
+// side.
+Steps := struct {
+    points: Points,
+    // what rows and columns are multiplied by, by unknowns
+    rows: *mut []f64 = []mut&,
+    columns: *mut []f64 = []mut&,
+    // whether the matrix is symmetric and positive definite
+    is_definite: bool = false,
+    norm: f64 = 0.0,
+    // how long it may take, in steps
+    patience: usize = 0,
+    // whether it is known that the matrix isn't singular
+    is_sure: bool = false,
+    // by how many numbers a point has
+    way: Way = .none,
+};
+
+Way := union { none:, one: By(1), two: By(2), three: By(3) };
+
+By := proc(B: usize) -> type {
+    return struct { m: Blocks(B, f64), layers: Layers(B) };
+};
+
+Steps.drop := proc(this: *mut Self, a: Allocator) {
+    this*.points mut&.drop(a);
+    freed(a, this*.rows);
+    freed(a, this*.columns);
+    switch this*.way {
+        .none do { }
+        .one do { this*.way.one mut&.drop(a) }
+        .two do { this*.way.two mut&.drop(a) }
+        .three do { this*.way.three mut&.drop(a) }
+    }
+    this* = undefined;
+};
+
+with B: usize {
+    By(B).drop := proc(this: *mut Self, a: Allocator) {
+        this*.m mut&.drop(a);
+        this*.layers mut&.drop(a);
+    };
+
+    // From the matrix by places, which it drops, whatever happens.
+    By(B).new := proc(a: Allocator, m: Sparse(f64), modes: *mut []f64, options: Options) -> Result(Error, ?Self) {
+        whole := Blocks(B, f64).of(a, m, a);
+        if whole.err => e: {
+            gone := m;
+            gone mut&.drop(a);
+            freed(a, modes);
+            return e;
+        }
+        squares := whole.ok;
+        @undo defer squares mut&.drop(a);
+        layers := (try Layers(B).new(a, m, modes, options))? orelse return null;
+        break @undo;
+        return By(B){ .m = squares, .layers = layers };
+    };
+
+    // The x of m · x = b, by places.
+    By(B).solve := proc(this: *mut Self, a: Allocator, b: *[]f64, x: *mut []f64, is_definite: bool, goal: steps.Goal, options: Options) -> Result(Error, steps.Outcome) {
+        product := proc(v: *[]f64, out: *mut []f64) { rounds.multiply(this*.m, out, v, false, options) };
+        nearly := proc(v: *[]f64, out: *mut []f64) {
+            top := this*.layers.list.elems[0];
+            for y: in top*.b, z: in v { y* = f32.from(z*) }
+            this*.layers mut&.round(options);
+            for y: in out, z: in top*.x { y* = f64.from(z*) }
+        };
+        if is_definite {
+            return steps.conjugate(a, b, x, goal, options, product, nearly);
+        }
+        return steps.minimal(a, b, x, goal, options, product, nearly);
+    };
+}
+
+with T: type {
+    // Gets ready to solve `m` step by step; null when that isn't of use. The factors would take
+    // `ratio` times as long.
+    begin := proc(a: Allocator, m: Sparse(T), order: *[]u32, ratio: f64, options: Options) -> Result(Error, ?Steps) {
+        n := m.shape[0];
+        rows := try room(a, f64, n);
+        @undo_rows defer freed(a, rows);
+        columns := try room(a, f64, n);
+        @undo_columns defer freed(a, columns);
+        for i: in 0..n {
+            d := f64.from(m.at([i, i]));
+            if d == 0.0 { return null }
+            // (powers of 2, so that nothing is rounded)
+            columns[i]* = half_power(math.abs(d));
+            rows[i]* = columns[i]* if d > 0.0 else -columns[i]*;
+        }
+        out: Steps = .{ .points = try points.find_points(a, m, order), .rows = rows, .columns = columns };
+        break @undo_rows;
+        break @undo_columns;
+        @undo defer out mut&.drop(a);
+        placed := try by_places(a, m, out.points, rows, columns);
+        @undo_placed defer placed mut&.drop(a);
+        out.is_definite = try solving.may_be_definite(a, placed);
+        if !out.is_definite and !(try is_dominated(a, m)) { return null }
+        sum := 0.0;
+        for x: in placed.items { sum += x* * x* }
+        size := out.points.size;
+        out.norm = math.sqrt(sum / f64.from(placed.shape[0]));
+        out.patience = usize.from(math.clamp(1.5 * ratio, 3.0, 20.0) * (USUAL if size == 1 else USUAL_BODY));
+        modes := try smooth_modes(a, placed, size, out.points.unknowns, columns);
+        out.is_sure = size == 1 and is_flow(placed, modes);
+        break @undo_placed;
+        switch size {
+            1 do { out.way = .{ .one = (try By(1).new(a, placed, modes, options))? orelse return null } }
+            2 do { out.way = .{ .two = (try By(2).new(a, placed, modes, options))? orelse return null } }
+            else { out.way = .{ .three = (try By(3).new(a, placed, modes, options))? orelse return null } }
+        }
+        // (one that is nearly singular is looked at closely by taking it apart)
+        if !(out&.condition() * measuring.epsilon(T) < 1e-3) { return null }
+        break @undo;
+        return out;
+    };
+
+    // Whether each diagonal item is about as large as all others of its row, or of its column,
+    // as where something flows and none of it gets lost: then the answers of a system that
+    // isn't symmetric don't grow out of bounds, and neighbours are alike.
+    is_dominated := proc(a: Allocator, m: Sparse(T)) -> Result(Error, bool) {
+        n := m.shape[0];
+        sums := try room(a, f64, 2 * n);
+        defer freed(a, sums);
+        for s: in sums { s* = 0.0 }
+        (rows:, columns:) = (sums[..n], sums[n..]);
+        for i: in 0..n {
+            row := m.row(i);
+            for j: in row.columns, x: in row.items {
+                if j* == i { continue }
+                rows[i]* += math.abs(f64.from(x*));
+                columns[j*]* += math.abs(f64.from(x*));
+            }
+        }
+        for others: in [rows, columns] {
+            (many: usize, is_far:) = (0, false);
+            for sum: in others, i: in 0.. {
+                own := math.abs(f64.from(m.at([i, i])));
+                if sum* > 1.0001 * own { many += 1 }
+                if sum* > 4.0 * own { is_far = true }
+            }
+            if !is_far and many * 20 <= n { return true }
+        }
+        return false;
+    };
+
+    // The matrix with its rows and columns multiplied and in the order of the places; a place
+    // without an unknown has an equation of its own.
+    by_places := proc(a: Allocator, m: Sparse(T), at: Points, rows: *[]f64, columns: *[]f64) -> Result(Error, Sparse(f64)) {
+        n := at.unknowns.len;
+        place := try room(a, u32, m.shape[0]);
+        defer freed(a, place);
+        for i: in at.unknowns, k: in 0.. {
+            if i* != NONE { place[i*]* = u32.from(k) }
+        }
+        out := try Sparse(f64).new(a, [n, n], m.items.len + n - m.shape[0]);
+        @undo defer out mut&.drop(a);
+        to: usize = 0;
+        for i: in at.unknowns, k: in 0.. {
+            out.starts[k]* = to;
+            if i* == NONE {
+                out.columns[to]* = u32.from(k);
+                out.items[to]* = 1.0;
+                to += 1;
+                continue;
+            }
+            row := m.row(i*);
+            for j: in row.columns, x: in row.items {
+                out.columns[to]* = place[j*]*;
+                out.items[to]* = f64.from(x*) * rows[i*]* * columns[j*]*;
+                to += 1;
+            }
+        }
+        out.starts[n]* = to;
+        try sparse.sort_rows(a, out);
+        break @undo;
+        return out;
+    };
+}
+
+// What changes slowly from point to point, which the steps by themselves find last: that all
+// have the same number, in the units of the matrix, or if that is less so, in units in which
+// the diagonal is the same everywhere. Each of the `size` numbers of a point by itself.
+smooth_modes := proc(a: Allocator, m: Sparse(f64), size: usize, unknowns: *[]u32, columns: *[]f64) -> Result(Error, *mut []f64) {
+    n := m.shape[0];
+    two := try room(a, f64, 2 * n);
+    defer freed(a, two);
+    (one:, other:) = (two[..n], two[n..]);
+    for i: in unknowns, k: in 0.. {
+        one[k]* = 1.0 / columns[i*]* if i* != NONE else 1.0;
+        other[k]* = 1.0 / math.sqrt(math.abs(m.at([k, k])));
+    }
+    best := one if roughness(m, size, one) <= roughness(m, size, other) else other;
+    modes := try room(a, f64, n * size);
+    for x: in modes { x* = 0.0 }
+    for x: in best, k: in 0.. { modes[k * size + k % size]* = x* }
+    return modes;
+};
+
+// Whether m · x is nowhere negative, and only the diagonal of m is positive. Then m can only be
+// singular if m · x = 0 for a part of the unknowns that has nothing to do with the others. As
+// the last of the layers has a number for each such part to multiply x by, it is then singular
+// too, and that has been looked at.
+is_flow := proc(m: Sparse(f64), x: *[]f64) -> bool {
+    for i: in 0..m.shape[0] {
+        row := m.row(i);
+        (sum:, own:) = (0.0, 0.0);
+        for j: in row.columns, y: in row.items {
+            if j* != i and y* > 0.0 { return false }
+            sum += y* * x[j*]*;
+            own = math.max(own, math.abs(y* * x[j*]*));
+        }
+        if sum < -1e-12 * own { return false }
+    }
+    return true;
+};
+
+// How much m · x is, in parts of what the diagonal alone would make of x, where the numbers of
+// a point have nothing to do with each other.
+roughness := proc(m: Sparse(f64), size: usize, x: *[]f64) -> f64 {
+    (all:, own:) = (0.0, 0.0);
+    for i: in 0..m.shape[0] {
+        row := m.row(i);
+        for j: in row.columns, y: in row.items {
+            if usize.from(j*) % size != i % size { continue }
+            z := x[i]* * y* * x[j*]*;
+            all += z;
+            if j* == i { own += z }
+        }
+    }
+    return math.abs(all) / own;
+};
+
+// A power of 2 whose square is about 1 / x.
+half_power := proc(x: f64) -> f64 { return solving.power(f64, -((i64.bitcast(x) >> 52) - 1023) >> 1) };
+
+Steps.condition := proc(this: *Self) -> f64 {
+    switch this*.way {
+        .none do { return f64.inf }
+        .one => w: do { return w.layers.condition() }
+        .two => w: do { return w.layers.condition() }
+        .three => w: do { return w.layers.condition() }
+    }
+};
+
+// One answer in the order of the places. `x` is where it begins.
+Steps.go := proc(this: *mut Self, a: Allocator, b: *[]f64, x: *mut []f64, goal: steps.Goal, options: Options) -> Result(Error, steps.Outcome) {
+    switch this*.way {
+        .none do { return .{ } }
+        .one do { return this*.way.one mut&.solve(a, b, x, this*.is_definite, goal, options) }
+        .two do { return this*.way.two mut&.solve(a, b, x, this*.is_definite, goal, options) }
+        .three do { return this*.way.three mut&.solve(a, b, x, this*.is_definite, goal, options) }
+    }
+};
+
+// Whether the matrix isn't singular, which an answer alone can't tell: a body that is free to
+// turn, with loads that don't turn it, has an answer, and others. So a right side is taken that
+// has something of everything, large and small. A part of it then has no answer, unless `x` is
+// larger than `most` times as large.
+Steps.is_regular := proc(this: *mut Self, a: Allocator, x: *mut []f64, most: f64, options: Options) -> Result(Error, bool) {
+    n := x.len;
+    root := math.sqrt(f64.from(n));
+    b := try room(a, f64, n);
+    defer freed(a, b);
+    r := std.random.Xoshiro256.new(1);
+    random := r mut&.random();
+    for y: in b { y* = 1.0 }
+    size: usize = 1;
+    while size < n {
+        sign := 1.0;
+        for y: in b, i: in 0.. {
+            if i % size == 0 { sign = 1.0 if random.boolean() else -1.0 }
+            y* += sign;
+        }
+        size *= 4;
+    }
+    end := try this.go(a, b, x, .{ .left = 0.1 / root, .norm = 0.0, .steps = this*.patience }, options);
+    sum := 0.0;
+    for y: in x { sum += y* * y* }
+    return end.is_done and this*.norm * math.sqrt(sum) < most;
+};
+
+with T: type {
+    // One answer. False when it takes too long, or when there may be none.
+    Steps.solve := proc(this: *mut Self, a: Allocator, b: *[]T, x: *mut []T, options: Options) -> Result(Error, bool) {
+        n := this*.points.unknowns.len;
+        numbers := try room(a, f64, 2 * n);
+        defer freed(a, numbers);
+        (right:, y:) = (numbers[..n], numbers[n..]);
+        largest := 0.0;
+        for i: in this*.points.unknowns, z: in right {
+            z* = f64.from(b[i*]*) * this*.rows[i*]* if i* != NONE else 0.0;
+            largest = math.max(largest, math.abs(z*));
+        }
+        for z: in y { z* = 0.0 }
+        // (so that no square is too large or too small)
+        scale := solving.power(f64, -((i64.bitcast(largest) >> 52) - 1023)) if largest > 0.0 else 1.0;
+        for z: in right { z* *= scale }
+        if !this*.is_sure {
+            this*.is_sure = try this.is_regular(a, y, 0.01 / measuring.epsilon(T), options);
+            if !this*.is_sure { return false }
+            for z: in y { z* = 0.0 }
+        }
+        goal: steps.Goal = .{ .left = LEFT * measuring.epsilon(T), .norm = this*.norm, .steps = this*.patience };
+        end := try this.go(a, right, y, goal, options);
+        if !end.is_done { return false }
+        for i: in this*.points.unknowns, z: in y {
+            if i* != NONE { x[i*]* = T.from(z* / scale * this*.columns[i*]*) }
+        }
+        return solving.is_finite(x);
+    };
+
+    // The steps for `m`, if they look like the faster way to `answers` answers.
+    if_faster := proc(a: Allocator, m: Sparse(T), answers: usize, options: Options) -> Result(Error, ?Steps) {
+        n := m.shape[0];
+        if n < LARGE or n != m.shape[1] or !solving.is_finite(m.items) { return null }
+        spread := try points.spread_of(a, m);
+        defer freed(a, spread.order);
+        many := f64.from(answers);
+        items := f64.from(m.items.len);
+        squares := items / f64.from(spread.size * spread.size);
+        apart := MULTIPLICATION * spread.work + UNKNOWN * f64.from(n) + FACTOR * spread.items * many;
+        if 4.0 * spread.work > solving.CUTTING * items { apart += ORDER * squares }
+        by_steps := 0.5 * (items + squares) * (LAYER + STEPS * many);
+        if !(try solving.may_be_definite(a, m)) {
+            apart *= OTHER;
+            by_steps *= OTHER;
+        }
+        if apart < WORTH * by_steps { return null }
+        // (as they are numbered, if neighbours have numbers that aren't far from each other)
+        order: *[]u32 = spread.order if try points.is_scattered(a, m, spread.order) else spread.order[..0];
+        return begin(a, m, order, apart / by_steps, options);
+    };
+
+    // Gets ready to solve the system for one right side after the other. A singular one isn't
+    // an error, solving it is.
+    Sparse(T).solver := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, SparseSolver(T)) {
+        out: SparseSolver(T) = .{ };
+        out.steps = try if_faster(a, self, ANSWERS, options);
+        @undo defer out mut&.drop(a);
+        if out.steps != null {
+            out.m = try self.copy(a);
+        } else {
+            out.factors = try self.factor(a, options);
+        }
+        break @undo;
+        return out;
+    };
+
+    SparseSolver(T).drop := proc(this: *mut Self, a: Allocator) {
+        if this*.factors? mut& => f: { f.drop(a) }
+        if this*.steps? mut& => s: { s.drop(a) }
+        if this*.m? mut& => m: { m.drop(a) }
+        this* = undefined;
+    };
+
+    // Another matrix instead, as the next step in time or towards a solution has.
+    SparseSolver(T).renew := proc(this: *mut Self, a: Allocator, m: Sparse(T), options: Options = .{ }) -> Result(Error) {
+        if this*.factors? mut& => f: {
+            if f*.m.shape == m.shape { return f.renew(a, m, options) }
+        }
+        other := try m.solver(a, options);
+        this.drop(a);
+        this* = other;
+        return .ok;
+    };
+}
+
+with T: type, M: usize {
+    // The x of m · x = b, for the solver's matrix `m`: `b` is a vector, or a matrix whose
+    // columns are solved for one by one. `.singular` when there is no solution, or more than
+    // one.
+    SparseSolver(T).solve := proc(this: *mut Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        if this*.steps? mut& => s: {
+            if (try solve_by(s, a, b, options))? => x: { return x }
+            // it takes too long, for this one and so for others
+            this*.factors = try this*.m?.factor(a, options);
+            s.drop(a);
+            this*.steps = null;
+            this*.m? mut&.drop(a);
+            this*.m = null;
+        }
+        return this*.factors?.solve(a, b, options);
+    };
+
+    // The x of self · x = b: `b` is a vector, or a matrix whose columns are solved for one by
+    // one. `.singular` when there is no solution, or more than one.
+    Sparse(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        if self.shape[0] == b.shape[0] {
+            if (try if_faster(a, self, 1 if M == 1 else b.shape[M - 1], options))? => found: {
+                s := found;
+                defer s mut&.drop(a);
+                if (try solve_by(s mut&, a, b, options))? => x: { return x }
+            }
+        }
+        f := try self.factor(a, options);
+        defer f mut&.drop(a);
+        return f.solve(a, b, options);
+    };
+
+    // Null when it takes too long.
+    solve_by := proc(s: *mut Steps, a: Allocator, b: Array(T, M), options: Options) -> Result(Error, ?Array(T, M)) {
+        n := s*.rows.len;
+        if b.shape[0] != n { return .shape_mismatch }
+        out := try Array(T, M).new(a, b.shape);
+        @undo defer out mut&.drop(a);
+        many := 1 if M == 1 else b.shape[M - 1];
+        work := try room(a, T, 2 * n);
+        defer freed(a, work);
+        (one:, x:) = (work[..n], work[n..]);
+        for c: in 0..many {
+            for i: in 0..n { one[i]* = (b.data + isize.from(i) * b.strides[0] + isize.from(c) * (0 if M == 1 else b.strides[M - 1]))[0]* }
+            if !solving.is_finite(one) { return .not_finite }
+            if !(try s.solve(a, one, x, options)) { return null }
+            for i: in 0..n { out.memory[i * many + c]* = x[i]* }
+        }
+        break @undo;
+        return out;
+    };
+}

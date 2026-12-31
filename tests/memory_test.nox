@@ -6,6 +6,9 @@ sci := import("../sci.nox");
 cut_up := import("../sci/cuts.nox").cut_up;
 nets := import("nets.nox");
 Pattern := import("../sci/pattern.nox").Pattern;
+points := import("../sci/points.nox");
+sparse := import("../sci/sparse.nox");
+sparse_steps := import("../sci/sparse_steps.nox");
 math := std.math;
 testing := std.testing;
 Allocator := std.mem.Allocator;
@@ -16,7 +19,7 @@ Error := union { std: std.Error, sci: sci.Error };
 // Runs `work` with memory for one allocation, for two, and so on, until it
 // succeeds.
 run_short := proc(work: proc(a: Allocator) -> Result(sci.Error)) -> Result(Error) {
-    for room: usize in 0..1000 {
+    for room: usize in 0..2000 {
         failing := std.heap.FailingAllocator.new(testing.allocator, room);
         switch work(failing mut&.allocator()) {
             .ok do {
@@ -96,6 +99,33 @@ if_way := proc(l: Allocator, m: sci.Sparse(f64), other: sci.Sparse(f64), way: us
         3 do { return m.take(l, 1, [5, 3, 3]&) }
         else { return m.filter(l, proc(row:, column:, x:) -> { return row > column }) }
     }
+};
+
+test_steps := proc() -> Result(Error) {
+    a := testing.allocator;
+    for which: in 0..3 {
+        m := try nets.solid(f64, a, 6) if which == 2 else try nets.grid(f64, a, 9, 3, 0.5 * f64.from(which));
+        defer m mut&.drop(a);
+        b := try Vector(f64).full(a, [m.shape[0]], 1.0);
+        defer b mut&.drop(a);
+        try run_short(proc(l:) -> {
+            spread := try points.spread_of(l, m);
+            defer sparse.freed(l, spread.order);
+            _ = try points.is_scattered(l, m, spread.order);
+            s := (try sparse_steps.begin(l, m, spread.order, 100.0, .{ }))? orelse return .no_convergence;
+            defer s mut&.drop(l);
+            x := (try sparse_steps.solve_by(s mut&, l, b, .{ }))? orelse return .no_convergence;
+            x mut&.drop(l);
+            return .ok;
+        });
+    }
+    return run_short(proc(l:) -> {
+        x := try sci.solve_by_steps(l, [1.0, 2.0, 3.0]&, proc(x:, out:) -> {
+            for y: in x, z: in out, i: in 1.. { z* = y* * f64.from(i) }
+        });
+        x mut&.drop(l);
+        return .ok;
+    });
 };
 
 test_equations := proc() -> Result(Error) {

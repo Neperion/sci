@@ -50,6 +50,18 @@ ring = sparse.diags_array([-1.0, -1, 2, -1, -1], offsets=[-49, -1, 0, 1, 49], sh
 say("50 pipes in a ring, 1 flows in", lambda: linalg.spsolve(ring, np.eye(50)[0])[[0, -1]])
 steep = sparse.diags_array([-10.1, 1], offsets=[-1, 0], shape=(400, 400), format="csc")
 say("each 10.1 times the last, all .1", lambda: linalg.spsolve(steep, steep @ np.full(400, 0.1))[[0, -1]])
+def row(wind):
+    return sparse.diags_array([-1.0 - wind, 2, -1 + wind], offsets=[-1, 0, 1], shape=(1000, 1000), format="csr")
+def by_steps(m, b, places):
+    x, info = linalg.cg(m, b)
+    return f"{x[places]}, info is {info}"
+ease = np.where(np.arange(30) // 10 % 2 == 1, 1e-4, 1.0)
+between = 2 * ease[1:] * ease[:-1] / (ease[1:] + ease[:-1])
+across = sparse.diags_array([-1.0, np.r_[1, np.full(28, 2.0), 1], -1.0], offsets=[-1, 0, 1], shape=(30, 30))
+upwards = sparse.diags_array([-between, np.r_[2 * ease[0], between] + np.r_[between, 0], -between], offsets=[-1, 0, 1])
+layers = (sparse.kron(upwards, sparse.eye_array(30)) + sparse.kron(sparse.diags_array(ease), across)).tocsr()
+say("above layers of felt, 1", lambda: by_steps(layers, layers @ np.ones(900), -1))
+say("not symmetric, 1 at both ends", lambda: by_steps(row(0.5), row(0.5) @ np.ones(1000), [0, -1]))
 say("symmetric but for rounding: is", lambda: "LU, as every matrix")
 
 from scipy.integrate import solve_ivp

@@ -15,7 +15,7 @@
 // An item that is held may be 0 too: a matrix whose numbers change keeps its places, and what
 // was found out about them is good for the next one (`SparseFactors.renew`).
 
-export { Entry, Sparse, SparseRow, freed, room }
+export { Entry, Sparse, SparseRow, freed, room, sort_rows }
 
 std := import("std.nox");
 builtin := import("builtin");
