@@ -1,0 +1,349 @@
+// Lowest points: of functions whose lowest points are known, in every size, with limits, with
+// noise, and of those that have none.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+problems := import("problems.nox");
+math := std.math;
+testing := std.testing;
+expect := testing.expect;
+Error := union { std: std.Error, sci: sci.Error };
+
+expect_near := proc(found: f64, right: f64, off: f64) -> Result(Error) {
+    if !(math.abs(found - right) <= off) {
+        println(f"{found} instead of {right}, off by {math.abs(found - right)#.3e} and not {off#.1e}");
+        return .{ .err = .{ .std = testing.fail() } };
+    }
+    return .ok;
+};
+
+with T: type {
+    // The error that must come out.
+    expect_error := proc(result: Result(sci.Error, T), right: sci.Error) -> Result(Error) {
+        switch result {
+            .ok do { return .{ .err = .{ .std = testing.fail() } } }
+            .err => e: do { try expect(e == right) }
+        }
+        return .ok;
+    };
+}
+
+// A long, bent valley with its lowest point at (1, 1) (Rosenbrock 1960).
+valley := proc(x: *[]f64) -> f64 {
+    (p:, q:) = (x[1]* - x[0]* * x[0]*, 1.0 - x[0]*);
+    return 100.0 * p * p + q * q;
+};
+
+// The same with its slopes, for any even number of numbers: a valley for each pair.
+valleys := proc(x: *[]f64, slopes: *mut []f64) -> f64 {
+    sum := 0.0;
+    for i: in 0..x.len / 2 {
+        (p:, q:) = (x[2 * i + 1]* - x[2 * i]* * x[2 * i]*, 1.0 - x[2 * i]*);
+        sum += 100.0 * p * p + q * q;
+        slopes[2 * i]* = -400.0 * p * x[2 * i]* - 2.0 * q;
+        slopes[2 * i + 1]* = 200.0 * p;
+    }
+    return sum;
+};
+
+test_classic_problems := proc() -> Result(Error) {
+    a := testing.allocator;
+    total: usize = 0;
+    for p: in problems.all& {
+        height := proc(x: *[]f64) -> f64 {
+            r: [40]f64 = [0.0].repeat(40);
+            p*.offs*(x, r mut&[..p*.count]);
+            sum := 0.0;
+            for v: in r&[..p*.count] { sum += v* * v* }
+            return sum;
+        };
+        low := try sci.minimize(a, p*.start, height);
+        defer low mut&.drop(a);
+        lowest := p*.lowest;
+        // (it has another lowest point, which is where one comes to from there)
+        if p*.name.eq("trigonometric 10"&) { lowest = 2.795056121876e-5 }
+        try expect_near(low.value, lowest, 1e-9 * math.max(lowest, 1.0));
+        try expect(height(low.x.memory) == low.value);
+        total += low.asked;
+    }
+    // (it was 13,700 when this was written)
+    try expect(total < 20_000);
+    return .ok;
+};
+
+test_every_size := proc() -> Result(Error) {
+    a := testing.allocator;
+    // (how large the numbers are, how large the heights, and how high it lies)
+    cases: [9][4]f64 = [
+        [1.0, 1.0, 1.0, 0.0],
+        [1.0, 1.0, 1e-10, 0.0],
+        [1.0, 1.0, 1e10, 0.0],
+        [1e-6, 1e-6, 1.0, 0.0],
+        [1e6, 1e6, 1.0, 0.0],
+        [1e6, 1e-6, 1.0, 0.0],
+        [1e-100, 1e100, 1e-50, 0.0],
+        [1.0, 1.0, 1.0, 1e6],
+        [1.0, 1.0, -1.0, 0.0],
+    ];
+    for c: in cases {
+        // (the last one goes down without end)
+        sizes: [2]f64 = [c[0], c[1]];
+        low := sci.minimize(a, [-1.2 * c[0], c[1]]&, proc(x:) -> { return c[2] * valley([x[0]* / sizes[0], x[1]* / sizes[1]]&) + c[3] });
+        if c[2] < 0.0 {
+            try expect_error(low, .no_minimum);
+            continue;
+        }
+        found := try low;
+        defer found mut&.drop(a);
+        // (with 1e6 below it the last 6 digits of the heights are gone)
+        off := 1e-5 if c[3] > 0.0 else 1e-7;
+        try expect_near(found.x.at([0]) / c[0], 1.0, off);
+        try expect_near(found.x.at([1]) / c[1], 1.0, 2.0 * off);
+    }
+    return .ok;
+};
+
+test_with_slopes := proc() -> Result(Error) {
+    a := testing.allocator;
+    for n: usize in [2, 50, 1000, 20000] {
+        start := try sci.Vector(f64).build(a, [n], proc(at:) -> { return -1.2 + 0.1 * f64.from(at[0] % 7) });
+        defer start mut&.drop(a);
+        low := try sci.minimize_with_slopes(a, start.memory, valleys);
+        defer low mut&.drop(a);
+        for x: in low.x.memory { try expect_near(x*, 1.0, 1e-7) }
+        try expect(low.asked < 300);
+    }
+    // One sign wrong, and one number forgotten.
+    try expect_error(sci.minimize_with_slopes(a, [-1.2, 1.0]&, proc(x:, slopes:) -> {
+        height := valleys(x, slopes);
+        slopes[1]* = -slopes[1]*;
+        return height;
+    }), .wrong_slopes);
+    try expect_error(sci.minimize_with_slopes(a, [-1.2, 1.0]&, proc(x:, slopes:) -> {
+        height := valleys(x, slopes);
+        slopes[0]* = 0.0;
+        return height;
+    }), .wrong_slopes);
+    return .ok;
+};
+
+test_limits := proc() -> Result(Error) {
+    a := testing.allocator;
+    // (which limits, and where the lowest point within them is)
+    cases: [5][6]f64 = [
+        [-f64.inf, 0.5, -f64.inf, f64.inf, 0.5, 0.25],
+        [1.5, f64.inf, -f64.inf, f64.inf, 1.5, 2.25],
+        [-2.0, 2.0, -f64.inf, 0.25, 0.505, 0.25],
+        [0.0, 3.0, 0.0, 3.0, 1.0, 1.0],
+        [0.7, 0.7, 0.0, 3.0, 0.7, 0.49],
+    ];
+    for c: in cases {
+        (least:, most:) = ([c[0], c[2]], [c[1], c[3]]);
+        beyond: usize = 0;
+        count := beyond mut&;
+        low := try sci.minimize(a, [-1.2, 1.0]&, proc(x:) -> {
+            if x[0]* < c[0] or x[0]* > c[1] or x[1]* < c[2] or x[1]* > c[3] { count* += 1 }
+            return valley(x);
+        }, .{ .least = least&, .most = most& });
+        defer low mut&.drop(a);
+        try expect(beyond == 0);
+        // (the third case: where the slope along the limit is 0, to three digits)
+        off := 1e-3 if c[4] == 0.505 else 1e-7;
+        try expect_near(low.x.at([0]), c[4], off);
+        try expect_near(low.x.at([1]), c[5], 2.0 * off);
+        // The same with slopes.
+        same := try sci.minimize_with_slopes(a, [-1.2, 1.0]&, valleys, .{ .least = least&, .most = most& });
+        defer same mut&.drop(a);
+        try expect_near(same.x.at([0]), low.x.at([0]), 1e-6);
+        try expect_near(same.x.at([1]), low.x.at([1]), 1e-6);
+    }
+    // Every number at a limit.
+    low := try sci.minimize(a, [0.5].repeat(6)&, proc(x:) -> {
+        sum := 0.0;
+        for i: in 0..x.len { sum += x[i]* * f64.from(i + 1) }
+        return sum;
+    }, .{ .least = [0.25].repeat(6)&, .most = [1.0].repeat(6)& });
+    defer low mut&.drop(a);
+    for x: in low.x.memory { try expect(x* == 0.25) }
+    return .ok;
+};
+
+test_noise := proc() -> Result(Error) {
+    a := testing.allocator;
+    for noise: f64 in [1e-12, 1e-9, 1e-6] {
+        low := try sci.minimize(a, [-1.2, 1.0]&, proc(x:) -> {
+            return 1.0 + valley(x) + noise * f64.from((u64.bitcast(x[0]*) ^ u64.bitcast(x[1]*)) % 1009) / 1009.0;
+        });
+        defer low mut&.drop(a);
+        // The valley isn't higher by more than some times the noise.
+        try expect_near(valley(low.x.memory), 0.0, 100.0 * noise);
+    }
+    return .ok;
+};
+
+// Noise as programs make it: waves far shorter than a step, and numbers rounded to a few digits.
+test_kinds_of_noise := proc() -> Result(Error) {
+    a := testing.allocator;
+    bowl := proc(x: *[]f64) -> f64 { return (x[0]* - 1.0) * (x[0]* - 1.0) + 3.0 * (x[1]* - 2.0) * (x[1]* - 2.0) + x[0]* * x[1]* + 10.0 };
+    for noise: in [1e-2, 1e-4, 1e-6, 1e-8, 1e-10] {
+        waves := try sci.minimize(a, [5.0, -3.0]&, proc(x:) -> { return bowl(x) * (1.0 + noise * math.sin(1e9 * (x[0]* + 7.0 * x[1]*))) });
+        defer waves mut&.drop(a);
+        rounded := try sci.minimize(a, [5.0, -3.0]&, proc(x:) -> { return math.round(bowl(x) / (10.0 * noise)) * (10.0 * noise) });
+        defer rounded mut&.drop(a);
+        // (it is lowest at (0, 2))
+        for low: in [waves.x, rounded.x] {
+            try expect_near(low.at([0]), 0.0, 10.0 * math.sqrt(noise));
+            try expect_near(low.at([1]), 2.0, 10.0 * math.sqrt(noise));
+        }
+    }
+    return .ok;
+};
+
+// The lowest point of a function of one number, from a start.
+lands_at := proc(start: f64, right: f64, off: f64, f: proc(x: f64) -> f64) -> Result(Error) {
+    low := try sci.minimize(testing.allocator, [start]&, proc(x:) -> { return f(x[0]*) });
+    defer low mut&.drop(testing.allocator);
+    return expect_near(low.x.at([0]), right, off);
+};
+
+test_shapes_of_ground := proc() -> Result(Error) {
+    a := testing.allocator;
+    try lands_at(3.0, 1.0, 1e-8, proc(x:) -> { return x - math.log(x) });
+    // On top of a hill, on a flat place, in a corner, and very flat.
+    try lands_at(0.0, math.pi, 1e-8, proc(x:) -> { return math.cos(x) });
+    try lands_at(0.0, 1.0, 1e-8, proc(x:) -> { return x * x * x * (3.0 * x - 4.0) });
+    try lands_at(5.0, 2.0, 1e-8, proc(x:) -> { return math.abs(x - 2.0) });
+    try lands_at(3.0, 1.0, 1e-3, proc(x:) -> { return math.pow(x - 1.0, 4.0) });
+    // Lowest everywhere from 1 on.
+    flat := try sci.minimize(a, [-5.0]&, proc(x:) -> { return math.max(0.0, 1.0 - x[0]*) });
+    defer flat mut&.drop(a);
+    try expect(flat.value == 0.0);
+    // A saddle: the slope is 0 where it begins.
+    saddle := try sci.minimize(a, [0.0, 0.0]&, proc(x:) -> { return x[0]* * x[0]* - x[1]* * x[1]* + math.pow(x[1]*, 4.0) });
+    defer saddle mut&.drop(a);
+    try expect_near(saddle.value, -0.25, 1e-12);
+    // One of them has no effect.
+    unused := try sci.minimize(a, [1.0, 7.0]&, proc(x:) -> { return x[0]* * x[0]* });
+    defer unused mut&.drop(a);
+    try expect_near(unused.x.at([0]), 0.0, 1e-7);
+    return .ok;
+};
+
+test_no_minimum := proc() -> Result(Error) {
+    a := testing.allocator;
+    try expect_error(sci.minimize(a, [0.0]&, proc(x:) -> { return -x[0]* }), .no_minimum);
+    try expect_error(sci.minimize(a, [0.0]&, proc(x:) -> { return math.exp(-x[0]*) }), .no_minimum);
+    try expect_error(sci.minimize(a, [0.0]&, proc(x:) -> { return 1.0 + math.exp(-x[0]*) }), .no_minimum);
+    try expect_error(sci.minimize(a, [1.0]&, proc(x:) -> { return 1.0 / x[0]* }), .no_minimum);
+    try expect_error(sci.minimize(a, [1.0, 1.0]&, proc(x:) -> { return x[0]* * x[0]* - x[1]* * x[1]* }), .no_minimum);
+    // What was asked for makes no sense.
+    try expect_error(sci.minimize(a, [f64.nan]&, proc(x:) -> { return x[0]* }), .not_finite);
+    try expect_error(sci.minimize(a, [-1.0]&, proc(x:) -> { return math.log(x[0]*) }), .not_finite);
+    try expect_error(sci.minimize(a, [1.0, 2.0]&, valley, .{ .least = [0.0]& }), .shape_mismatch);
+    try expect_error(sci.minimize(a, [1.0, 2.0]&, valley, .{ .least = [0.0, 3.0]&, .most = [0.0, 2.0]& }), .not_finite);
+    none := try sci.minimize(a, []&, proc(_x:) -> { return 4.0 });
+    defer none mut&.drop(a);
+    try expect(none.value == 4.0);
+    return .ok;
+};
+
+// Random bowls, some of them long and narrow.
+test_bowls := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(5);
+    g := r mut&.random();
+    for turn: usize in 0..40 {
+        n := 1 + turn % 9;
+        // (the squares of the distances from `n` slanted planes that meet in one point)
+        planes: [81]f64 = undefined;
+        middle: [9]f64 = undefined;
+        for x: in planes mut& { x* = 2.0 * g.float(f64) - 1.0 }
+        for i: in 0..n { planes[i * n + i] += 3.0 }
+        for x: in middle mut& { x* = 20.0 * g.float(f64) - 10.0 }
+        steep := math.pow(10.0, 3.0 * f64.from(turn % 4) / 3.0);
+        low := try sci.minimize(a, [0.0].repeat(9)&[..n], proc(x:) -> {
+            sum := 0.0;
+            for i: in 0..n {
+                off := 0.0;
+                for j: in 0..n { off += planes[i * n + j] * (x[j]* - middle[j]) }
+                sum += off * off * (steep if i == 0 else 1.0);
+            }
+            return sum;
+        });
+        defer low mut&.drop(a);
+        for i: in 0..n { try expect_near(low.x.at([i]), middle[i], 1e-5) }
+    }
+    return .ok;
+};
+
+// Where a function is 0, searched from both ends, with at most so many questions each.
+crosses_at := proc(from: f64, to: f64, right: f64, off: f64, most: usize, f: proc(x: f64) -> f64) -> Result(Error) {
+    asked: usize = 0;
+    count := asked mut&;
+    look := proc(x: f64) -> f64 {
+        count* += 1;
+        return f(x);
+    };
+    try expect_near(try sci.find_zero(from, to, look), right, off);
+    try expect_near(try sci.find_zero(to, from, look), right, off);
+    try expect(asked <= 2 * most);
+    return .ok;
+};
+
+test_find_zero := proc() -> Result(Error) {
+    try crosses_at(0.0, 1.0, 0.7390851332151607, 2e-16, 9, proc(x:) -> { return math.cos(x) - x });
+    try crosses_at(0.0, 7.0, 0.8316604237910569, 4e-16, 16, proc(x:) -> { return x - 0.99 * math.sin(x) - 0.1 });
+    try crosses_at(-1.0, 4.0, 0.0, 1e-30, 50, proc(x:) -> { return math.pow(x, 9.0) });
+    try crosses_at(0.0, 1.0, 1e-12, 1e-27, 9, proc(x:) -> { return x - 1e-12 });
+    try crosses_at(-100.0, 700.0, 23.025850929940457, 8e-15, 30, proc(x:) -> { return math.exp(x) - 1e10 });
+    // From one end of the numbers to the other, and from where it is infinite.
+    try crosses_at(1e-300, 1e300, math.exp(-500.0), 1e-229, 40, proc(x:) -> { return math.log(x) + 500.0 });
+    try crosses_at(0.0, 1e9, 1.0, 3e-16, 50, proc(x:) -> { return math.log(x) });
+    // Where it jumps over 0.
+    try crosses_at(0.0, 1.0, 0.3, 1e-16, 60, proc(x:) -> { return -1.0 if x < 0.3 else 1.0 });
+    // Where it runs off to infinity there is none.
+    try expect_error(sci.find_zero(-1.0, 2.0, proc(x:) -> { return 1.0 / x }), .no_solution);
+    try expect_error(sci.find_zero(1.0, 2.0, proc(x:) -> { return math.tan(x) }), .no_solution);
+    try expect_error(sci.find_zero(1.0, 2.0, proc(x:) -> { return x }), .no_sign_change);
+    try expect_error(sci.find_zero(-1.0, 2.0, proc(x:) -> { return math.sqrt(x) - 1.0 }), .not_finite);
+    try expect_error(sci.find_zero(0.0, f64.inf, proc(x:) -> { return x - 1.0 }), .not_finite);
+    return .ok;
+};
+
+test_find_zeros := proc() -> Result(Error) {
+    a := testing.allocator;
+    waves := try sci.find_zeros(a, 0.0, 20.0, proc(x:) -> { return math.sin(x) });
+    defer waves mut&.drop(a);
+    try expect(waves.len() == 7);
+    for i: in 0..7 { try expect_near(waves.at([i]), f64.from(i) * math.pi, 1e-14) }
+    // Two close to each other, and one that only touches 0.
+    three := try sci.find_zeros(a, -2.0, 3.0, proc(x:) -> { return (x - 1.0) * (x - 1.001) * (x + 1.234) });
+    defer three mut&.drop(a);
+    try expect(three.len() == 3);
+    for i: in 0..3, right: in [-1.234, 1.0, 1.001] { try expect_near(three.at([i]), right, 1e-12) }
+    two := try sci.find_zeros(a, -2.0, 3.0, proc(x:) -> { return (x - 1.0) * (x - 1.0) * (x + 1.234) });
+    defer two mut&.drop(a);
+    try expect(two.len() == 2);
+    try expect_near(two.at([1]), 1.0, 1e-7);
+    // The tangent has three, and four places where it jumps from one infinity to the other.
+    tangent := try sci.find_zeros(a, -5.0, 5.0, proc(x:) -> { return math.tan(x) });
+    defer tangent mut&.drop(a);
+    try expect(tangent.len() == 3);
+    none := try sci.find_zeros(a, 0.0, 1.0, proc(x:) -> { return x + 1.0 });
+    defer none mut&.drop(a);
+    try expect(none.len() == 0);
+    return .ok;
+};
+
+test_find_lowest := proc() -> Result(Error) {
+    // (two valleys, of which the second is deeper)
+    waves := try sci.find_lowest(2.7, 7.5, proc(x:) -> { return math.sin(x) + math.sin(10.0 * x / 3.0) });
+    try expect_near(waves.x, 5.145735274, 1e-8);
+    try expect_near(waves.value, -1.8995993491521123, 1e-14);
+    try expect_near((try sci.find_lowest(5.0, 0.0, proc(x:) -> { return x * x - 3.0 * x })).x, 1.5, 1e-8);
+    try expect((try sci.find_lowest(1.0, 5.0, proc(x:) -> { return x })).x == 1.0);
+    try expect((try sci.find_lowest(1.0, 5.0, proc(x:) -> { return -x })).x == 5.0);
+    try expect_near((try sci.find_lowest(0.0, 100.0, proc(x:) -> { return x - math.log(x) })).x, 1.0, 1e-7);
+    try expect_error(sci.find_lowest(0.0, 1.0, proc(_x:) -> { return f64.nan }), .not_finite);
+    return .ok;
+};

@@ -22,6 +22,11 @@ Error := union {
     unordered:,                  // times that go up and down
     too_steep:,                  // the rates grow without end, or jump
     endless:,                    // what `until` waits for, or a jump of the rates, happens again and again at once
+    no_minimum:,                 // it goes down without end
+    no_sign_change:,             // the function has the same sign at both ends
+    no_solution:,                // no place was found where all are 0
+    undetermined:,               // fewer numbers than unknowns, or they don't tell some of them
+    wrong_slopes:,               // the slopes given aren't those of the function
     no_convergence:,             // the steps to the answer didn't come to an end
     npy: npy.Error,              // a file couldn't be read or written
 };
@@ -44,6 +49,11 @@ Error.describe := proc(self: Self) -> *str {
         .unordered do { return "the times go up and down"& }
         .too_steep do { return "the rates grow without end, or jump"& }
         .endless do { return "it happens again and again at once"& }
+        .no_minimum do { return "it goes down without end"& }
+        .no_sign_change do { return "the function has the same sign at both ends"& }
+        .no_solution do { return "no place was found where it is 0"& }
+        .undetermined do { return "the numbers don't tell all the unknowns"& }
+        .wrong_slopes do { return "the slopes aren't those of the function"& }
         .no_convergence do { return "no answer was found in a reasonable number of steps"& }
         .npy => e: do { return e.describe() }
     }

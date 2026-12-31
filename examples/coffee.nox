@@ -1,0 +1,31 @@
+// How fast a cup of coffee cools down: a curve that isn't a line, through measurements, and how
+// sure its parameters are.
+//
+//   nox run examples/coffee.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    // degrees, every five minutes, by a thermometer that is off by half a degree (made up)
+    minutes: [10]f64 = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0];
+    degrees: [10]f64 = [84.6, 74.0, 65.0, 57.9, 51.3, 46.6, 42.4, 38.0, 35.6, 33.3];
+
+    // It gets as warm as the room, always by the same part of what is left. How warm the room is,
+    // how much warmer the coffee was, and how fast that goes: a guess is enough to begin with.
+    cooling := proc(minute: *f64, p: *[]f64) -> f64 { return p[0]* + p[1]* * math.exp(-p[2]* * minute*) };
+    fitted := try sci.fit(a, minutes&, degrees&, [20.0, 50.0, 0.1]&, cooling, .{ .errors = [0.5].repeat(10)& });
+    defer fitted mut&.drop(a);
+
+    (p:, off:) = (fitted.parameters, fitted.errors);
+    println(f"the room has {p.at([0])#.1} degrees, give or take {off.at([0])#.1}");
+    println(f"half of the rest is gone every {math.log(2.0) / p.at([2])#.1} minutes");
+    println(f"the measurements are {fitted.left#.2} times as far from the curve as the thermometer explains");
+
+    // When to drink it: where the curve gets to 60 degrees.
+    when := try sci.find_zero(0.0, 45.0, proc(minute:) -> { return cooling(minute&, p.memory) - 60.0 });
+    println(f"60 degrees after {when#.1} minutes");
+    return .ok;
+};

@@ -1,0 +1,1283 @@
+// Places where many numbers are as close to 0 as they can be, all together: the engine under
+// fitting curves (`fit`), systems of equations (`solve_equations`) and `minimize_squares`.
+//
+// Each step takes the numbers for straight lines and goes to where the sum of their squares is
+// the least, but not farther than such steps were right before (Levenberg 1944, Marquardt 1963;
+// the search for the length as in MINPACK, Moré 1978). With as many numbers as unknowns such a
+// step can be cut in a way that takes far less time (`shorten`), and a system of equations is
+// tried both ways.
+
+export { Curve, Offs, Solution, Squares, minimize_squares, no_offs, solve_equations }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+dots := import("dots.nox");
+dot := dots.dot;
+add := dots.add;
+minimize := import("minimize.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Vector := array.Vector;
+Result := std.Result;
+Error := errors.Error;
+Minimum := minimize.Minimum;
+MinimizeOptions := minimize.MinimizeOptions;
+
+// How far each of the numbers is from 0 at a place.
+Offs := proc(x: *[]f64, offs: *mut []f64);
+
+// Where some numbers are all 0, and how often they were asked for.
+Solution := struct {
+    x: Vector(f64),
+    asked: usize,
+};
+
+Solution.drop := proc(self: *mut Self, a: Allocator) {
+    self*.x mut&.drop(a);
+    self* = undefined;
+};
+
+// The height of a curve at a place, with these parameters.
+Curve := proc(P: type) -> type { return proc(place: *P, parameters: *[]f64) -> f64 };
+
+no_curve := proc(_place: *f64, _parameters: *[]f64) -> f64 { return 0.0 };
+no_places: *[]f64 = []&;
+no_offs := proc(_x: *[]f64, _offs: *mut []f64) { };
+
+// How many corrections are kept before there is a new triangle.
+MOST_KEPT: usize = 12;
+
+// The last digits of a float.
+ULP := 0x1p-52;
+
+// Searches for the place where the sum of the squares of `count` numbers is the least, beginning
+// at `start`. (`value` is this sum.)
+minimize_squares := proc(a: Allocator, start: *[]f64, count: usize, offs: Offs, options: MinimizeOptions = .{ }) -> Result(Error, Minimum) {
+    out := try Vector(f64).from(a, [start.len], start);
+    @undo defer out mut&.drop(a);
+    s := try Squares.make(a, out.memory, count, options);
+    defer s mut&.drop(a);
+    try s mut&.go(offs, no_places, no_curve);
+    break @undo;
+    return .{ .x = out, .value = s.value, .asked = s.asked };
+};
+
+// Searches for a place where as many numbers as there are unknowns are all 0, beginning at
+// `start`: a system of equations, each written as what should be 0.
+//
+//   // where a circle and a parabola meet
+//   meet := try sci.solve_equations(a, [1.0, 1.0]&, proc(x:, off:) -> {
+//       off[0]* = x[0]* * x[0]* + x[1]* * x[1]* - 4.0;
+//       off[1]* = x[1]* - x[0]* * x[0]*;
+//   });
+solve_equations := proc(a: Allocator, start: *[]f64, offs: Offs, options: MinimizeOptions = .{ }) -> Result(Error, Solution) {
+    out := try Vector(f64).from(a, [start.len], start);
+    @undo defer out mut&.drop(a);
+    s := try Squares.make(a, out.memory, start.len, options);
+    defer s mut&.drop(a);
+    s.is_system = true;
+    // One way, the other, and both once more from elsewhere, so many sizes of each unknown away.
+    // Where one ends at a place that is no solution the other often gets through: it is the largest
+    // of the numbers that leads there, and not each of them as much as the others.
+    SPREADS: [7]f64 = [0.0, 0.0, 1.0, 6.0, 0.2, 40.0, 2.0];
+    for spread: in SPREADS, turn: in 0.. {
+        for x: in out.memory, from: in start, j: in 0..start.len {
+            part := 0.6180339887498949 * f64.from(j + 1 + start.len * turn);
+            part -= math.floor(part) + 0.5;
+            x* = from* + part * spread * (math.abs(from*) if from* != 0.0 else 1.0);
+        }
+        s.is_even = turn % 2 == 0;
+        s.is_quick = s.is_even and options.least.len + options.most.len == 0;
+        for size: in s.sizes { size* = 0.0 }
+        for _ in 0..4 {
+            switch s mut&.go(offs, no_places, no_curve) {
+                .ok do { }
+                .err => e: do {
+                    // (from elsewhere it may be worse, but not where it began)
+                    if turn == 0 and e == .not_finite {
+                        return e;
+                    }
+                    if !s mut&.is_solved(offs) { break }
+                }
+            }
+            if s mut&.is_solved(offs) {
+                break @undo;
+                return .{ .x = out, .asked = s.asked };
+            }
+            // As good as 0 beside what the numbers were at the start, but not beside what they are
+            // now: so again from here, with each number as a part of that.
+        }
+    }
+    return .no_solution;
+};
+
+Squares := struct {
+    // how many unknowns, and how many numbers that should be 0
+    n: usize,
+    m: usize,
+    // for a curve the measured values: how far off is the curve minus these (see `look`)
+    values: *[]f64 = []&,
+    options: MinimizeOptions,
+    memory: *mut []f64,
+    order: *mut []usize,
+    // where it is and how far off it is there; the same for the place that is tried
+    x: *mut []f64,
+    offs: *mut []f64,
+    new: *mut []f64,
+    new_offs: *mut []f64,
+    value: f64 = 0.0,
+    // how each number changes with each unknown: a run of `m` for each unknown
+    slopes: *mut []f64,
+    // the same turned into a triangle, its diagonal, and `offs` turned along
+    triangle: *mut []f64,
+    diagonal: *mut []f64,
+    turned: *mut []f64,
+    // the triangle with the damping, and its diagonal
+    damped: *mut []f64,
+    damped_diagonal: *mut []f64,
+    y: *mut []f64,
+    w: *mut []f64,
+    // how large each unknown has been lately, how much it changes the numbers, and the step
+    sizes: *mut []f64,
+    scales: *mut []f64,
+    step: *mut []f64,
+    first_step: *mut []f64,
+    // how the slopes themselves change (NL2SOL: Dennis, Gay and Welsch 1981), which matters where
+    // the numbers don't get close to 0; the sums of the slopes times the numbers, before the last
+    // step and after it with the slopes from before
+    bends: *mut []f64,
+    before: *mut []f64,
+    between: *mut []f64,
+    // With as many numbers as unknowns: whether the triangle is still that of the slopes but for
+    // some corrections (`learn`), and these, so that a step takes no new triangle. A correction
+    // adds a column times a row to the slopes; here are what the column is as a step, and the row.
+    is_kept: bool = false,
+    kept: usize = 0,
+    kept_steps: *mut []f64,
+    kept_rows: *mut []f64,
+    has_bends: bool = false,
+    is_bent: bool = false,
+    // how many of `order` are free to move: the others are held by their limits
+    free: usize = 0,
+    // how far a step may go, and what holds it back
+    reach: f64 = 0.0,
+    damping: f64 = 0.0,
+    length: f64 = 0.0,
+    // how much of the numbers is noise, and whether the slopes are measured on both sides
+    noise: f64 = 0.0,
+    // the same for each number
+    noises: *mut []f64,
+    noises_before: *mut []f64,
+    // a sum that is as good as 0
+    enough: f64 = 0.0,
+    is_exact: bool = false,
+    // whether all numbers should be 0, not only their squares add up to as little as possible;
+    // whether each of them counts as much as the others, whatever its size, and what they are
+    // multiplied by for it
+    is_system: bool = false,
+    is_even: bool = false,
+    // whether steps that are too long are cut the quick way (`shorten`), not by damping
+    is_quick: bool = false,
+    // whether a step without any damping hardly moved it and took the numbers to 0
+    is_there: bool = false,
+    weights: *mut []f64,
+    asked: usize = 0,
+    // the sum at the start, how many steps it took, and whether the last one was as long as
+    // those before although the sum didn't get much less
+    first: f64 = 0.0,
+    taken: usize = 0,
+    is_running: bool = false,
+};
+
+Squares.make := proc(a: Allocator, x: *mut []f64, count: usize, options: MinimizeOptions) -> Result(Error, Self) {
+    (n:, m:) = (x.len, count);
+    if options.least.len != 0 and options.least.len != n or options.most.len != 0 and options.most.len != n {
+        return .shape_mismatch;
+    }
+    if m < n {
+        return .undetermined;
+    }
+    if n == 0 {
+        return .empty;
+    }
+    order := try a.alloc(usize, n);
+    @undo defer a.free(order);
+    memory := try a.alloc(f64, 2 * n * m + 2 * n * n + 7 * m + (11 + 2 * MOST_KEPT) * n);
+    for v: in memory { v* = 0.0 }
+    break @undo;
+    rest := memory;
+    take := proc(rest: *mut *mut []f64, count: usize) -> *mut []f64 {
+        out := rest*[..count];
+        rest* = rest*[count..];
+        return out;
+    };
+    s: Self = .{
+        .n = n,
+        .m = m,
+        .options = options,
+        .memory = memory,
+        .order = order,
+        .x = x,
+        .slopes = take(rest mut&, n * m),
+        .triangle = take(rest mut&, n * m),
+        .damped = take(rest mut&, n * n),
+        .offs = take(rest mut&, m),
+        .new_offs = take(rest mut&, m),
+        .turned = take(rest mut&, m),
+        .weights = take(rest mut&, m),
+        .noises = take(rest mut&, m),
+        .noises_before = take(rest mut&, m),
+        .new = take(rest mut&, n),
+        .diagonal = take(rest mut&, n),
+        .damped_diagonal = take(rest mut&, n),
+        .y = take(rest mut&, n),
+        .w = take(rest mut&, n),
+        .sizes = take(rest mut&, n),
+        .scales = take(rest mut&, n),
+        .step = take(rest mut&, n),
+        .first_step = take(rest mut&, n),
+        .bends = take(rest mut&, n * n),
+        .before = take(rest mut&, n),
+        .between = take(rest mut&, n),
+        .kept_steps = take(rest mut&, MOST_KEPT * n),
+        .kept_rows = take(rest mut&, MOST_KEPT * n),
+    };
+    return s;
+};
+
+Squares.drop := proc(self: *mut Self, a: Allocator) {
+    a.free(self*.memory);
+    a.free(self*.order);
+    self* = undefined;
+};
+
+Squares.least := proc.inline(self: *Self, j: usize) -> f64 { return self*.options.least[j]* if self*.options.least.len > 0 else -f64.inf };
+Squares.most := proc.inline(self: *Self, j: usize) -> f64 { return self*.options.most[j]* if self*.options.most.len > 0 else f64.inf };
+Squares.inside := proc.inline(self: *Self, j: usize, x: f64) -> f64 { return math.max(self.least(j), math.min(self.most(j), x)) };
+
+// What of the sum of the squares can't be told from noise.
+Squares.unsure := proc(self: *Self) -> f64 {
+    return self*.noise * (2.0 * math.sqrt(self*.value) + self*.noise) + 0x1p-1000;
+};
+
+with P: type {
+    // How far off it is at `new`: the sum of the squares.
+    Squares.look := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) -> f64 {
+        self*.asked += 1;
+        if self*.values.len > 0 {
+            for place: in places, value: in self*.values, v: in self*.new_offs { v* = curve(place, self*.new) - value* }
+        } else { offs(self*.new, self*.new_offs) }
+        for v: in self*.new_offs, w: in self*.weights { v* *= w* }
+        sum := dot(self*.new_offs, self*.new_offs);
+        return sum if sum == sum else f64.inf;
+    };
+
+    // Searches, beginning at `x`, and has what it found there.
+    Squares.go := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) -> Result(Error) {
+        try self.begin(offs, places, curve);
+        self*.first = self*.value;
+        for turn: in 0..10 {
+            try self.go_down(offs, places, curve);
+            if turn == 9 or self*.is_there or !self.is_lower_beside(offs, places, curve) { break }
+        }
+        if self*.is_running {
+            return .no_minimum;
+        }
+        return .ok;
+    };
+
+    // Asks at the start, and close by for the slopes there.
+    Squares.begin := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) -> Result(Error) {
+        (n:, m:) = (self*.n, self*.m);
+        is_again := dot(self*.sizes, self*.sizes) > 0.0;
+        for j: in 0..n {
+            x := self*.x[j]*;
+            if !(self.least(j) <= self.most(j)) or !(math.abs(x) < f64.inf) {
+                return .not_finite;
+            }
+            self*.x[j]* = self.inside(j, x);
+            self*.new[j]* = self*.x[j]*;
+            self*.sizes[j]* = math.max(self*.sizes[j]*, math.abs(self*.x[j]*));
+            self*.scales[j]* = 0.0;
+        }
+        if self*.values.len == 0 {
+            for w: in self*.weights { w* = 1.0 }
+        }
+        self*.value = self.look(offs, places, curve);
+        if !(self*.value < f64.inf) {
+            return .not_finite;
+        }
+        std.mem.copy(self*.offs, self*.new_offs);
+        self.listen(offs, places, curve);
+        self.measure(offs, places, curve);
+        // (how large one is that begins at 0: so far that it matters)
+        is_off := true;
+        for _ in 0..3 {
+            if !is_off { break }
+            is_off = false;
+            for j: in 0..n {
+                if self*.x[j]* != 0.0 or is_again { continue }
+                column := self*.slopes[j * m..(j + 1) * m];
+                effect := math.sqrt(dot(column, column));
+                size := math.sqrt(self*.value) / effect if effect > 0.0 and self*.value > 0.0 else 1.0;
+                before := self*.sizes[j]* if self*.sizes[j]* > 0.0 else 1.0;
+                if size < 1e-5 * before or size > 1e5 * before { is_off = true }
+                self*.sizes[j]* = size;
+            }
+            if is_off { self.measure(offs, places, curve) }
+        }
+        if self*.is_even {
+            self.even_out();
+            // (`noises` are about 33 times as much)
+            self*.noise = math.max(8.0 * ULP * math.sqrt(f64.from(m)), 0.03 * math.sqrt(dot(self*.noises, self*.noises)));
+        }
+        (self*.is_exact, self*.is_bent, self*.has_bends, self*.is_running, self*.is_kept, self*.is_there) = (false, false, false, false, false, false);
+        self*.enough = 0.25 * self*.noise * self*.noise;
+        (self*.reach, self*.damping, self*.taken) = (0.0, 0.0, 0);
+        for v: in self*.bends { v* = 0.0 }
+        return .ok;
+    };
+
+    // Where some unknowns together change nothing it may be on top of a hill, or on a ridge (as with
+    // two parts of a curve that became the same): whether it is lower a little beside. Then it goes
+    // on from there.
+    Squares.is_lower_beside := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) -> bool {
+        s := self*;
+        self.factor();
+        flat := self.count_flat();
+        if s.value <= self.unsure() or flat == 0 {
+            return false;
+        }
+        if self.is_lower_along(offs, places, curve) {
+            return true;
+        }
+        if flat == 1 {
+            return false;
+        }
+        // On a plain: whether there is a way down from elsewhere on it.
+        _ = self.find_flat(self.first_flat());
+        std.mem.copy(s.before, s.x);
+        std.mem.copy(s.between, s.w);
+        value := s.value;
+        far := self.length_of(s.w);
+        for part: in [1.0, -1.0, 2.0, -2.0] {
+            for j: in 0..s.n { s.new[j]* = self.inside(j, s.before[j]* + s.between[j]* * (part / far)) }
+            at := self.look(offs, places, curve);
+            if at > value + 10.0 * self.unsure() { continue }
+            self.move_on(at);
+            self.measure(offs, places, curve);
+            self.weigh();
+            self.factor();
+            if at < value - 10.0 * self.unsure() or self.is_lower_along(offs, places, curve) {
+                self*.is_exact = false;
+                return true;
+            }
+        }
+        std.mem.copy(s.new, s.before);
+        self.move_on(self.look(offs, places, curve));
+        self.measure(offs, places, curve);
+        self.factor();
+        return false;
+    };
+
+    // Whether it is lower close by along one of the ways that change nothing.
+    Squares.is_lower_along := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) -> bool {
+        s := self*;
+        for at: in 0..s.n {
+            if !self.find_flat(at) { continue }
+            far := self.length_of(s.w);
+            for turn: in 0..6 {
+                part := (0.003 if turn < 2 else (0.03 if turn < 4 else 0.3)) / far;
+                for j: in 0..s.n { s.new[j]* = self.inside(j, s.x[j]* + s.w[j]* * (part if turn % 2 == 0 else -part)) }
+                value := self.look(offs, places, curve);
+                if value < s.value - 10.0 * self.unsure() {
+                    is_running := self*.is_running;
+                    self.move_on(value);
+                    (self*.is_running, self*.is_exact, self*.is_bent) = (is_running, false, false);
+                    self.measure(offs, places, curve);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Step by step to where the sum doesn't get less any more.
+    Squares.go_down := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) -> Result(Error) {
+        (n:, m:) = (self*.n, self*.m);
+        is_fresh := true;
+        updates: usize = 0;
+        last := f64.inf;
+        slow: usize = 0;
+        lowest := self*.value;
+        polished := 0;
+        for _ in 0..500 + 100 * n {
+            if self*.is_system {
+                // (it isn't getting to 0 from here)
+                if self*.value < 0.5 * lowest { (slow, lowest) = (0, self*.value) } else { slow += 1 }
+                if slow > 20 {
+                    return .no_convergence;
+                }
+            }
+            self.weigh();
+            fall := self.find_step();
+            is_near := true;
+            for j: in 0..n {
+                if math.abs(self*.step[j]*) > self*.options.tolerance * self*.sizes[j]* { is_near = false }
+            }
+            unsure := self.unsure();
+            if self*.value == 0.0 or self*.value <= self*.enough and !(self*.is_system and self*.damping == 0.0) {
+                // (as good as 0, as far as anyone can tell)
+                return .ok;
+            }
+            if is_near and self*.is_system and self*.damping == 0.0 {
+                // (after this step and a few more, each for one answer, it is as near as it gets)
+                for j: in 0..n { self*.new[j]* = self.inside(j, self*.x[j]* + self*.step[j]*) }
+                value := self.look(offs, places, curve);
+                is_better := value < self*.value;
+                // (an unknown that got small may still move by more than its own last digits)
+                is_last := polished == 4 or !(value < 1e-4 * self*.value) and self.is_still();
+                if is_better {
+                    if !self*.is_exact { self.learn() }
+                    for v: in self*.turned, old: in self*.offs, new: in self*.new_offs { v* = 1.0 if math.abs(new*) > 1e-3 * math.abs(old*) else 0.0 }
+                    self.move_on(value);
+                }
+                if self*.is_there and is_last {
+                    return .ok;
+                }
+                if self*.is_there {
+                    polished += 1;
+                    continue;
+                }
+                if is_better {
+                    self*.is_there = self.is_nothing(offs);
+                    if self*.is_there { continue }
+                }
+            }
+            if (is_near or fall <= unsure) and !self*.is_exact {
+                self.look_closely(offs, places, curve);
+                (is_fresh, updates, last) = (true, 0, f64.inf);
+                continue;
+            }
+            for j: in 0..n { self*.new[j]* = self.inside(j, self*.x[j]* + self*.step[j]*) }
+            value := self.look(offs, places, curve);
+            fell := self*.value - value;
+            if fall <= unsure or is_near {
+                // The sum doesn't tell any more whether it is better there: the steps do, which must
+                // get shorter.
+                if !(fell >= -4.0 * unsure) or self*.length > 0.5 * last {
+                    return .ok;
+                }
+                last = self*.length;
+                self.move_on(value);
+                if is_near and self*.damping > 0.0 and fall > 100.0 * unsure {
+                    return .no_convergence;
+                }
+                if is_near {
+                    self*.is_there = self*.damping == 0.0 and self*.free == n and math.abs(self*.diagonal[n - 1]*) > 1e-14 * math.abs(self*.diagonal[0]*);
+                    return .ok;
+                }
+                self.measure(offs, places, curve);
+                continue;
+            }
+            ratio := fell / fall;
+            if self*.has_bends {
+                // (which of the two ways to foretell was better)
+                (more:, right:) = (self.bend_along(), fell - fall);
+                (straight:, bent:) = (math.abs(right - more), math.abs(right)) if self*.is_bent else (math.abs(right), math.abs(right + more));
+                if bent * 1.5 < straight { self*.is_bent = true } else if straight * 1.5 < bent { self*.is_bent = false }
+            }
+            share := 0.1;
+            if !(ratio > 0.25) and value < f64.inf {
+                share = self.bend_step(value, offs, places, curve);
+                if share == 1.0 {
+                    // (it was the bend, and a step that follows it is right)
+                    value = dot(self*.new_offs, self*.new_offs);
+                    ratio = (self*.value - value) / fall;
+                }
+            }
+            if !(ratio > 0.25) {
+                if share == 1.0 { share = 0.5 }
+                self*.reach = share * math.min(self*.reach, 10.0 * self*.length);
+                self*.damping /= share;
+            } else if self*.damping == 0.0 or ratio > 0.75 {
+                self*.reach = math.max(self*.reach, 2.0 * self*.length);
+                self*.damping *= 0.5;
+            }
+            if ratio > 1e-4 {
+                if n > 1 and updates < n and ratio > 0.8 and !self*.is_exact and !self*.is_bent {
+                    self.learn();
+                    updates += 1;
+                    is_fresh = false;
+                    self.move_on(value);
+                } else {
+                    for j: in 0..n {
+                        column := self*.slopes[j * m..(j + 1) * m];
+                        (self*.before[j]*, self*.between[j]*) = (dot(column, self*.offs), dot(column, self*.new_offs));
+                    }
+                    self.move_on(value);
+                    self.measure(offs, places, curve);
+                    // (where the numbers get to 0 it doesn't matter)
+                    if is_fresh and !self*.is_system { self.learn_bends() }
+                    (is_fresh, updates) = (true, 0);
+                }
+            } else if !is_fresh {
+                self.measure(offs, places, curve);
+                (is_fresh, updates) = (true, 0);
+            }
+        }
+        return .no_convergence;
+    };
+}
+
+// From here on each number counts as a part of how much it changes, or of how far off it is.
+Squares.even_out := proc(self: *mut Self) {
+    s := self*;
+    for i: in 0..s.m {
+        size := math.abs(s.offs[i]*);
+        for j: in 0..s.n { size = math.max(size, math.abs(s.slopes[j * s.m + i]*) * s.sizes[j]*) }
+        if !(size > 0.0) { continue }
+        s.weights[i]* /= size;
+        s.offs[i]* /= size;
+        s.noises[i]* /= size;
+        for j: in 0..s.n { s.slopes[j * s.m + i]* /= size }
+    }
+    self*.value = dot(s.offs, s.offs);
+};
+
+// Whether all numbers are 0 as far as anyone can tell.
+Squares.is_solved := proc(self: *mut Self, offs: Offs) -> bool {
+    if self*.is_there {
+        return true;
+    }
+    for v: in self*.turned { v* = 1.0 }
+    if self.is_nothing(offs) {
+        return true;
+    }
+    if !self*.is_exact {
+        return false;
+    }
+    self.listen(offs, no_places, no_curve);
+    for v: in self*.turned, off: in self*.offs, noise: in self*.noises { v* = 0.0 if math.abs(off*) <= noise* else 1.0 }
+    return self.is_nothing(offs);
+};
+
+// Whether the numbers that `turned` marks are the differences of numbers so large that they are as
+// good as 0: from how much they change with the unknowns, asked here, since the slopes may be from
+// where they were much larger.
+Squares.is_nothing := proc(self: *mut Self, offs: Offs) -> bool {
+    s := self*;
+    for turn: in 0..3 {
+        if dot(s.turned, s.turned) == 0.0 {
+            return true;
+        }
+        if turn == 2 { break }
+        for j: in 0..s.n {
+            part := 0.6180339887498949 * f64.from(j + 1 + turn * s.n);
+            part -= math.floor(part) + 0.5;
+            s.new[j]* = self.inside(j, s.x[j]* + 1e-6 * s.sizes[j]* * (part + math.copysign(0.5, part)));
+        }
+        _ = self.look(offs, no_places, no_curve);
+        for v: in s.turned, off: in s.offs, new: in s.new_offs {
+            if math.abs(off*) <= 1e-7 * math.abs(new* - off*) { v* = 0.0 }
+        }
+    }
+    return false;
+};
+
+// Whether the step changes hardly a digit of any unknown.
+Squares.is_still := proc(self: *Self) -> bool {
+    for step: in self*.step, x: in self*.x {
+        if math.abs(step*) > 1e-10 * math.abs(x*) { return false }
+    }
+    return true;
+};
+
+Squares.move_on := proc(self: *mut Self, value: f64) {
+    long := 0.0;
+    for j: in 0..self*.n {
+        (from:, to:) = (self*.x[j]*, self*.new[j]*);
+        self*.x[j]* = to;
+        self*.sizes[j]* = math.max(0.9 * self*.sizes[j]*, math.abs(to));
+        if self*.sizes[j]* > 0.0 { long = math.max(long, math.abs(to - from) / self*.sizes[j]*) }
+    }
+    self*.taken += 1;
+    // (one that is running off is about as large as how far it came)
+    if long > self*.options.tolerance {
+        self*.is_running = self*.value - value < 1e-6 * (self*.first - value) and long * f64.from(self*.taken) > 0.1;
+    }
+    std.mem.copy(self*.offs, self*.new_offs);
+    self*.value = value;
+};
+
+with P: type {
+    // The slopes where it is, measured by going a little along each unknown.
+    Squares.measure := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) {
+        s := self*;
+        self*.is_kept = false;
+        std.mem.copy(s.new, s.x);
+        for j: in 0..s.n {
+            column := s.slopes[j * s.m..(j + 1) * s.m];
+            size := s.sizes[j]* if s.sizes[j]* > 0.0 else 1.0;
+            // so far that noise and bend make it as wrong as each other
+            effect := math.sqrt(dot(column, column)) * size;
+            // (the first time as if it changed them by their own size)
+            part := s.noise / effect if effect > 0.0 else (s.noise / math.sqrt(s.value) if s.value > 0.0 else ULP);
+            h := size * (math.max(6e-6, math.min(0.1, math.cbrt(part))) if s.is_exact else math.max(0x1p-26, math.min(0.03, math.sqrt(part))));
+            (above:, below:) = (self.inside(j, s.x[j]* + h), self.inside(j, s.x[j]* - h));
+            if above == s.x[j]* { above = below }
+            if !s.is_exact { below = s.x[j]* }
+            if above == below {
+                // (its limits are the same)
+                for c: in column { c* = 0.0 }
+                continue;
+            }
+            s.new[j]* = above;
+            _ = self.look(offs, places, curve);
+            std.mem.copy(column, s.new_offs);
+            if s.is_exact and below != s.x[j]* {
+                s.new[j]* = below;
+                _ = self.look(offs, places, curve);
+                for c: in column, v: in s.new_offs { c* = (c* - v*) / (above - below) }
+            } else {
+                for c: in column, v: in s.offs { c* = (c* - v*) / (above - s.x[j]*) }
+            }
+            for c: in column {
+                if !(math.abs(c*) < f64.inf) { c* = 0.0 }
+            }
+            s.new[j]* = s.x[j]*;
+        }
+    };
+
+    // How much of the numbers is noise here (as `Search.hear`).
+    Squares.listen := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) {
+        s := self*;
+        least := ULP * math.sqrt(s.value);
+        apart := 0x1p-20;
+        noise := self.listen_at(apart, offs, places, curve);
+        while noise < 0.0 and apart < 0x1p-7 {
+            apart *= 0x1p7;
+            noise = self.listen_at(apart, offs, places, curve);
+        }
+        while noise > 100.0 * least and apart > 0x1p-40 {
+            apart *= 0x1p-7;
+            // (each number's own: what was heard closer by, or that from before if it is no less)
+            std.mem.copy(s.noises_before, s.noises);
+            closer := self.listen_at(apart, offs, places, curve);
+            if closer < 0.0 or closer > 1e-3 * noise {
+                std.mem.copy(s.noises, s.noises_before);
+                break;
+            }
+            noise = closer;
+        }
+        self*.noise = math.max(noise, least);
+    };
+
+    // The noise at five places in a line, close to each other, or less than 0 if all are the same.
+    Squares.listen_at := proc(self: *mut Squares, apart: f64, offs: Offs, places: *[]P, curve: Curve(P)) -> f64 {
+        s := self*;
+        (sum:, count:) = (0.0, 0.0);
+        is_same := true;
+        for noise: in s.noises { noise* = 0.0 }
+        for turn: in 0..(1 if s.m > 4 else 2) {
+            for v: in s.turned { v* = 0.0 }
+            shares: [4]f64 = [-4.0, 6.0, -4.0, 1.0];
+            for share: in shares, k: in 1..5 {
+                for j: in 0..s.n {
+                    size := s.sizes[j]* if s.sizes[j]* > 0.0 else 1.0;
+                    far := apart * f64.from(k) * size * (1.0 if turn == 0 else 1.3);
+                    s.new[j]* = self.inside(j, s.x[j]* + math.copysign(far, -1.0 if s.x[j]* + 8.0 * apart * size > self.most(j) else 1.0));
+                }
+                _ = self.look(offs, places, curve);
+                for v: in s.turned, new: in s.new_offs, old: in s.offs {
+                    v* += share * new*;
+                    is_same = is_same and new* == old*;
+                }
+            }
+            for v: in s.turned, old: in s.offs, noise: in s.noises {
+                off := v* + old*;
+                if math.abs(off) < f64.inf {
+                    sum += off * off;
+                    noise* = math.max(noise*, 4.0 * math.abs(off));
+                }
+            }
+            count += 70.0;
+        }
+        return -1.0 if is_same else math.sqrt(sum / count);
+    };
+
+    // From here on the slopes are measured on both sides, and so far apart that noise doesn't matter.
+    Squares.look_closely := proc(self: *mut Squares, offs: Offs, places: *[]P, curve: Curve(P)) {
+        self.listen(offs, places, curve);
+        self*.is_exact = true;
+        self.measure(offs, places, curve);
+        self*.reach = 0.0;
+    };
+}
+
+// How much each unknown changes the numbers. (The most it ever did: Moré 1978.)
+Squares.weigh := proc(self: *mut Self) {
+    s := self*;
+    far := 0.0;
+    for j: in 0..s.n {
+        column := s.slopes[j * s.m..(j + 1) * s.m];
+        // (as long as the triangle is kept, so are the scales that are in it)
+        scale := s.scales[j]* if s.is_kept else math.max(s.scales[j]*, math.sqrt(dot(column, column)));
+        s.scales[j]* = scale;
+        far += scale * s.x[j]* * (scale * s.x[j]*);
+    }
+    if self*.reach == 0.0 {
+        self*.reach = math.sqrt(far) if far > 0.0 else math.sqrt(s.value);
+        if self*.reach == 0.0 { self*.reach = 1.0 }
+        // (a system of equations has slopes that tell the way to 0, not only the way down)
+        if s.is_system { self*.reach *= 10.0 }
+        // At first no unknown moves by more than its own size. (One with little effect would be sent
+        // far away, to where it has none at all.)
+        if s.taken == 0 {
+            for scale: in s.scales, size: in s.sizes {
+                if scale* > 0.0 { scale* = math.max(scale*, self*.reach / size*) }
+            }
+        }
+    }
+};
+
+// What the last step says about the slopes (Broyden 1965), without measuring them again.
+Squares.learn := proc(self: *mut Self) {
+    s := self*;
+    // what the slopes foretold
+    std.mem.copy(s.turned, s.offs);
+    sum := 0.0;
+    for j: in 0..s.n {
+        add(s.turned, s.step[j]*, s.slopes[j * s.m..(j + 1) * s.m]);
+        far := s.scales[j]* * s.step[j]*;
+        sum += far * far;
+    }
+    if sum == 0.0 { return }
+    for v: in s.turned, new: in s.new_offs { v* = (new* - v*) / sum }
+    if s.is_kept {
+        if s.kept == MOST_KEPT { self*.is_kept = false } else {
+            row := s.kept_rows[s.kept * s.n..(s.kept + 1) * s.n];
+            for v: in row, scale: in s.scales, step: in s.step { v* = scale* * scale* * step* }
+            // (its step, by the slopes from before: Sherman and Morrison 1950)
+            std.mem.copy(s.first_step, s.step);
+            std.mem.copy(s.w, s.turned);
+            self.solve_kept();
+            part := 1.0 - dot(row, s.step);
+            for p: in s.kept_steps[s.kept * s.n..(s.kept + 1) * s.n], z: in s.step { p* = -z* / part }
+            if math.abs(part) > 1e-6 { self*.kept += 1 } else { self*.is_kept = false }
+            std.mem.copy(s.step, s.first_step);
+            std.mem.copy(s.turned, s.w);
+        }
+    }
+    for j: in 0..s.n { add(s.slopes[j * s.m..(j + 1) * s.m], s.scales[j]* * s.scales[j]* * s.step[j]*, s.turned) }
+};
+
+// The step that takes the numbers in `turned` to 0, by the triangle that was kept.
+Squares.solve_kept := proc(self: *mut Self) {
+    s := self*;
+    self.reflect();
+    _ = self.damp(0.0);
+    for k: in 0..s.kept {
+        add(s.step, -dot(s.kept_rows[k * s.n..(k + 1) * s.n], s.step), s.kept_steps[k * s.n..(k + 1) * s.n]);
+    }
+};
+
+// Has the step no longer than `reach` where it is the one that takes all numbers to 0: as much of the
+// way straight down as brings them closest to 0, and from there towards that place (Powell 1970).
+// That takes far less time than a triangle with damping. Returns by how much the sum would get less.
+Squares.shorten := proc(self: *mut Self) -> f64 {
+    s := self*;
+    (n:, m:) = (s.n, s.m);
+    self*.length = self.length_of_step();
+    if self*.length <= 1.1 * s.reach {
+        self*.damping = 0.0;
+        return s.value;
+    }
+    // straight down, each unknown as much as it counts (into `w`), and what that changes
+    steep := 0.0;
+    for v: in s.turned { v* = 0.0 }
+    for j: in 0..n {
+        column := s.slopes[j * m..(j + 1) * m];
+        slope := -dot(column, s.offs) / s.scales[j]*;
+        steep += slope * slope;
+        s.w[j]* = slope / s.scales[j]*;
+        add(s.turned, s.w[j]*, column);
+    }
+    changed := dot(s.turned, s.turned);
+    far := math.sqrt(steep) * (steep / changed);
+    if !(far < s.reach) {
+        part := s.reach / math.sqrt(steep);
+        for step: in s.step, w: in s.w { step* = part * w* }
+    } else {
+        // (where the line from there to the whole step gets as long as `reach`)
+        part := steep / changed;
+        (across:, along:) = (0.0, 0.0);
+        for step: in s.step, w: in s.w, scale: in s.scales {
+            w* *= part;
+            step* -= w*;
+            across += scale* * step* * (scale* * step*);
+            along += scale* * w* * (scale* * step*);
+        }
+        left := s.reach * s.reach - far * far;
+        t := left / (along + math.sqrt(along * along + across * left));
+        for step: in s.step, w: in s.w { step* = w* + t * step* }
+    }
+    self*.length = s.reach;
+    self*.damping = math.max(self*.damping, 0x1p-1000);
+    std.mem.copy(s.turned, s.offs);
+    for j: in 0..n { add(s.turned, s.step[j]*, s.slopes[j * m..(j + 1) * m]) }
+    return s.value - dot(s.turned, s.turned);
+};
+
+// Turns the numbers in `turned` as the triangle was turned.
+Squares.reflect := proc(self: *mut Self) {
+    s := self*;
+    for k: in 0..s.free {
+        column := s.triangle[k * s.m + k..(k + 1) * s.m];
+        if s.diagonal[k]* != 0.0 { add(s.turned[k..], dot(column, s.turned[k..]) / (s.diagonal[k]* * column[0]*), column) }
+    }
+};
+
+// How far a step goes, each unknown as much as it counts.
+Squares.length_of_step := proc(self: *Self) -> f64 {
+    far := 0.0;
+    for scale: in self*.scales, step: in self*.step { far += scale* * step* * (scale* * step*) }
+    return math.sqrt(far);
+};
+
+// What the last step says about how the slopes change.
+Squares.learn_bends := proc(self: *mut Self) {
+    s := self*;
+    (n:, m:) = (s.n, s.m);
+    (along:, change:, bent:) = (0.0, 0.0, 0.0);
+    for j: in 0..n {
+        after := dot(s.slopes[j * m..(j + 1) * m], s.offs);
+        s.between[j]* = after - s.between[j]*;
+        s.before[j]* = after - s.before[j]*;
+        s.w[j]* = dot(s.bends[j * n..(j + 1) * n], s.step);
+        change += s.step[j]* * s.between[j]*;
+        along += s.step[j]* * s.before[j]*;
+        bent += s.step[j]* * s.w[j]*;
+    }
+    if !(along > 0.0) { return }
+    // (what was learned farther away may be too much here)
+    size := math.min(1.0, math.abs(change / bent)) if bent != 0.0 else 1.0;
+    off := (change - size * bent) / (along * along);
+    for j: in 0..n {
+        (p:, y:) = (s.between[j]* - size * s.w[j]*, s.before[j]*);
+        for k: in 0..n {
+            (q:, z:) = (s.between[k]* - size * s.w[k]*, s.before[k]*);
+            s.bends[j * n + k]* = size * s.bends[j * n + k]* + (p * z + y * q) / along - off * y * z;
+        }
+    }
+    self*.has_bends = true;
+};
+
+// By how much more the sum changes over the step because the slopes change.
+Squares.bend_along := proc(self: *Self) -> f64 {
+    s := self*;
+    sum := 0.0;
+    for j: in 0..s.n { sum += s.step[j]* * dot(s.bends[j * s.n..(j + 1) * s.n], s.step) }
+    return sum;
+};
+
+// The step to where the sum of the squares would be the least, no longer than `reach` and within
+// the limits. Returns by how much the sum would get less.
+Squares.find_step := proc(self: *mut Self) -> f64 {
+    s := self*;
+    (n:, m:) = (s.n, s.m);
+    if s.is_kept and !s.is_bent {
+        std.mem.copy(s.turned, s.offs);
+        self.solve_kept();
+        return self.shorten();
+    }
+    // those that are held by their limits last
+    free: usize = 0;
+    end := n;
+    for j: in 0..n {
+        slope := dot(s.slopes[j * m..(j + 1) * m], s.offs);
+        s.step[j]* = 0.0;
+        if s.scales[j]* == 0.0 or slope > 0.0 and s.x[j]* <= self.least(j) or slope < 0.0 and s.x[j]* >= self.most(j) {
+            end -= 1;
+            s.order[end]* = j;
+        } else {
+            s.order[free]* = j;
+            free += 1;
+        }
+    }
+    for _ in 0..n + 1 {
+        self*.free = free;
+        // the numbers, moved by those that go to their limits
+        std.mem.copy(s.turned, s.offs);
+        for at: in free..n {
+            j := s.order[at]*;
+            if s.step[j]* != 0.0 { add(s.turned, s.step[j]*, s.slopes[j * m..(j + 1) * m]) }
+        }
+        if s.is_bent {
+            self.find_bent_step();
+        } else {
+            self.factor();
+            if s.is_quick and free == n {
+                (self*.is_kept, self*.kept) = (true, 0);
+                _ = self.damp(0.0);
+                return self.shorten();
+            }
+            self.search_damping();
+        }
+        kept: usize = 0;
+        for at: in 0..free {
+            j := s.order[at]*;
+            to := s.x[j]* + s.step[j]*;
+            inside := self.inside(j, to);
+            if inside != to {
+                s.step[j]* = inside - s.x[j]*;
+            } else {
+                (s.order[at]*, s.order[kept]*) = (s.order[kept]*, s.order[at]*);
+                kept += 1;
+            }
+        }
+        if kept == free { break }
+        free = kept;
+    }
+    // how far off it would be
+    std.mem.copy(s.turned, s.offs);
+    for j: in 0..n {
+        if s.step[j]* != 0.0 { add(s.turned, s.step[j]*, s.slopes[j * m..(j + 1) * m]) }
+    }
+    self*.length = self.length_of_step();
+    return s.value - dot(s.turned, s.turned) - (self.bend_along() if s.is_bent else 0.0);
+};
+
+// The same with the change of the slopes in it: by Cholesky's triangle, with so much damping that
+// there is one and that the step isn't longer than `reach`.
+Squares.find_bent_step := proc(self: *mut Self) {
+    s := self*;
+    (free:, n:, m:) = (s.free, s.n, s.m);
+    if free == 0 { return }
+    (steep:, all:) = (0.0, 0.0);
+    // (`new` is free to hold how steep it is)
+    for p: in 0..free {
+        j := s.order[p]*;
+        column := s.slopes[j * m..(j + 1) * m];
+        s.new[p]* = dot(column, s.turned) / s.scales[j]*;
+        steep += s.new[p]* * s.new[p]*;
+        for q: in 0..p + 1 {
+            k := s.order[q]*;
+            item := (dot(column, s.slopes[k * m..(k + 1) * m]) + s.bends[j * n + k]*) / (s.scales[j]* * s.scales[k]*);
+            s.triangle[p * n + q]* = item;
+            all += item * item * (1.0 if p == q else 2.0);
+        }
+    }
+    (low:, high:) = (0.0, math.sqrt(steep) / s.reach + math.sqrt(all));
+    damping := 0.0;
+    for turn: in 0..40 {
+        if self.damp_bent(damping) {
+            far := math.sqrt(dot(s.y[..free], s.y[..free]));
+            if far <= 1.1 * s.reach and (damping == 0.0 or far >= 0.9 * s.reach or high - low <= 1e-3 * high) { break }
+            if far > s.reach { low = damping } else { high = damping }
+            // (into `w`: the triangle by the step)
+            for p: in 0..free { s.w[p]* = (s.y[p]* - dot(s.damped[p * n..p * n + p], s.w[..p])) / s.damped_diagonal[p]* }
+            damping += far * far / dot(s.w[..free], s.w[..free]) * ((far - s.reach) / s.reach);
+        } else {
+            low = damping;
+            damping = 0.0;
+        }
+        if !(damping > low and damping < high) {
+            damping = math.max(1e-3 * high, math.sqrt(low * high)) if turn < 10 else 0.5 * (low + high);
+        }
+    }
+    self*.damping = damping;
+    for p: in 0..free { s.step[s.order[p]*]* = s.y[p]* / s.scales[s.order[p]*]* }
+};
+
+// The step with so much damping, into `y`. False if there is no lowest place with so little.
+Squares.damp_bent := proc(self: *mut Self, damping: f64) -> bool {
+    s := self*;
+    (free:, n:) = (s.free, s.n);
+    for p: in 0..free {
+        row := s.damped[p * n..p * n + p];
+        for q: in 0..p { row[q]* = (s.triangle[p * n + q]* - dot(row[..q], s.damped[q * n..q * n + q])) / s.damped_diagonal[q]* }
+        item := s.triangle[p * n + p]* + damping;
+        left := item - dot(row, row);
+        if !(left > 1e-14 * item) {
+            return false;
+        }
+        s.damped_diagonal[p]* = math.sqrt(left);
+        s.y[p]* = (-s.new[p]* - dot(row, s.y[..p])) / s.damped_diagonal[p]*;
+    }
+    for back: in 0..free {
+        p := free - 1 - back;
+        s.y[p]* /= s.damped_diagonal[p]*;
+        add(s.y[..p], -s.y[p]*, s.damped[p * n..p * n + p]);
+    }
+    return true;
+};
+
+// The slopes of those that are free, each divided by its scale, turned into a triangle by
+// reflections: the columns with the most left first. `order` becomes the order of the columns.
+Squares.factor := proc(self: *mut Self) {
+    s := self*;
+    self*.is_kept = false;
+    m := s.m;
+    for at: in 0..s.free {
+        j := s.order[at]*;
+        column := s.triangle[at * m..(at + 1) * m];
+        for c: in column, v: in s.slopes[j * m..(j + 1) * m] { c* = v* / s.scales[j]* }
+        s.w[at]* = dot(column, column);
+        s.y[at]* = s.w[at]*;
+    }
+    for k: in 0..s.free {
+        best := k;
+        for at: in k + 1..s.free {
+            if s.w[at]* > s.w[best]* { best = at }
+        }
+        if best != k {
+            for p: in s.triangle[k * m..(k + 1) * m], q: in s.triangle[best * m..(best + 1) * m] { (p*, q*) = (q*, p*) }
+            (s.order[k]*, s.order[best]*) = (s.order[best]*, s.order[k]*);
+            (s.w[best]*, s.y[best]*) = (s.w[k]*, s.y[k]*);
+        }
+        column := s.triangle[k * m + k..(k + 1) * m];
+        size := math.sqrt(dot(column, column));
+        first := column[0]*;
+        s.diagonal[k]* = -math.copysign(size, first);
+        if size == 0.0 { continue }
+        // (the reflection is 1 - v vᵀ / scale)
+        column[0]* = first - s.diagonal[k]*;
+        scale := -s.diagonal[k]* * column[0]*;
+        for at: in k + 1..s.free {
+            other := s.triangle[at * m + k..(at + 1) * m];
+            add(other, -dot(column, other) / scale, column);
+            s.w[at]* -= other[0]* * other[0]*;
+            // (what is left of a difference has few right digits)
+            if s.w[at]* < 1e-3 * s.y[at]* {
+                s.w[at]* = dot(other[1..], other[1..]);
+                s.y[at]* = s.w[at]*;
+            }
+        }
+        rest := s.turned[k..];
+        add(rest, -dot(column, rest) / scale, column);
+    }
+};
+
+with P: type {
+    // The numbers don't change along straight lines, and after a bad step it is known how they bend
+    // along the way. So this tries the step again with a correction for the bend, which is what
+    // follows a curved valley (Fletcher 1982; Transtrum and Sethna 2012). Returns 1 and has the
+    // better place in `new`, or how much shorter the step should be.
+    Squares.bend_step := proc(self: *mut Squares, value: f64, offs: Offs, places: *[]P, curve: Curve(P)) -> f64 {
+        s := self*;
+        (n:, m:) = (s.n, s.m);
+        // the numbers are offs + t (what the slopes say) + t² (the bend)
+        std.mem.copy(s.first_step, s.step);
+        for v: in s.turned { v* = 0.0 }
+        for j: in 0..n {
+            if s.step[j]* != 0.0 { add(s.turned, s.step[j]*, s.slopes[j * m..(j + 1) * m]) }
+        }
+        (along:, bent:, slope:, across:, both:) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for v: in s.turned, old: in s.offs, new: in s.new_offs {
+            bend := new* - old* - v*;
+            slope += old* * v*;
+            across += old* * bend;
+            along += v* * v*;
+            both += v* * bend;
+            bent += bend * bend;
+            v* = bend;
+        }
+        (share:, least:) = (0.1, f64.inf);
+        for k: in 2..19 {
+            t := 0.05 * f64.from(k);
+            sum := 2.0 * t * slope + t * t * (along + 2.0 * across) + 2.0 * t * t * t * both + t * t * t * t * bent;
+            if sum < least { (share, least) = (t, sum) }
+        }
+        if s.is_bent {
+            return share;
+        }
+        far := 0.0;
+        if s.is_kept {
+            self.solve_kept();
+            far = self.length_of_step();
+        } else {
+            self.reflect();
+            for step: in s.step { step* = 0.0 }
+            far = self.damp(s.damping);
+        }
+        is_better := false;
+        if far < 0.5 * s.length {
+            std.mem.copy(s.turned, s.new_offs);
+            for j: in 0..n { s.new[j]* = self.inside(j, s.x[j]* + s.first_step[j]* + s.step[j]*) }
+            is_better = self.look(offs, places, curve) < math.min(value, s.value);
+            if is_better {
+                for j: in 0..n { s.step[j]* = s.new[j]* - s.x[j]* }
+            }
+        }
+        if is_better {
+            return 1.0;
+        }
+        std.mem.copy(s.step, s.first_step);
+        return share;
+    };
+}
+
+// How long a way is: as a part of the size of the unknown that it moves most.
+Squares.length_of := proc(self: *Self, way: *[]f64) -> f64 {
+    far := 0.0;
+    for w: in way, size: in self*.sizes { far = math.max(far, math.abs(w*) / (size* if size* > 0.0 else 1.0)) }
+    return far;
+};
+
+Squares.count_flat := proc(self: *mut Self) -> usize {
+    count: usize = 0;
+    for at: in 0..self*.n { count += 1 if self.find_flat(at) else 0 }
+    return count;
+};
+
+Squares.first_flat := proc(self: *mut Self) -> usize {
+    for at: in 0..self*.n {
+        if self.find_flat(at) { return at }
+    }
+    return 0;
+};
+
+// Whether the unknown at this place of `order` changes the numbers in no way that those before it
+// don't, and then in `w` the way in which all of them together change nothing.
+Squares.find_flat := proc(self: *mut Self, at: usize) -> bool {
+    s := self*;
+    for w: in s.w { w* = 0.0 }
+    j := s.order[at]*;
+    if at >= s.free {
+        // (held by a limit, or without any effect)
+        s.w[j]* = 1.0;
+        return s.scales[j]* == 0.0;
+    }
+    column := s.triangle[at * s.m..at * s.m + at];
+    if math.abs(s.diagonal[at]*) > 1e-4 * math.sqrt(dot(column, column)) {
+        return false;
+    }
+    std.mem.copy(s.y[..at], column);
+    s.w[j]* = -1.0 / s.scales[j]*;
+    for back: in 0..at {
+        k := at - 1 - back;
+        z := s.y[k]* / s.diagonal[k]* if math.abs(s.diagonal[k]*) > 1e-12 else 0.0;
+        add(s.y[..k], -z, s.triangle[k * s.m..k * s.m + k]);
+        s.w[s.order[k]*]* = z / s.scales[s.order[k]*]*;
+    }
+    return true;
+};
+
+// How far off each unknown may be when the numbers are as far off as `left`: from the slopes, as
+// if they didn't change.
+Squares.doubt := proc(self: *mut Self, left: f64, out: *mut []f64) -> Result(Error) {
+    s := self*;
+    for v: in out { v* = 0.0 }
+    self.factor();
+    for scale: in s.scales {
+        if scale* == 0.0 {
+            return .undetermined;
+        }
+    }
+    for k: in 0..s.free {
+        // (a column that is hardly more than noise once the others are taken out of it)
+        if !(math.abs(s.diagonal[k]*) > 1e-9) {
+            return .undetermined;
+        }
+    }
+    // the rows of the triangle's inverse
+    for k: in 0..s.free {
+        for at: in 0..k { s.w[at]* = 0.0 }
+        s.w[k]* = 1.0;
+        sum := 0.0;
+        for at: in k..s.free {
+            s.w[at]* = ((1.0 if at == k else 0.0) - dot(s.w[k..at], s.triangle[at * s.m + k..at * s.m + at])) / s.diagonal[at]*;
+            sum += s.w[at]* * s.w[at]*;
+        }
+        j := s.order[k]*;
+        out[j]* = left * math.sqrt(sum) / s.scales[j]*;
+    }
+    return .ok;
+};
+
+// How much damping makes the step as long as `reach`. None if it isn't longer without.
+Squares.search_damping := proc(self: *mut Self) {
+    s := self*;
+    if s.free == 0 {
+        self*.damping = 0.0;
+        return;
+    }
+    far := self.damp(0.0);
+    if far <= 1.1 * s.reach {
+        self*.damping = 0.0;
+        return;
+    }
+    // (how much would be too much)
+    sum := 0.0;
+    for k: in 0..s.free {
+        along := s.diagonal[k]* * s.turned[k]* + dot(s.triangle[k * s.m..k * s.m + k], s.turned[..k]);
+        sum += along * along;
+    }
+    (low:, high:) = (0.0, math.sqrt(sum) / s.reach);
+    damping := math.min(high, self*.damping);
+    if damping == 0.0 { damping = 1e-3 * high }
+    for _ in 0..12 {
+        far = self.damp(damping);
+        if math.abs(far - s.reach) <= 0.1 * s.reach { break }
+        if far > s.reach { low = damping } else { high = damping }
+        // as if the length were a / (b + damping) (Hebden 1973)
+        self.solve_turned();
+        next := damping + far * far / dot(s.w[..s.free], s.w[..s.free]) * ((far - s.reach) / s.reach);
+        damping = next if next > low and next < high else math.max(1e-3 * high, math.sqrt(low * high));
+    }
+    self*.damping = damping;
+};
+
+// The step with so much damping, and how long it is.
+Squares.damp := proc(self: *mut Self, damping: f64) -> f64 {
+    s := self*;
+    (free:, n:, m:) = (s.free, s.n, s.m);
+    for k: in 0..free {
+        std.mem.copy(s.damped[k * n..k * n + k], s.triangle[k * m..k * m + k]);
+        s.damped_diagonal[k]* = s.diagonal[k]*;
+        s.y[k]* = s.turned[k]*;
+    }
+    if damping > 0.0 {
+        // a row √damping for each unknown, turned into the triangle
+        root := math.sqrt(damping);
+        for from: in 0..free {
+            for k: in from..free { s.w[k]* = 0.0 }
+            s.w[from]* = root;
+            right := 0.0;
+            for k: in from..free {
+                if s.w[k]* == 0.0 { continue }
+                (p:, q:) = (s.damped_diagonal[k]*, s.w[k]*);
+                size := math.hypot(p, q);
+                (cosine:, sine:) = (p / size, q / size);
+                s.damped_diagonal[k]* = size;
+                (s.y[k]*, right) = (cosine * s.y[k]* + sine * right, cosine * right - sine * s.y[k]*);
+                for at: in k + 1..free {
+                    item := s.damped[at * n + k];
+                    (item*, s.w[at]*) = (cosine * item* + sine * s.w[at]*, cosine * s.w[at]* - sine * item*);
+                }
+            }
+        }
+    }
+    sum := 0.0;
+    for back: in 0..free {
+        k := free - 1 - back;
+        // (what changes nothing stays where it is)
+        z := -s.y[k]* / s.damped_diagonal[k]* if math.abs(s.damped_diagonal[k]*) > 1e-14 * math.abs(s.damped_diagonal[0]*) else 0.0;
+        s.y[k]* = z;
+        add(s.y[..k], z, s.damped[k * n..k * n + k]);
+        s.step[s.order[k]*]* = z / s.scales[s.order[k]*]*;
+        sum += z * z;
+    }
+    return math.sqrt(sum);
+};
+
+// The damped triangle on its side by the last step, into `w`.
+Squares.solve_turned := proc(self: *mut Self) {
+    s := self*;
+    for k: in 0..s.free {
+        sum := s.y[k]* - dot(s.damped[k * s.n..k * s.n + k], s.w[..k]);
+        s.w[k]* = sum / s.damped_diagonal[k]* if s.damped_diagonal[k]* != 0.0 else 0.0;
+    }
+};

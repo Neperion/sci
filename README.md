@@ -1,9 +1,8 @@
 # sci
 
 Scientific computing for [Nox](https://github.com/Neperion/nox), written in Nox:
-arrays, linear algebra, eigenvalues, Fourier transforms, differential equations, and NumPy's
-files. No BLAS, no
-LAPACK, no FFTW, no C compiler.
+arrays, linear algebra, eigenvalues, Fourier transforms, differential equations, fitting curves,
+finding lowest points and zeros, and NumPy's files. No BLAS, no LAPACK, no FFTW, no C compiler.
 
 ```nox
 std := import("std.nox");
@@ -37,6 +36,9 @@ main := proc() -> Result(sci.Error) {
 - **Differential equations without choosing a method**: it finds out whether they are
   stiff, which numbers depend on which, and where the rates jump. A relay that SciPy
   sends to 848114 comes back to 0.
+- **Curves, lowest points and equations without options to get right**: all 54 fits of NIST's
+  collection come out as they should from the starts that come with it, where SciPy's `curve_fit`
+  finds 29. One that can't be found is an error, not a number with a flag beside it.
 - **Nothing is copied, stretched or started that you didn't write**: no hidden
   copies, no repeated rows, no threads but those you pass.
 - **The same bits** with any number of threads, and on every processor for those
@@ -72,7 +74,12 @@ with the program above as `program.nox`.
 | sum up, all or along an axis | `sum`, `mean`, `min`, `max`, `norm`, `dot`, `fold`, `sum_axis`, `index_of_max` | [arrays](examples/arrays.nox) |
 | multiply matrices | `m.mul(a, other)` | [threads](examples/threads.nox) |
 | solve a system | `m.solve(a, b)`, or `m.lu(a)` to solve several; `m.cholesky(a)` for a symmetric one, twice as fast | [solve](examples/solve.nox) |
-| fit a curve | `m.least_squares(a, b)` | [fit](examples/fit.nox) |
+| fit a curve, and see how sure its parameters are | `sci.fit(a, places, values, start, curve)` | [coffee](examples/coffee.nox) |
+| the same where the unknowns only multiply something: no start is needed | `m.least_squares(a, b)` | [fit](examples/fit.nox) |
+| find the lowest point of a function of many numbers | `sci.minimize(a, start, height)`, `minimize_with_slopes` if you know them, `minimize_squares` for a sum of squares | [warehouse](examples/warehouse.nox) |
+| find the lowest point of a function of one number | `sci.find_lowest(from, to, f)` | |
+| find where a function is 0 | `sci.find_zero(from, to, f)`, `sci.find_zeros(a, from, to, f)` for all of them | [coffee](examples/coffee.nox) |
+| solve equations that aren't lines | `sci.solve_equations(a, start, offs)` | [vinegar](examples/vinegar.nox) |
 | find eigenvalues of a symmetric matrix | `m.eigen_symmetric(a)`, or `m.eigenvalues_symmetric(a)` without the vectors | [springs](examples/springs.nox) |
 | find eigenvalues of any other square matrix, which may be complex | `m.eigen(a)`, or `m.eigenvalues(a)` without the vectors | [population](examples/population.nox) |
 | find singular values, the rank, the main directions of data | `m.svd(a)`, `m.singular_values(a)` | [directions](examples/directions.nox) |
@@ -113,7 +120,7 @@ Build programs that compute with `-O fast`.
 
 ## What isn't there yet
 
-Finding minima and sparse matrices come next. There
+Sparse matrices come next. There
 are no systems of equations with complex numbers, and nothing on the graphics card.
 [The whole list](docs/design.md#what-isnt-there), and what is slower than it
 should be.

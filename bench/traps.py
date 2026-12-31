@@ -53,3 +53,26 @@ say("spring after 100 turns, 1", lambda: ode(lambda t, y: [y[1], -y[0]], [1, 0],
 say("1e-9 dying away, 6.738e-12", lambda: ode(lambda t, y: -y, [1e-9], 5))
 say("y' = y² until 2, ends at 1", lambda: ode(lambda t, y: y**2, [1], 2))
 say("relay by a stiff method, 0", lambda: ode(lambda t, y: [y[1], -1 if y[0] > 0 else 1], [0, 1], 40, method="Radau", rtol=1e-6, atol=1e-6))
+
+from scipy import optimize
+
+def lowest(f, start, **options):
+    r = optimize.minimize(f, start, **options)
+    return f"{r.x}, success is {r.success}"
+
+say("lowest place of exp(-x)", lambda: lowest(lambda x: np.exp(-x[0]), [0.0]))
+say("lowest place of cos from 0, pi", lambda: lowest(lambda x: np.cos(x[0]), [0.0]))
+say("lowest of 1e-9 (x - 3)², 3", lambda: lowest(lambda x: 1e-9 * (x[0] - 3)**2, [0.0]))
+say("lowest of (x / 1e6 - 3)², 3e6", lambda: lowest(lambda x: (x[0] / 1e6 - 3)**2, [1e6]))
+say("slopes with a wrong sign, 1 2", lambda: lowest(
+    lambda x: ((x[0] - 1)**2 + 10 * (x[1] - 2)**2, np.array([2 * (x[0] - 1), -20 * (x[1] - 2)])), [0.0, 0.0], jac=True, method="L-BFGS-B"))
+say("zero of tan between 1 and 2", lambda: optimize.brentq(np.tan, 1, 2))
+say("x² + 1 = 0 from 1", lambda: optimize.fsolve(lambda x: x**2 + 1, 1.0))
+x = np.linspace(0, 4, 20)
+y = 2.5 * np.exp(-1.3 * x) + 0.5
+decay = lambda x, a, b, c: a * np.exp(-b * x) + c
+say("2.5e-9 e^(-1.3 x) + 5e-10 >= 0", lambda: optimize.curve_fit(decay, x, 1e-9 * y, [1e-9, 1, 1e-9], bounds=(0, np.inf))[0])
+say("2.5 e^(-1.3 x) + 0.5, in f32", lambda: optimize.curve_fit(lambda *a: decay(*a).astype(np.float32), x, y, [1, 1, 1])[0])
+say("a curve that ignores a parameter", lambda: optimize.curve_fit(lambda x, a, b, c, d: decay(x, a, b, c), x, y, [1, 1, 1, 1])[0])
+for off in 0.05, 0.5:
+    say(f"errors, each value off by {off}", lambda: np.sqrt(np.diag(optimize.curve_fit(decay, x, y + 0.05 * np.sin(50 * x), sigma=np.full(20, off))[1])))

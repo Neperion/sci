@@ -1,0 +1,638 @@
+// The lowest point of a function of many numbers.
+//
+//   // the bottom of a long, bent valley
+//   low := try sci.minimize(a, [-1.2, 1.0]&, proc(x:) -> {
+//       (p:, q:) = (x[1]* - x[0]* * x[0]*, 1.0 - x[0]*);
+//       return 100.0 * p * p + q * q;
+//   });
+//   low.x                        // [1.0, 1.0]
+//
+// It goes downhill from where it starts and learns on the way how the ground bends (L-BFGS:
+// Nocedal 1980, with a scale for each number from what it does where it starts). So it finds a
+// lowest point near the start, which may not be the lowest of all.
+
+export { Minimum, MinimizeOptions, minimize, minimize_with_slopes }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+dots := import("dots.nox");
+dot := dots.dot;
+add := dots.add;
+math := std.math;
+Allocator := std.mem.Allocator;
+Vector := array.Vector;
+Result := std.Result;
+Error := errors.Error;
+
+MinimizeOptions := struct {
+    // The least and the most that each number may be (`-f64.inf` and `f64.inf` where there is no
+    // limit). The function is never asked for a place beyond them.
+    least: *[]f64 = []&,
+    most: *[]f64 = []&,
+    // How far off each number may be, as a part of its size, if the function is exact enough to
+    // tell.
+    tolerance: f64 = 1e-8,
+};
+
+// A lowest point: where it is, how high, and how often the function was asked for.
+Minimum := struct {
+    x: Vector(f64),
+    value: f64,
+    asked: usize,
+};
+
+Minimum.drop := proc(self: *mut Self, a: Allocator) {
+    self*.x mut&.drop(a);
+    self* = undefined;
+};
+
+// The height at a place.
+Height := proc(x: *[]f64) -> f64;
+// The same, and how it changes with each of the numbers (the gradient).
+HeightAndSlopes := proc(x: *[]f64, slopes: *mut []f64) -> f64;
+
+// Searches for the lowest point of `height`, beginning at `start`. How it changes with each
+// number is measured, by asking for places close by.
+minimize := proc(a: Allocator, start: *[]f64, height: Height, options: MinimizeOptions = .{ }) -> Result(Error, Minimum) {
+    return search(a, start, options, false, height, proc(_x:, _slopes:) -> { return 0.0 });
+};
+
+// The same for who knows the slopes: with many numbers that is much faster. That they are the slopes
+// of this function is checked where it starts.
+minimize_with_slopes := proc(a: Allocator, start: *[]f64, both: HeightAndSlopes, options: MinimizeOptions = .{ }) -> Result(Error, Minimum) {
+    return search(a, start, options, true, proc(_x:) -> { return 0.0 }, both);
+};
+
+// The last digits of a float.
+ULP := 0x1p-52;
+ROWS := 11;
+
+Search := struct {
+    n: usize,
+    options: MinimizeOptions,
+    // where it is, how high that is, the slopes there; the same for the place that is tried
+    x: *mut []f64,
+    slopes: *mut []f64,
+    new: *mut []f64,
+    new_slopes: *mut []f64,
+    value: f64 = 0.0,
+    // the way to go
+    way: *mut []f64,
+    // how the ground bends along each number, how large each number has been lately, and where
+    // the slopes are measured
+    bends: *mut []f64,
+    sizes: *mut []f64,
+    room: *mut []f64,
+    // 1 for each number that may move, 0 for one that would only go beyond its limit
+    free: *mut []f64,
+    // a place on the way that is lower already, and the slopes there; and where it all began
+    held: *mut []f64,
+    held_slopes: *mut []f64,
+    start: *mut []f64,
+    // the last steps, and how the slopes changed over each
+    steps: *mut []f64,
+    changes: *mut []f64,
+    // the step times the change, for each pair
+    products: *mut []f64,
+    most_pairs: usize,
+    pairs: usize = 0,
+    next_pair: usize = 0,
+    // how much of a height may be noise, and whether the slopes are measured on both sides
+    noise: f64 = 0.5 * ULP,
+    is_exact: bool = false,
+    asked: usize = 0,
+    // the height at the start, how many steps it took, and whether the last one was as long as
+    // those before although it didn't get much lower
+    first: f64 = 0.0,
+    taken: usize = 0,
+    is_running: bool = false,
+};
+
+Search.least := proc.inline(self: *Self, i: usize) -> f64 { return self*.options.least[i]* if self*.options.least.len > 0 else -f64.inf };
+Search.most := proc.inline(self: *Self, i: usize) -> f64 { return self*.options.most[i]* if self*.options.most.len > 0 else f64.inf };
+Search.inside := proc.inline(self: *Self, i: usize, x: f64) -> f64 { return math.max(self.least(i), math.min(self.most(i), x)) };
+
+// What of a height can't be told from noise.
+Search.unsure := proc(self: *Self, value: f64) -> f64 {
+    return math.max(self*.noise * math.abs(value), 0x1p-1000);
+};
+
+search := proc(a: Allocator, start: *[]f64, options: MinimizeOptions, has_slopes: compl bool, height: Height, both: HeightAndSlopes) -> Result(Error, Minimum) {
+    n := start.len;
+    if options.least.len != 0 and options.least.len != n or options.most.len != 0 and options.most.len != n {
+        return .shape_mismatch;
+    }
+    out := try Vector(f64).from(a, [n], start);
+    @undo defer out mut&.drop(a);
+    pairs: usize = 50 if n <= 200 else 20;
+    memory := try a.alloc(f64, (ROWS + 2 * pairs) * n + pairs);
+    defer a.free(memory);
+    for x: in memory { x* = 0.0 }
+    s: Search = .{
+        .n = n,
+        .options = options,
+        .x = out.memory,
+        .slopes = memory[..n],
+        .new = memory[n..2 * n],
+        .new_slopes = memory[2 * n..3 * n],
+        .way = memory[3 * n..4 * n],
+        .bends = memory[4 * n..5 * n],
+        .sizes = memory[5 * n..6 * n],
+        .room = memory[6 * n..7 * n],
+        .free = memory[7 * n..8 * n],
+        .held = memory[8 * n..9 * n],
+        .held_slopes = memory[9 * n..10 * n],
+        .start = memory[10 * n..11 * n],
+        .steps = memory[ROWS * n..(ROWS + pairs) * n],
+        .changes = memory[(ROWS + pairs) * n..(ROWS + 2 * pairs) * n],
+        .products = memory[(ROWS + 2 * pairs) * n..],
+        .most_pairs = pairs,
+    };
+    for i: in 0..n {
+        if !(s&.least(i) <= s&.most(i)) or !(math.abs(s.x[i]*) < f64.inf) {
+            return .not_finite;
+        }
+        s.x[i]* = s&.inside(i, s.x[i]*);
+        s.start[i]* = s.x[i]*;
+    }
+    if n > 0 {
+        if has_slopes { try s mut&.begin_with(both) } else { try s mut&.begin(height) }
+        s.first = s.value;
+        try s mut&.go(has_slopes, height, both);
+    } else { s.value = height(s.x) if !has_slopes else both(s.x, s.slopes) }
+    break @undo;
+    return .{ .x = out, .value = s.value, .asked = s.asked };
+};
+
+// How high it is at `new`; with the slopes there if they come with it.
+Search.look := proc(self: *mut Self, has_slopes: compl bool, height: Height, both: HeightAndSlopes) -> f64 {
+    self*.asked += 1;
+    f := both(self*.new, self*.new_slopes) if has_slopes else height(self*.new);
+    return f if f == f else f64.inf;
+};
+
+// Asks at the start, and close by on both sides along each number: how steep it is and how it
+// bends there.
+Search.begin := proc(self: *mut Self, height: Height) -> Result(Error) {
+    s := self*;
+    self*.value = height(s.x);
+    self*.asked += 1;
+    if !(math.abs(self*.value) < f64.inf) {
+        return .not_finite;
+    }
+    for x: in s.x, size: in s.sizes { size* = math.abs(x*) }
+    self.hear(false, height, proc(_x:, _slopes:) -> { return 0.0 });
+    std.mem.copy(s.new, s.x);
+    for i: in 0..s.n {
+        size := s.sizes[i]* if s.sizes[i]* > 0.0 else 1.0;
+        h := 1e-3 * size;
+        (up:, down:, above:, below:) = (0.0, 0.0, 0.0, 0.0);
+        for _ in 0..12 {
+            (above, below) = (self.inside(i, s.x[i]* + h) - s.x[i]*, self.inside(i, s.x[i]* - h) - s.x[i]*);
+            // (at a limit both on the other side of it)
+            if above == 0.0 { above = 0.5 * below }
+            if below == 0.0 { below = 0.5 * above }
+            (up, down) = (self.at(height, i, above), self.at(height, i, below));
+            most := math.max(math.abs(up), math.abs(down));
+            if !(most < f64.inf) { h *= 0.01 } else if most < 100.0 * self.unsure(self*.value) { h *= 30.0 } else { break }
+        }
+        if !(math.abs(up) + math.abs(down) < f64.inf) {
+            return .not_finite;
+        }
+        if above == 0.0 {
+            // (the two limits are the same)
+            (s.slopes[i]*, s.bends[i]*) = (0.0, 1.0);
+            continue;
+        }
+        (one:, other:) = (up / above, down / below);
+        bend := 2.0 * (one - other) / (above - below);
+        slope := one - 0.5 * bend * above;
+        if math.abs(bend) * h * h < 10.0 * self.unsure(self*.value) { bend = math.abs(slope) / size }
+        // (on top of a hill, or on a saddle: as if it stood a little beside it)
+        if bend < 0.0 and math.abs(slope) < 0.1 * math.abs(bend * h) { slope = bend * h }
+        s.slopes[i]* = slope;
+        s.bends[i]* = math.abs(bend) if bend != 0.0 else 1.0;
+    }
+    return .ok;
+};
+
+// How much higher it is with number `i` moved by `by`. (`new` is the place itself.)
+Search.at := proc(self: *mut Self, height: Height, i: usize, far: f64) -> f64 {
+    self*.new[i]* = self*.x[i]* + far;
+    f := height(self*.new);
+    self*.asked += 1;
+    self*.new[i]* = self*.x[i]*;
+    return f - self*.value if f == f else f64.inf;
+};
+
+// How noisy the height is, as a part of it.
+Search.hear := proc(self: *mut Self, has_slopes: compl bool, height: Height, both: HeightAndSlopes) {
+    far := 0x1p-20;
+    noise := self.hear_at(far, has_slopes, height, both);
+    // (All are the same: it is rounded so much that it shows only farther apart.)
+    while noise < 0.0 and far < 0x1p-7 {
+        far *= 0x1p7;
+        noise = self.hear_at(far, has_slopes, height, both);
+    }
+    // A function that changes a lot over such a distance does so 2^28 times less over one that is
+    // 2^7 times shorter; noise doesn't care.
+    while noise > 100.0 * ULP and far > 0x1p-40 {
+        far *= 0x1p-7;
+        closer := self.hear_at(far, has_slopes, height, both);
+        if closer < 0.0 or closer > 1e-3 * noise { break }
+        noise = closer;
+    }
+    self*.noise = math.max(noise, 0.5 * ULP) if noise < 1e-2 else 0.5 * ULP;
+};
+
+// The noise at seven places in a line: so close to each other that it can't change much between
+// them, and not other than along a line, the differences of their differences are noise (Moré and
+// Wild 2011). Less than 0 if all are the same.
+Search.hear_at := proc(self: *mut Self, apart: f64, has_slopes: compl bool, height: Height, both: HeightAndSlopes) -> f64 {
+    s := self*;
+    COUNT: usize = 7;
+    values: [COUNT]f64 = [0.0].repeat(COUNT);
+    values[0] = s.value;
+    is_same := true;
+    for k: in 1..COUNT {
+        for i: in 0..s.n {
+            size := s.sizes[i]* if s.sizes[i]* > 0.0 else 1.0;
+            // (inwards, if it is near a limit)
+            far := math.copysign(apart * f64.from(k) * size, -1.0 if s.x[i]* + 8.0 * apart * size > self.most(i) else 1.0);
+            s.new[i]* = self.inside(i, s.x[i]* + far);
+        }
+        values[k] = self.look(has_slopes, height, both);
+        is_same = is_same and values[k] == s.value;
+    }
+    if is_same {
+        return -1.0;
+    }
+    noise := 0.0;
+    share := 1.0;
+    for order: in 1..COUNT {
+        sum := 0.0;
+        for k: in 0..COUNT - order {
+            values[k] = values[k + 1] - values[k];
+            sum += values[k] * values[k];
+        }
+        share *= f64.from(order) / f64.from(2 * (2 * order - 1));
+        if order == 4 { noise = math.sqrt(share * sum / f64.from(COUNT - order)) }
+    }
+    noise /= math.abs(s.value);
+    return noise if noise < f64.inf else 0.0;
+};
+
+// Asks at the start and at a place close by, which says how it bends and whether the slopes can
+// be right.
+Search.begin_with := proc(self: *mut Self, both: HeightAndSlopes) -> Result(Error) {
+    s := self*;
+    self*.value = both(s.x, s.slopes);
+    self*.asked += 1;
+    if !(math.abs(self*.value) < f64.inf) {
+        return .not_finite;
+    }
+    for g: in s.slopes {
+        if !(math.abs(g*) < f64.inf) {
+            return .not_finite;
+        }
+    }
+    for x: in s.x, size: in s.sizes { size* = math.abs(x*) }
+    h := 1e-4;
+    for turn: in 0..12 {
+        (up:, down:, most:, turned:, parts:) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i: in 0..s.n {
+            size := s.sizes[i]* if s.sizes[i]* > 0.0 else 1.0;
+            // downhill, each number by another part of its size
+            part := 0.6180339887498949 * f64.from(i + 1);
+            far := math.copysign(h * size * (0.5 + 0.5 * (part - math.floor(part))), -s.slopes[i]*);
+            s.new[i]* = self.inside(i, s.x[i]* + far);
+        }
+        f := both(s.new, s.new_slopes);
+        self*.asked += 1;
+        is_finite := math.abs(f) < f64.inf;
+        for g: in s.new_slopes { is_finite = is_finite and math.abs(g*) < f64.inf }
+        if !is_finite {
+            h *= 0.01;
+            continue;
+        }
+        for i: in 0..s.n {
+            far := s.new[i]* - s.x[i]*;
+            (p:, q:) = (s.slopes[i]* * far, s.new_slopes[i]* * far);
+            up += p;
+            down += q;
+            most += math.abs(p) + math.abs(q);
+            size := s.sizes[i]* if s.sizes[i]* > 0.0 else 1.0;
+            turned += math.abs(q - p);
+            parts += far / size * (far / size);
+        }
+        // (all bend as much as each other, for their size: what each one does here says little)
+        bend := math.max(turned, 1e-3 * most) / parts if parts > 0.0 and most > 0.0 else 1.0;
+        for i: in 0..s.n {
+            size := s.sizes[i]* if s.sizes[i]* > 0.0 else 1.0;
+            s.bends[i]* = bend / (size * size);
+        }
+        // what the slopes say by how much it falls, and what it does
+        off := math.abs(f - self*.value - 0.5 * (up + down));
+        sure := 0.02 * most + 100.0 * self.unsure(self*.value);
+        if off <= sure {
+            return .ok;
+        }
+        // (it may bend so much that they only fit closer by)
+        if turn > 4 { break }
+        h *= 0.03;
+    }
+    return .wrong_slopes;
+};
+
+// The slopes at `x`, measured, and if on both sides how it bends too.
+Search.measure := proc(self: *mut Self, height: Height, x: *[]f64, value: f64, out: *mut []f64) {
+    s := self*;
+    std.mem.copy(s.room, x);
+    for i: in 0..s.n {
+        // so far that noise and bend make it as wrong as each other
+        h := 2.0 * math.sqrt(self.unsure(value) / s.bends[i]*);
+        size := math.max(s.sizes[i]*, math.abs(x[i]*));
+        if s.is_exact { h = math.cbrt(self.unsure(value) / s.bends[i]* * math.max(size, h)) }
+        h = math.max(h, 4.0 * ULP * math.abs(x[i]*));
+        (above:, below:) = (self.inside(i, x[i]* + h), self.inside(i, x[i]* - h));
+        if above == x[i]* or !s.is_exact and s.slopes[i]* > 0.0 and below < x[i]* { above = below }
+        s.room[i]* = above;
+        up := (height(s.room) - value) / (above - x[i]*) if above != x[i]* else 0.0;
+        self*.asked += 1;
+        if s.is_exact and below != above {
+            s.room[i]* = below;
+            down := (height(s.room) - value) / (below - x[i]*) if below != x[i]* else up;
+            self*.asked += 1;
+            bend := 2.0 * (up - down) / (above - below);
+            if below != x[i]* { up -= 0.5 * bend * (above - x[i]*) }
+        }
+        out[i]* = up if math.abs(up) < f64.inf else 0.0;
+        s.room[i]* = x[i]*;
+    }
+};
+
+// Downhill until it doesn't get lower any more.
+Search.go := proc(self: *mut Self, has_slopes: compl bool, height: Height, both: HeightAndSlopes) -> Result(Error) {
+    s := self*;
+    moved_on := 0;
+    // (the way is only as good as what is known of the ground, and with slopes, which cost little,
+    // some steps more make sure)
+    near := s.options.tolerance * (0.01 if has_slopes else 1.0);
+    for _ in 0..2000 + 200 * s.n {
+        self.find_way();
+        fall := dot(s.slopes, s.way);
+        if !(fall < 0.0) and self*.pairs > 0 {
+            self*.pairs = 0;
+            continue;
+        }
+        is_near := true;
+        for w: in s.way, size: in s.sizes {
+            if math.abs(w*) > near * size* { is_near = false }
+        }
+        // (0.5 · fall is what is left to go, if it bends as it did so far)
+        is_stuck := false;
+        if is_near or -fall < 1e-3 * self.unsure(self*.value) {
+            if !has_slopes and !self*.is_exact {
+                self.look_closely(height);
+                continue;
+            }
+        } else if try self.step(has_slopes, height, both, fall) {
+            continue;
+        } else if !has_slopes and !self*.is_exact {
+            self.look_closely(height);
+            continue;
+        } else if self*.pairs > 0 {
+            self*.pairs = 0;
+            continue;
+        } else { is_stuck = true }
+        if !is_stuck {
+            // the last bit of the way, which was too short to look at
+            for i: in 0..s.n { s.new[i]* = self.inside(i, s.x[i]* + s.way[i]*) }
+            f := self.look(has_slopes, height, both);
+            if f <= self*.value + self.unsure(self*.value) {
+                std.mem.copy(s.x, s.new);
+                self*.value = f;
+            }
+        }
+        // It is the lowest place around, by the slopes. (They are 0 on top of a hill too.)
+        if moved_on == 9 or !(try self.is_lower_beside(has_slopes, height, both)) {
+            if is_stuck and -fall > 100.0 * self.unsure(self*.value) {
+                return .no_convergence;
+            }
+            return .ok;
+        }
+        moved_on += 1;
+    }
+    return .no_convergence;
+};
+
+// From here on the slopes are measured on both sides, which is far more exact and takes twice as
+// long.
+Search.look_closely := proc(self: *mut Self, height: Height) {
+    self.hear(false, height, proc(_x:, _slopes:) -> { return 0.0 });
+    self*.is_exact = true;
+    self.measure(height, self*.x, self*.value, self*.slopes);
+};
+
+// Whether it is lower a little beside this place, or further on from where it came. Then it goes on
+// there.
+Search.is_lower_beside := proc(self: *mut Self, has_slopes: compl bool, height: Height, both: HeightAndSlopes) -> Result(Error, bool) {
+    s := self*;
+    is_lower := false;
+    for turn: in 0..2 {
+        for i: in 0..s.n {
+            part := 0.6180339887498949 * f64.from(i + 1);
+            part -= math.floor(part);
+            size := s.sizes[i]* if s.sizes[i]* > 0.0 else math.sqrt(1.0 / s.bends[i]*);
+            s.new[i]* = self.inside(i, s.x[i]* + 1e-3 * size * (part if turn == 0 else 1.0 - part));
+        }
+        f := self.look(has_slopes, height, both);
+        if f < self*.value - 10.0 * self.unsure(self*.value) {
+            is_lower = true;
+            self*.value = f;
+            break;
+        }
+    }
+    // (it may go down for ever, less and less)
+    far := 0.1;
+    while !is_lower and far < 1e7 {
+        is_other := false;
+        for i: in 0..s.n {
+            s.new[i]* = self.inside(i, s.x[i]* + far * (s.x[i]* - s.start[i]*));
+            if s.new[i]* != s.x[i]* { is_other = true }
+        }
+        if !is_other { break }
+        f := self.look(has_slopes, height, both);
+        if f > self*.value + 10.0 * self.unsure(self*.value) { break }
+        if f < self*.value - 10.0 * self.unsure(self*.value) {
+            is_lower = true;
+            self*.value = f;
+            break;
+        }
+        far *= 10.0;
+    }
+    // (flat for ever is fine, if it didn't come here by going down less and less)
+    if (far >= 1e7 or is_lower) and self*.is_running or self*.value == -f64.inf {
+        return .no_minimum;
+    }
+    if is_lower {
+        std.mem.copy(s.x, s.new);
+        for x: in s.x, size: in s.sizes { size* = math.max(size*, math.abs(x*)) }
+        if has_slopes { std.mem.copy(s.slopes, s.new_slopes) } else { self.measure(height, s.x, self*.value, s.slopes) }
+        self*.pairs = 0;
+    }
+    return is_lower;
+};
+
+// The way to go: to where the ground would be lowest if it bent on as it did over the last
+// steps.
+Search.find_way := proc(self: *mut Self) {
+    s := self*;
+    is_free := true;
+    for i: in 0..s.n {
+        g := s.slopes[i]*;
+        is_held := g > 0.0 and s.x[i]* <= self.least(i) or g < 0.0 and s.x[i]* >= self.most(i);
+        s.free[i]* = 0.0 if is_held else 1.0;
+        s.way[i]* = 0.0 if is_held else -g;
+        is_free = is_free and !is_held;
+    }
+    shares: [50]f64 = [0.0].repeat(50);
+    products: [50]f64 = [0.0].repeat(50);
+    for k: in 0..s.pairs {
+        at := (s.next_pair + s.most_pairs - 1 - k) % s.most_pairs;
+        (step:, change:) = (s.steps[at * s.n..(at + 1) * s.n], s.changes[at * s.n..(at + 1) * s.n]);
+        product := s.products[at]*;
+        if !is_free {
+            product = 0.0;
+            for p: in step, q: in change, free: in s.free { product += p* * q* * free* }
+        }
+        // (it may bend the other way among those that are free)
+        products[at] = product;
+        if product <= 0.0 { continue }
+        shares[at] = dot(step, s.way) / product;
+        add(s.way, -shares[at], change);
+        if !is_free { self.hold() }
+    }
+    for w: in s.way, bend: in s.bends { w* /= bend* }
+    for k: in 0..s.pairs {
+        at := (s.next_pair + s.most_pairs - s.pairs + k) % s.most_pairs;
+        if products[at] <= 0.0 { continue }
+        (step:, change:) = (s.steps[at * s.n..(at + 1) * s.n], s.changes[at * s.n..(at + 1) * s.n]);
+        add(s.way, shares[at] - dot(change, s.way) / products[at], step);
+        if !is_free { self.hold() }
+    }
+};
+
+// Numbers that would only go beyond their limits don't move.
+Search.hold := proc(self: *mut Self) {
+    for w: in self*.way, free: in self*.free { w* *= free* }
+};
+
+// Goes along the way to a place that is lower, and where it isn't as steep any more. False if
+// there is none.
+Search.step := proc(self: *mut Self, has_slopes: compl bool, height: Height, both: HeightAndSlopes, fall: f64) -> Result(Error, bool) {
+    s := self*;
+    before := self*.value;
+    unsure := self.unsure(before);
+    (t:, low:, high:, f:) = (1.0, 0.0, f64.inf, 0.0);
+    (is_found:, has_low:, low_f:) = (false, false, 0.0);
+    for turn: in 0..60 {
+        (gain:, is_other:, is_held:) = (0.0, false, false);
+        for i: in 0..s.n {
+            to := s.x[i]* + t * s.way[i]*;
+            s.new[i]* = self.inside(i, to);
+            if s.new[i]* != to { is_held = true }
+            if s.new[i]* != s.x[i]* { is_other = true }
+            gain += s.slopes[i]* * (s.new[i]* - s.x[i]*);
+        }
+        if !is_other { break }
+        f = self.look(has_slopes, height, both);
+        if f == -f64.inf {
+            return .no_minimum;
+        }
+        if turn == 5 and !has_low {
+            // (it may be noisier here than it was where it began)
+            std.mem.copy(s.held, s.new);
+            self.hear(has_slopes, height, both);
+            std.mem.copy(s.new, s.held);
+            if self.unsure(before) > 4.0 * unsure {
+                return false;
+            }
+        }
+        if !(f <= before + 1e-4 * gain + 2.0 * unsure) {
+            high = t;
+            // the lowest place of the parabola with this height, or somewhere in between
+            guess := -0.5 * fall * t * t / (f - before - fall * t);
+            t = low + 0.4 * (high - low) if has_low else (math.min(0.5 * t, math.max(0.1 * t, guess)) if f < f64.inf else 0.1 * t);
+            continue;
+        }
+        if !has_slopes { self.measure(height, s.new, f, s.new_slopes) }
+        slope := dot(s.new_slopes, s.way);
+        if is_held or slope >= 0.9 * fall {
+            is_found = true;
+            break;
+        }
+        // It goes on down as steep as here: further.
+        (low, has_low, low_f) = (t, true, f);
+        std.mem.copy(s.held, s.new);
+        std.mem.copy(s.held_slopes, s.new_slopes);
+        if high < f64.inf { t = low + 0.5 * (high - low) } else {
+            // (not far when it gets steeper: a lowest point may be near)
+            t *= 2.0 if slope < fall else math.min(10.0, math.max(3.0, 1.0 / (1.0 - slope / fall)));
+            if turn > 50 {
+                return .no_minimum;
+            }
+        }
+    }
+    if !is_found {
+        if !has_low {
+            return false;
+        }
+        f = low_f;
+        std.mem.copy(s.new, s.held);
+        std.mem.copy(s.new_slopes, s.held_slopes);
+    }
+    if -fall < 10.0 * unsure {
+        // The heights don't tell any more whether it is lower: the slopes do.
+        (old:, new:) = (0.0, 0.0);
+        for p: in s.slopes, q: in s.new_slopes, bend: in s.bends, free: in s.free {
+            old += p* * p* / bend* * free*;
+            new += q* * q* / bend* * free*;
+        }
+        if new > 0.25 * old {
+            return false;
+        }
+    }
+
+    // what was learned
+    at := s.next_pair;
+    (step:, change:) = (s.steps[at * s.n..(at + 1) * s.n], s.changes[at * s.n..(at + 1) * s.n]);
+    (product:, most:, long:, all:) = (0.0, 0.0, 0.0, 0.0);
+    for i: in 0..s.n {
+        step[i]* = s.new[i]* - s.x[i]*;
+        size := math.max(s.sizes[i]*, math.abs(s.new[i]*));
+        if size == 0.0 { size = 1.0 }
+        change[i]* = s.new_slopes[i]* - s.slopes[i]*;
+        product += step[i]* * change[i]*;
+        most += math.abs(step[i]* * change[i]*);
+        long = math.max(long, math.abs(step[i]* / size));
+        all = math.max(all, math.abs((s.new[i]* - s.start[i]*) / size));
+    }
+    self*.taken += 1;
+    self*.is_running = before - f < 1e-6 * (self*.first - f) and long * f64.from(self*.taken) > 0.1 * all;
+    if product > math.max(1e-10 * most, 0x1p-900) and (has_slopes or product > 4.0 * unsure) {
+        s.products[at]* = product;
+        self*.next_pair = (at + 1) % s.most_pairs;
+        self*.pairs = math.min(s.pairs + 1, s.most_pairs);
+        // (as much as over this step: Shanno and Phua 1978)
+        bent := 0.0;
+        for q: in change, bend: in s.bends { bent += q* * q* / bend* }
+        for bend: in s.bends { bend* = math.max(0x1p-1000, bent / product * bend*) }
+    }
+    std.mem.copy(s.x, s.new);
+    std.mem.copy(s.slopes, s.new_slopes);
+    for x: in s.x, size: in s.sizes { size* = math.max(0.9 * size*, math.abs(x*)) }
+    self*.value = f;
+    return true;
+};

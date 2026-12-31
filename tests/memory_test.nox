@@ -44,6 +44,31 @@ test_equations := proc() -> Result(Error) {
     return .ok;
 };
 
+test_solvers := proc() -> Result(Error) {
+    valley := proc(x: *[]f64) -> f64 {
+        (p:, q:) = (x[1]* - x[0]* * x[0]*, 1.0 - x[0]*);
+        return 100.0 * p * p + q * q;
+    };
+    offs := proc(x: *[]f64, off: *mut []f64) {
+        off[0]* = 10.0 * (x[1]* - x[0]* * x[0]*);
+        off[1]* = 1.0 - x[0]*;
+    };
+    try run_short(proc(l:) -> {
+        low := try sci.minimize(l, [-1.2, 1.0]&, valley);
+        low mut&.drop(l);
+        same := try sci.minimize_squares(l, [-1.2, 1.0]&, 2, offs);
+        same mut&.drop(l);
+        found := try sci.solve_equations(l, [-1.2, 1.0]&, offs);
+        found mut&.drop(l);
+        fitted := try sci.fit(l, [0.0, 1.0, 2.0]&, [1.0, 3.0, 5.0]&, [0.0, 1.0]&, proc(t:, p:) -> { return p[0]* + p[1]* * t* });
+        fitted mut&.drop(l);
+        zeros := try sci.find_zeros(l, 0.0, 9.0, proc(x:) -> { return math.sin(x) });
+        zeros mut&.drop(l);
+        return .ok;
+    });
+    return .ok;
+};
+
 test_memory_runs_out := proc() -> Result(Error) {
     a := testing.allocator;
     r := std.random.Xoshiro256.new(9);
