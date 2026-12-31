@@ -57,6 +57,14 @@ NonlinearSolve and Roots), again as they come:
 | a curve that doesn't depend on its fourth parameter | none | error | 1, and a warning | right without errors |
 | errors of the parameters when the measurements get ten times as inexact | ten times | ten times | the same | ten times |
 
+And with sparse matrices (SciPy's SuperLU, Julia's CHOLMOD and UMFPACK, Fortran's MUMPS):
+
+| | right | sci | SciPy | Julia | Fortran |
+|---|---|---|---|---|---|
+| 50 pipes in a ring, where water flows in and nowhere out | none | error | 1.5e15 | 9.5e15 | 1.5e15 |
+| 400 unknowns, each 10.1 times the one before, the last | not to be told | error | NaN, and a warning | -Inf | NaN |
+| a symmetric grid of which one item is off by its last digit | Cholesky's way | Cholesky's | LU, as for all | LU | what it is told |
+
 NumPy does the last two of the first table right with a copy it doesn't mention. sci says that the
 memory is shared and leaves the copy to the program.
 
@@ -513,6 +521,63 @@ between two ends, and those where the function only touches 0.
 **What it can't know.** There may be a lower point elsewhere: all but `find_lowest` go
 down from where they start, as those of the others do.
 
+### Sparse matrices: one kind, and one way to solve
+
+**One kind.** `Sparse(T)` holds its rows one after the other, the columns of each in order.
+SciPy has seven kinds, each good at something else, and a warning for programs that do what the
+one at hand is slow at; `*` is the matrix product of some and multiplies each item of others.
+Here a matrix is made at once, from entries in any order (`from_entries`). Those for the same
+place are added up: a spring or a resistor adds its four numbers and needn't know what else is
+there. A new item needs a new matrix, and `item` says so with a `null`, so that no loop puts
+them in one by one without its author seeing what that takes. The places of a sum or a product
+don't depend on the numbers: a 0 that comes out is held, until `filter` leaves it out. Only
+`to_matrix` makes room for all the zeros.
+
+**One way to solve.** `m.solve(a, b)`, or `m.factor(a)` for several right sides. SciPy's
+`spsolve` takes every matrix as one that isn't symmetric, and Cholesky's way is in packages that
+have to be found first; MUMPS is told with a number what the matrix is. sci looks: a matrix that
+is its own mirror image but for rounding is solved Cholesky's way, and when that fails halfway,
+as any other. `is_definite` of the factors says which it was. Julia looks too, but one last
+digit that differs costs it twice the time.
+
+**The order decides everything.** Solving for one unknown ties its neighbours to each other, and
+a bad order ties all to all. The 200,000 nodes of the circuit below take SciPy 20 seconds,
+because it looks for an order that is good whichever rows are exchanged later (COLAMD), and sci
+0.85. sci takes the unknown with the fewest neighbours next (Amestoy, Davis and Duff 1996). For
+bodies in space that is up to three times the work of cutting them in halves again and again
+(George 1973); for flat nets and circuits the cuts win little and take their time. So it counts
+the work of the first, tries the second only if there is much to win, and keeps the better one.
+CHOLMOD does that too, with METIS, a library of its own. The cuts of `cuts.nox` lead to 1 to 21
+% more work than those of METIS on the bodies and grids below, and take half of its time or
+less.
+
+**Large items on the diagonal first.** A matrix that isn't symmetric needs its rows exchanged,
+so that nothing is divided by next to nothing, and exchanges spoil the order. So each unknown
+gets a row of its own before that, all together those with the largest product (Olschowka and
+Neumaier 1996; Duff and Koster 2001), and rows and columns are scaled so that no item is larger
+than those on the diagonal. After that nearly all exchanges stay within a small block, and an
+unknown that finds no good row there waits for a later one. All this is left out when the
+diagonal is good as it is. Groups of unknowns that depend on others but not the other way round
+are solved for one after the other.
+
+**Blocks, not items.** Unknowns with the same neighbours are solved for together, as a small
+full matrix (Duff and Reid 1983), by the procedures that multiply full matrices. With a pool the
+parts between the cuts are done side by side, and the large blocks at the end by all threads
+together. The parts don't depend on how many threads there are, and so neither do the bits of
+the answer (`test_large`).
+
+**New numbers at the same places** are most of the work of a simulation: `factors.renew(a, m)`
+keeps the order and the memory. When the new numbers make the old order a bad one, it looks for
+another by itself.
+
+**Every answer is checked.** It is put into the equations, and corrected as long as that helps.
+Where the condition says that maybe no digit is right, one more system is solved to see how far
+off the answer is, and only if really none is right it is `.singular`. The condition alone would
+refuse systems whose unknowns are in very different units, and a look at the diagonal alone,
+which is how the others know, misses the chain above, on whose diagonal everything is 1. 24,000
+small random matrices, among them singular ones, empty rows and wild scales, end as the dense
+solver says, both as they come and with the exchange of rows for all.
+
 ## Speed
 
 The machine is a cloud server (Xeon at 2.1 GHz with AVX-512, 4 processors), the
@@ -658,6 +723,49 @@ computes them from the program. SciPy and Julia with the method that found the m
 so.) Fortran is MINPACK and L-BFGS-B, which SciPy calls too.
 `bench/minima.nox`, `minima.py`, `minima.jl` and `minima.f90` make this table.
 
+Sparse systems, one thread, milliseconds: the factors / the factors again with new numbers at the
+same places / one solution. SciPy has no way to do the second:
+
+| | sci | SciPy | Julia | Fortran, MUMPS |
+|---|---|---|---|---|
+| a grid of 1000 x 1000 points | 1631 / 1069 / 148 | 13284 / 285 | 2037 / 1373 / 162 | 4896 / 1733 / 231 |
+| of 50 x 50 x 50 | 2763 / 1936 / 64 | 138654 / 346 | 3736 / 3579 / 90 | 3973 / 2862 / 122 |
+| an elastic cube, 56,862 unknowns | 2276 / 1922 / 66 | 42964 / 194 | 4708 / 4306 / 87 | 2708 / 2423 / 74 |
+| a grid of 700 x 700 with a wind, not symmetric | 1798 / 1513 / 83 | 6397 / 129 | 4488 / 3521 / 92 | 3084 / 1522 / 116 |
+| of 45 x 45 x 45 with a wind | 2468 / 1827 / 43 | 118245 / 234 | 6057 / 5654 / 149 | 2975 / 2279 / 71 |
+| a circuit of 200,000 nodes | 851 / 411 / 121 | 20176 / 140 | 2864 / 1921 / 77 | 1883 / 390 / 52 |
+| a plant of 90,000 unknowns, zeros on the diagonal | 262 / 94 / 10 | 320 / 14 | 416 / 264 / 7 | 787 / 119 / 20 |
+
+sci's times have the condition and the check of each answer in them; Julia's circuit is off by
+1e-4, sci's and MUMPS' by less than 1e-6. MUMPS and Julia were told which ones are symmetric. MUMPS
+calls OpenBLAS here, Julia its own.
+
+Four threads:
+
+| | sci | Julia | Fortran, MUMPS |
+|---|---|---|---|
+| a grid of 1000 x 1000 points | 1130 / 607 | 2034 / 1391 | 4646 / 1356 |
+| of 50 x 50 x 50 | 1339 / 776 | 3819 / 3573 | 2592 / 1456 |
+| an elastic cube | 1107 / 829 | 4831 / 4560 | 1548 / 1256 |
+| a grid of 700 x 700 with a wind | 961 / 679 | 4629 / 3598 | 2623 / 1053 |
+| of 45 x 45 x 45 with a wind | 1173 / 736 | 6180 / 5748 | 2061 / 1270 |
+| a circuit | 644 / 226 | 2903 / 1971 | 1911 / 399 |
+| a plant | 220 / 56 | 408 / 266 | 796 / 114 |
+
+Products, one thread: with a vector / with itself. MUMPS has none, Fortran's column is a loop:
+
+| | sci | SciPy | Julia | Fortran |
+|---|---|---|---|---|
+| a grid of 1000 x 1000 points | 8.9 / 184 | 8.02 / 182 | 5.1 / 131 | 4.3 |
+| of 50 x 50 x 50 | 0.55 / 33 | 0.58 / 33 | 0.75 / 28 | 0.56 |
+| an elastic cube | 2.25 / 381 | 2.88 / 822 | 2.97 / 542 | 2.91 |
+| a grid of 700 x 700 with a wind | 1.60 / 77 | 1.73 / 86 | 2.09 / 57 | 2.10 |
+| of 45 x 45 x 45 with a wind | 0.39 / 23 | 0.43 / 24 | 0.53 / 21 | 0.40 |
+| a circuit | 2.21 / 154 | 2.23 / 289 | 2.74 / 301 | 2.29 |
+| a plant | 1.10 / 37 | 1.07 / 100 | 1.32 / 64 | 1.12 |
+
+`bench/sparse.nox`, `sparse.py`, `sparse.jl` and `sparse.f90` make these tables.
+
 What is slower than it should be:
 
 - **Solving with threads** gains little below 2000 equations: the columns that
@@ -670,6 +778,10 @@ What is slower than it should be:
   time, which belongs in Nox's `std.sort`, for everybody.
 - **Running sums** cost up to four times a plain one: that is the price of their
   digits.
+- **A large sparse matrix by a vector** takes twice as long once it is larger than the
+  processor's cache: Nox's heap lets all large blocks begin at the same place of a page, so that
+  they get in each other's way. 64 bytes between them would do (measured: 3.2 ms for 8.9).
+- **The circuit's solution** is corrected once, which MUMPS doesn't do by itself.
 - **Small products** (24 to 100 rows) take up to 1.6 times as long.
 - **Stiff equations to a few digits** take up to twice as long as with RADAU, which goes
   down to an order of 5 for them.
@@ -686,7 +798,11 @@ What is slower than it should be:
 - cosine and sine transforms, windows, spectrograms, filters
 - convolution that mirrors or repeats the signal beyond its ends: it counts as 0
 - only some of the eigenvalues, or of the singular values
-- sparse and banded matrices, and systems solved step by step
+- of sparse matrices: eigenvalues, least squares, systems solved step by step, which are the way
+  for bodies of more than a few hundred thousand unknowns, complex numbers, and Matrix Market's
+  files
+- symmetric sparse matrices that aren't positive definite (flows, conditions between the
+  unknowns) are solved as any other, which is twice the work or more of a way of their own
 - differential equations with conditions that hold all the time (a pendulum in x and y), with
   delays, with noise, or that keep an energy for millions of turns; stiff ones of tens of
   thousands of numbers that all depend on many others

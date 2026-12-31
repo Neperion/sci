@@ -84,6 +84,19 @@ main := proc() -> Result(sci.Error) {
     }
     println(f"{"covariance of 1000 days, 3 sensors"&#<34}{(try (try Matrix(f64).build(a, [1000, 3], proc(at:) -> { return waves.at([at[0]]) * f64.from(at[1]) })).covariance(a)).shape}");
 
+    // sparse matrices
+    ring := try sci.Sparse(f64).from_diagonals(a, [50, 50], [-49, -1, 0, 1, 49]&, [-1.0, -1.0, 2.0, -1.0, -1.0]&);
+    first := try Vector(f64).new(a, [50]);
+    first.data[0]* = 1.0;
+    say("50 pipes in a ring, 1 flows in"&, ring.solve(a, first));
+    steep := try sci.Sparse(f64).from_diagonals(a, [400, 400], [-1, 0]&, [-10.1, 1.0]&);
+    many := try Vector(f64).full(a, [400], 0.1);
+    say("each 10.1 times the last, all .1"&, steep.solve(a, try steep.mul(a, many)));
+    n := 200;
+    grid := try sci.Sparse(f64).from_diagonals(a, [n * n, n * n], [-200, -1, 0, 1, 200]&, [-1.0, -1.0, 4.1, -1.0, -1.0]&);
+    grid.items[1]* *= 1.0 + 1e-15;
+    println(f"{"symmetric but for rounding: is"&#<34}{"Cholesky's"& if (try grid.factor(a)).is_definite else "LU"&}");
+
     // differential equations, all but the relay as they come
     turns := 200.0 * math.pi;
     ode("spring after 100 turns, 1"&, [1.0, 0.0]&, turns, .{ }, proc(_t: f64, y: *[]f64, r: *mut []f64) { (r[0]*, r[1]*) = (y[1]*, -y[0]*) });

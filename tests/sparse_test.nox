@@ -1,0 +1,399 @@
+// Sparse matrices, against the same matrices with all their items.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+nets := import("nets.nox");
+math := std.math;
+testing := std.testing;
+Entry := sci.Entry;
+Matrix := sci.Matrix;
+Sparse := sci.Sparse;
+Vector := sci.Vector;
+expect := testing.expect;
+expect_equal := testing.expect_equal;
+expect_equal_slices := testing.expect_equal_slices;
+expect_equal_strings := testing.expect_equal_strings;
+expect_near := testing.expect_near;
+Error := union { std: std.Error, sci: sci.Error };
+
+out_of_memory := Result(Error){ .err = .{ .sci = .out_of_memory } };
+
+// A random one of any shape, with up to `count` items.
+random_one := proc(random: std.random.Random, shape: [2]usize, count: usize) -> Result(sci.Error, Sparse(f64)) {
+    a := testing.allocator;
+    list: std.List(Entry(f64)) = .{ };
+    defer list mut&.drop(a);
+    if shape[0] > 0 and shape[1] > 0 {
+        for _ in 0..random.below(usize, count + 1) {
+            try list mut&.append(a, .{ .row = random.below(usize, shape[0]), .column = random.below(usize, shape[1]), .item = f64.from(random.below(i32, 9)) - 4.0 });
+        }
+    }
+    return Sparse(f64).from_entries(a, shape, list.elems);
+};
+
+// Whether rows are in order, with each column once, and all is where it should be.
+is_whole := proc(m: Sparse(f64)) -> bool {
+    if m.starts.len != m.shape[0] + 1 or m.starts[0]* != 0 or m.starts[m.shape[0]]* != m.items.len or m.columns.len != m.items.len {
+        return false;
+    }
+    for i: in 0..m.shape[0] {
+        row := m.row(i);
+        for j: in row.columns, k: in 0.. {
+            if j* >= m.shape[1] or k > 0 and row.columns[k - 1]* >= j* {
+                return false;
+            }
+        }
+    }
+    return true;
+};
+
+// Whether the sparse matrix has the items of the other one. Both are freed.
+expect_same := proc(m: Sparse(f64), full: Matrix(f64)) -> Result(Error) {
+    a := testing.allocator;
+    (one:, other:) = (m, full);
+    defer one mut&.drop(a);
+    defer other mut&.drop(a);
+    try expect(is_whole(m));
+    items := try m.to_matrix(a);
+    defer items mut&.drop(a);
+    try expect(items.shape == full.shape);
+    for i: in 0..full.shape[0] {
+        for j: in 0..full.shape[1] { try expect_near(items.at([i, j]), full.at([i, j]), 1e-13) }
+    }
+    return .ok;
+};
+
+test_made_from_entries := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Sparse(f64).from_entries(a, [2, 3], [
+        .{ .row = 1, .column = 2, .item = 1.0 },
+        .{ .row = 0, .column = 1, .item = 2.0 },
+        .{ .row = 1, .column = 0, .item = 3.0 },
+        .{ .row = 1, .column = 2, .item = 0.5 },
+    ]&);
+    defer m mut&.drop(a);
+    try expect_equal(m.count(), 3);
+    try expect_equal_slices(m.columns, [u32.from(1), 0, 2]&);
+    try expect_equal_slices(m.items, [2.0, 3.0, 1.5]&);
+    try expect_equal(m.at([1, 2]), 1.5);
+    try expect_equal(m.at([0, 0]), 0.0);
+    try expect(m.item([0, 0]) == null);
+    m.item([0, 1])?* = 7.0;
+    try expect_equal(m.at([0, 1]), 7.0);
+    try expect(Sparse(f64).from_entries(a, [2, 2], [.{ .row = 0, .column = 2, .item = 1.0 }]&).err == .shape_mismatch);
+    try expect(Sparse(f64).new(a, [1, usize.from(u32.max)], 0).err == .too_large);
+    return .ok;
+};
+
+test_text := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Sparse(f64).from_entries(a, [2, 3], [.{ .row = 0, .column = 1, .item = -2.25 }, .{ .row = 1, .column = 0, .item = 10.0 }]&);
+    defer m mut&.drop(a);
+    text := f"{m&.fmt()}".allocate(a).ok orelse return out_of_memory;
+    defer a.free(text);
+    try expect_equal_strings(text, "[[  .  , -2.25,   .  ],\n [10.00,   .  ,   .  ]]"&);
+    large := try Sparse(f64).from_diagonals(a, [1000, 1000], [0, 1]&, [2.0, -1.0]&);
+    defer large mut&.drop(a);
+    long := f"{large&.fmt()}".allocate(a).ok orelse return out_of_memory;
+    defer a.free(long);
+    try expect_equal_strings(long, "1000 x 1000, 1999 items\n(0, 0)  2.0\n(0, 1) -1.0\n(1, 1)  2.0\n...\n(998, 998)  2.0\n(998, 999) -1.0\n(999, 999)  2.0"&);
+    none := try Sparse(f64).new(a, [0, 0], 0);
+    defer none mut&.drop(a);
+    none.starts[0]* = 0;
+    empty := f"{none&.fmt()}".allocate(a).ok orelse return out_of_memory;
+    defer a.free(empty);
+    try expect_equal_strings(empty, "[]"&);
+    return .ok;
+};
+
+test_operations := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(21);
+    random := r mut&.random();
+    for go: in 0..300 {
+        shape := [random.below(usize, 12), random.below(usize, 12)];
+        m := try random_one(random, shape, 40);
+        defer m mut&.drop(a);
+        other := try random_one(random, shape, 40);
+        defer other mut&.drop(a);
+        full := try m.to_matrix(a);
+        defer full mut&.drop(a);
+        try expect_same(try Sparse(f64).from_matrix(a, full), try full.copy(a));
+        try expect_same(try m.transpose(a), try full.transpose().copy(a));
+        try expect_same(try m.scale(a, 2.5), try Matrix(f64).build(a, shape, proc(at:) -> { return 2.5 * m.at(at) }));
+        try expect_same(try m.add(a, other), try Matrix(f64).build(a, shape, proc(at:) -> { return m.at(at) + other.at(at) }));
+        try expect_same(try m.sub(a, other), try Matrix(f64).build(a, shape, proc(at:) -> { return m.at(at) - other.at(at) }));
+        try expect_same(try m.add_scaled(a, 0.5, other), try Matrix(f64).build(a, shape, proc(at:) -> { return m.at(at) + 0.5 * other.at(at) }));
+        try expect_same(try m.filter(a, proc(row:, column:, x:) -> { return row < column and x > 0.0 }), try Matrix(f64).build(a, shape, proc(at:) -> { return math.max(m.at(at), 0.0) if at[0] < at[1] else 0.0 }));
+        try expect_same(try m.kronecker(a, other), try Matrix(f64).build(a, [shape[0] * shape[0], shape[1] * shape[1]], proc(at:) -> {
+            return m.at([at[0] / shape[0], at[1] / shape[1]]) * other.at([at[0] % shape[0], at[1] % shape[1]]);
+        }));
+        for axis: in 0..usize.from(2) {
+            if shape[axis] == 0 { continue }
+            places: [5]usize;
+            for p: in places mut& { p* = random.below(usize, shape[axis]) }
+            try expect_same(try m.take(a, axis, places&), try full.take(a, axis, places&));
+        }
+        if shape[0] == shape[1] {
+            diagonal := try m.diagonal(a);
+            defer diagonal mut&.drop(a);
+            for i: in 0..shape[0] { try expect_equal(diagonal.at([i]), m.at([i, i])) }
+        }
+    }
+    return .ok;
+};
+
+test_products := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(22);
+    random := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    for go: in 0..300 {
+        (rows:, depth:, columns:) = (random.below(usize, 14), random.below(usize, 14), random.below(usize, 40));
+        x := try random_one(random, [rows, depth], 50);
+        defer x mut&.drop(a);
+        y := try random_one(random, [depth, columns], 150);
+        defer y mut&.drop(a);
+        (full_x:, full_y:) = (try x.to_matrix(a), try y.to_matrix(a));
+        defer full_x mut&.drop(a);
+        defer full_y mut&.drop(a);
+        product := try full_x.mul(a, full_y);
+        defer product mut&.drop(a);
+        try expect_same(try x.mul_sparse(a, y), try product.copy(a));
+        // by a matrix, and by one whose rows don't lie side by side
+        for v: in [full_y, full_y.slice([.{ }, .{ .step = -1 }])] {
+            out := try x.mul(a, v);
+            defer out mut&.drop(a);
+            for i: in 0..rows {
+                for j: in 0..columns { try expect_equal(out.at([i, j]), product.at([i, j if v.strides[1] > 0 else columns - 1 - j])) }
+            }
+        }
+        for j: in 0..columns {
+            out := try x.mul(a, full_y.column(j));
+            defer out mut&.drop(a);
+            for i: in 0..rows { try expect_equal(out.at([i]), product.at([i, j])) }
+        }
+    }
+    // the same to the last bit with any number of threads
+    m := try nets.grid(f64, a, 40, 3, 0.3);
+    defer m mut&.drop(a);
+    v := try Matrix(f64).build(a, [64000, 11], proc(at:) -> { return random.float(f64) });
+    defer v mut&.drop(a);
+    (one:, shared:) = (try m.mul(a, v), try m.mul(a, v, .{ .pool = pool }));
+    defer one mut&.drop(a);
+    defer shared mut&.drop(a);
+    try expect_equal_slices(one.memory, shared.memory);
+    (few:, more:) = (try m.mul(a, v.column(3)), try m.mul(a, v.column(3), .{ .pool = pool }));
+    defer few mut&.drop(a);
+    defer more mut&.drop(a);
+    try expect_equal_slices(few.memory, more.memory);
+    (square:, other:) = (try m.mul_sparse(a, m), try m.mul_sparse(a, m, .{ .pool = pool }));
+    defer square mut&.drop(a);
+    defer other mut&.drop(a);
+    try expect(is_whole(square));
+    try expect_equal_slices(square.starts, other.starts);
+    try expect_equal_slices(square.columns, other.columns);
+    try expect_equal_slices(square.items, other.items);
+
+    out := try Vector(f64).new(a, [64000]);
+    defer out mut&.drop(a);
+    try expect(m.mul_into(out, out).err == .overlap);
+    try expect(m.mul_into(out, one.column(0).part(0, 1, 9)).err == .shape_mismatch);
+    try expect(m.mul(a, one.column(0).part(0, 1, 9)).err == .shape_mismatch);
+    small := try Sparse(f64).identity(a, 3);
+    defer small mut&.drop(a);
+    try expect(m.mul_sparse(a, small).err == .shape_mismatch);
+    return .ok;
+};
+
+with T: type {
+    // The largest part of |b - m · x| that rounding doesn't explain, in units of the type's
+    // last digit: how far m would have to be from what it is for x to be right.
+    amiss := proc(m: Sparse(T), x: Vector(T), b: Vector(T)) -> f64 {
+        worst := 0.0;
+        for i: in 0..m.shape[0] {
+            row := m.row(i);
+            sum := f64.from(b.at([i]));
+            size := math.abs(sum);
+            for j: in row.columns, y: in row.items {
+                part := f64.from(y*) * f64.from(x.at([j*]));
+                sum -= part;
+                size += math.abs(part);
+            }
+            if size > 0.0 { worst = math.max(worst, math.abs(sum) / size) }
+        }
+        return worst / (2.22e-16 if T == f64 else 1.19e-7);
+    };
+}
+
+test_solves := proc() -> Result(Error) {
+    try solves(f64);
+    return solves(f32);
+};
+
+solves := proc(T: type) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(23);
+    random := r mut&.random();
+    (solved: usize, singular: usize) = (0, 0);
+    for go: in 0..1200 {
+        n := 1 + random.below(usize, 40);
+        m := try nets.some(T, a, random, go % nets.KINDS, n);
+        defer m mut&.drop(a);
+        full := try m.to_matrix(a);
+        defer full mut&.drop(a);
+        x := try Vector(T).build(a, [n], proc(_:) -> { return T.from(random.below(i32, 9)) - 4.0 });
+        defer x mut&.drop(a);
+        b := try m.mul(a, x);
+        defer b mut&.drop(a);
+        options: sci.Options = .{ .same_everywhere = go % 3 == 0 };
+        f := try m.factor(a, options);
+        defer f mut&.drop(a);
+        dense := try full.lu(a);
+        defer dense mut&.drop(a);
+        try expect(f.is_definite == (go % nets.KINDS == 4 or go % nets.KINDS == 5) or f.is_definite == true and is_definite(full));
+        if f.is_singular() {
+            singular += 1;
+            try expect(dense.is_singular());
+            try expect(f.solve(a, b).err == .singular);
+            try expect_equal((try f.log_determinant(a)).sign, 0.0);
+            continue;
+        }
+        // (Scaled rows and columns can be solved for where the others are almost singular: the
+        // dense one doesn't tell then.)
+        is_close := dense.condition * (2.22e-16 if T == f64 else 1.19e-7) > 0.01;
+        try expect(!dense.is_singular() or is_close and go % 2 == 1);
+        done := f.solve(a, b, options);
+        if done.err => e: {
+            try expect(is_close and e == .singular);
+            continue;
+        }
+        y := done.ok;
+        defer y mut&.drop(a);
+        solved += 1;
+        try expect(amiss(m, y, b) <= 8.0);
+        (det:, other:) = (try f.log_determinant(a), dense.log_determinant());
+        if !is_close {
+            try expect_equal(det.sign, other.sign);
+            try expect_near(det.log, other.log, 1e-2);
+        }
+        // several right sides are solved for one by one
+        two := try Matrix(T).build(a, [n, 2], proc(at:) -> { return b.at([at[0]]) * (1.0 if at[1] == 0 else 2.0) });
+        defer two mut&.drop(a);
+        both := try f.solve(a, two, options);
+        defer both mut&.drop(a);
+        for i: in 0..n {
+            try expect_equal(both.at([i, 0]), y.at([i]));
+            try expect_equal(both.at([i, 1]), 2.0 * y.at([i]));
+        }
+    }
+    try expect(solved > 600);
+    try expect(singular > 200);
+    return .ok;
+};
+
+with T: type {
+    is_definite := proc(m: Matrix(T)) -> bool {
+        f := m.cholesky(testing.allocator).ok orelse return false;
+        f mut&.drop(testing.allocator);
+        return true;
+    };
+}
+
+// Other numbers at the same places, and at others.
+test_renew := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(24);
+    random := r mut&.random();
+    for go: in 0..400 {
+        n := 2 + random.below(usize, 30);
+        m := try nets.some(f64, a, random, go % nets.KINDS, n);
+        defer m mut&.drop(a);
+        f := try m.factor(a);
+        defer f mut&.drop(a);
+        for turn: in 0..4 {
+            // a little different, wholly different, and then another matrix
+            for x: in m.items { x* *= 1.0 + 0.1 * random.float(f64) if turn < 2 else 20.0 * random.float(f64) - 10.0 }
+            if turn == 3 {
+                m mut&.drop(a);
+                m = try nets.some(f64, a, random, (go + 1) % nets.KINDS, n + go % 2);
+            }
+            try f mut&.renew(a, m);
+            fresh := try m.factor(a);
+            defer fresh mut&.drop(a);
+            try expect_equal(f.is_singular(), fresh.is_singular());
+            if f.is_singular() { continue }
+            b := try Vector(f64).build(a, [m.shape[0]], proc(_:) -> { return random.float(f64) });
+            defer b mut&.drop(a);
+            x := try f.solve(a, b);
+            defer x mut&.drop(a);
+            try expect(amiss(m, x, b) <= 8.0);
+        }
+    }
+    return .ok;
+};
+
+// Systems large enough to be cut in parts and to be worked on by several threads.
+test_large := proc() -> Result(Error) {
+    a := testing.allocator;
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    for which: in 0..4 {
+        wind := 0.0 if which % 2 == 0 else 0.6;
+        m := try nets.grid(f64, a, 150, 2, wind) if which < 2 else try nets.grid(f64, a, 24, 3, wind);
+        defer m mut&.drop(a);
+        ones := try Vector(f64).full(a, [m.shape[0]], 1.0);
+        defer ones mut&.drop(a);
+        b := try m.mul(a, ones);
+        defer b mut&.drop(a);
+        (f:, shared:) = (try m.factor(a), try m.factor(a, .{ .pool = pool }));
+        defer f mut&.drop(a);
+        defer shared mut&.drop(a);
+        try expect_equal(f.is_definite, wind == 0.0);
+        (x:, y:) = (try f.solve(a, b), try shared.solve(a, b, .{ .pool = pool }));
+        defer x mut&.drop(a);
+        defer y mut&.drop(a);
+        for v: in x.memory { try expect_near(v*, 1.0, 1e-10) }
+        try expect_equal_slices(x.memory, y.memory);
+        try expect_equal(f.condition, shared.condition);
+    }
+    return .ok;
+};
+
+test_no_answer := proc() -> Result(Error) {
+    a := testing.allocator;
+    // Each unknown is ten times the one before it: the last digit of the first one decides
+    // what the last ones are.
+    steep := try Sparse(f64).from_diagonals(a, [400, 400], [-1, 0]&, [-10.0, 1.0]&);
+    defer steep mut&.drop(a);
+    ones := try Vector(f64).full(a, [400], 1.0);
+    defer ones mut&.drop(a);
+    b := try steep.mul(a, ones);
+    defer b mut&.drop(a);
+    try expect(steep.solve(a, b).err == .singular);
+    // while very different sizes alone are no trouble
+    sizes := try Sparse(f64).from_diagonals(a, [60, 60], [0, 1]&, [1.0, 0.5]&);
+    defer sizes mut&.drop(a);
+    for i: in 0..60 {
+        for x: in sizes.row(i).items { x* *= math.pow(10.0, 5.0 * f64.from(i) - 150.0) }
+    }
+    x := try sizes.solve(a, ones.part(0, 0, 60));
+    defer x mut&.drop(a);
+    try expect(x.at([59]) > 0.0);
+
+    m := try Sparse(f64).identity(a, 3);
+    defer m mut&.drop(a);
+    m.items[1]* = f64.inf;
+    try expect(m.factor(a).err == .not_finite);
+    m.items[1]* = 1.0;
+    f := try m.factor(a);
+    defer f mut&.drop(a);
+    unknown := [1.0, f64.nan, 2.0];
+    try expect(f.solve(a, Vector(f64).over(unknown mut&, [3])).err == .not_finite);
+    try expect(f.solve(a, ones).err == .shape_mismatch);
+    wide := try Sparse(f64).from_diagonals(a, [3, 4], [0]&, [1.0]&);
+    defer wide mut&.drop(a);
+    try expect(wide.factor(a).err == .not_square);
+    return .ok;
+};

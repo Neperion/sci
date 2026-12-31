@@ -1,0 +1,484 @@
+// `Sparse(T)`: a matrix most of whose items are 0, of which it only holds the others.
+//
+//   entries: std.List(sci.Entry(f64)) = .{ };
+//   try entries mut&.append(a, .{ .row = 0, .column = 1, .item = 2.5 });
+//   ...
+//   m := try sci.Sparse(f64).from_entries(a, [n, n], entries.elems);
+//   defer m mut&.drop(a);
+//   y := try m.mul(a, x);
+//   x := try m.solve(a, b);
+//
+// There is one way to hold them, row by row, and each row in the order of its columns, every
+// column at most once: every procedure can count on it. A matrix whose items come one after
+// the other is a list of entries until it has them all.
+//
+// An item that is held may be 0 too: a matrix whose numbers change keeps its places, and what
+// was found out about them is good for the next one (`SparseFactors.renew`).
+
+export { Entry, Sparse, SparseRow, freed, room }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+math := std.math;
+mem := std.mem;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+Vector := array.Vector;
+Result := std.Result;
+Error := errors.Error;
+
+// One item of a matrix, and where it is.
+Entry := proc(T: type) -> type {
+    return struct { row: usize, column: usize, item: T };
+};
+
+// A matrix that holds only some of its items; the others are 0.
+Sparse := proc(T: type) -> type {
+    require(T == f64 or T == f32, "a Sparse matrix is of f32 or f64");
+    return struct {
+        // how many rows and columns there are
+        shape: [2]usize,
+        // The items of row i are `items[starts[i]..starts[i + 1]]`, and their columns are at
+        // the same places of `columns`.
+        starts: *mut []usize,
+        columns: *mut []u32,
+        items: *mut []T,
+    };
+};
+
+// A row of a sparse matrix, a view: which columns it has an item in, and the items.
+SparseRow := proc(T: type) -> type {
+    return struct { columns: *[]u32, items: *mut []T };
+};
+
+// Memory for `n` items, which `freed` gives back; none for none.
+room := proc(a: Allocator, T: type, n: usize) -> Result(Error, *mut []T) {
+    if n == 0 {
+        return mem.empty(T);
+    }
+    if n > usize.from(isize.max) / T.size {
+        return .too_large;
+    }
+    return try array.alloc_large(a, T, n);
+};
+
+with T: type {
+    freed := proc(a: Allocator, items: *[]T) {
+        if items.len > 0 { a.free(items) }
+    };
+}
+
+// Rows of up to so many items are sorted by moving each to its place.
+SHORT := 24;
+
+with T: type {
+    // ------------------------------------------------------ making one
+
+    // A matrix of these places, whose items are undefined.
+    Sparse(T).new := proc(a: Allocator, shape: [2]usize, count: usize) -> Result(Error, Self) {
+        // (a column fits in 32 bits, and one number is left to mean none)
+        if shape[0] >= u32.max or shape[1] >= u32.max {
+            return .too_large;
+        }
+        starts := try room(a, usize, shape[0] + 1);
+        @undo_starts defer freed(a, starts);
+        columns := try room(a, u32, count);
+        @undo_columns defer freed(a, columns);
+        items := try room(a, T, count);
+        break @undo_starts;
+        break @undo_columns;
+        return .{ .shape = shape, .starts = starts, .columns = columns, .items = items };
+    };
+
+    // The matrix with these items, given in any order, and 0 elsewhere. Those for the same
+    // place are added up, as the parts of a sum that several elements or resistors have in
+    // one item. `.shape_mismatch` when one is outside of the matrix.
+    Sparse(T).from_entries := proc(a: Allocator, shape: [2]usize, entries: *[]Entry(T)) -> Result(Error, Self) {
+        out := try Self.new(a, shape, entries.len);
+        @undo defer out mut&.drop(a);
+        for s: in out.starts { s* = 0 }
+        for e: in entries {
+            if e*.row >= shape[0] or e*.column >= shape[1] {
+                return .shape_mismatch;
+            }
+            out.starts[e*.row + 1]* += 1;
+        }
+        for i: in 0..shape[0] { out.starts[i + 1]* += out.starts[i]* }
+        // (`starts[i]` is where the next item of row i goes, and is where row i + 1 starts
+        // when all are there)
+        for e: in entries {
+            at := out.starts[e*.row]*;
+            out.starts[e*.row]* = at + 1;
+            out.columns[at]* = u32.from(e*.column);
+            out.items[at]* = e*.item;
+        }
+        for i: in 0..shape[0] by -1 { out.starts[i + 1]* = out.starts[i]* }
+        out.starts[0]* = 0;
+        try sort_rows(a, out);
+        try out mut&.close(a, add_up(out));
+        break @undo;
+        return out;
+    };
+
+    // The items of `m` that aren't 0.
+    Sparse(T).from_matrix := proc(a: Allocator, m: Matrix(T)) -> Result(Error, Self) {
+        count: usize = 0;
+        for i: in 0..m.shape[0] {
+            for j: in 0..m.shape[1] { count += 1 if m.at([i, j]) != 0.0 else 0 }
+        }
+        out := try Self.new(a, m.shape, count);
+        at: usize = 0;
+        for i: in 0..m.shape[0] {
+            out.starts[i]* = at;
+            for j: in 0..m.shape[1] {
+                x := m.at([i, j]);
+                if x != 0.0 {
+                    out.columns[at]* = u32.from(j);
+                    out.items[at]* = x;
+                    at += 1;
+                }
+            }
+        }
+        out.starts[m.shape[0]]* = at;
+        return out;
+    };
+
+    // A matrix with the same item all along each of some diagonals. `places` says how far to
+    // the right of the main one each is, to the left if negative: `[-1, 0, 1]&` and
+    // `[1.0, -2.0, 1.0]&` give the second differences along a line of points.
+    Sparse(T).from_diagonals := proc(a: Allocator, shape: [2]usize, places: *[]isize, items: *[]T, location: *str = builtin.caller_location()&) -> Result(Error, Self) {
+        if array.checked() and places.len != items.len {
+            std.panic("there must be an item for each diagonal", location);
+        }
+        entries: std.List(Entry(T)) = .{ };
+        defer entries mut&.drop(a);
+        try entries mut&.reserve(a, usize.checked.mul(shape[0], places.len)? orelse return .too_large);
+        for i: in 0..shape[0] {
+            for place: in places, x: in items {
+                j := isize.from(i) + place*;
+                if j >= 0 and usize.from(j) < shape[1] { try entries mut&.append(a, .{ .row = i, .column = usize.from(j), .item = x* }) }
+            }
+        }
+        return Self.from_entries(a, shape, entries.elems);
+    };
+
+    // The square matrix that changes nothing: 1 on the diagonal.
+    Sparse(T).identity := proc(a: Allocator, n: usize) -> Result(Error, Self) {
+        out := try Self.new(a, [n, n], n);
+        for i: in 0..n {
+            out.starts[i]* = i;
+            out.columns[i]* = u32.from(i);
+            out.items[i]* = 1.0;
+        }
+        out.starts[n]* = n;
+        return out;
+    };
+
+    // Frees the matrix, which is undefined afterwards.
+    Sparse(T).drop := proc(this: *mut Self, a: Allocator) {
+        freed(a, this*.starts);
+        freed(a, this*.columns);
+        freed(a, this*.items);
+        this* = undefined;
+    };
+
+    Sparse(T).copy := proc(self: Self, a: Allocator) -> Result(Error, Self) {
+        out := try Self.new(a, self.shape, self.items.len);
+        mem.copy(out.starts, self.starts);
+        mem.copy(out.columns, self.columns);
+        mem.copy(out.items, self.items);
+        return out;
+    };
+
+    // The same matrix with all its items, the zeros too.
+    Sparse(T).to_matrix := proc(self: Self, a: Allocator) -> Result(Error, Matrix(T)) {
+        out := try Matrix(T).full(a, self.shape, 0.0);
+        for i: in 0..self.shape[0] {
+            row := self.row(i);
+            for j: in row.columns, x: in row.items { out.set([i, j*], x*) }
+        }
+        return out;
+    };
+
+    // Keeps the first `count` items, in no more memory than they need.
+    Sparse(T).close := proc(this: *mut Self, a: Allocator, count: usize) -> Result(Error) {
+        if count == this*.items.len {
+            return .ok;
+        }
+        columns := try room(a, u32, count);
+        @undo defer freed(a, columns);
+        items := try room(a, T, count);
+        break @undo;
+        mem.copy(columns, this*.columns[..count]);
+        mem.copy(items, this*.items[..count]);
+        freed(a, this*.columns);
+        freed(a, this*.items);
+        this*.columns = columns;
+        this*.items = items;
+        return .ok;
+    };
+
+    // Puts each row in the order of its columns, and those of one column in the order they
+    // came in.
+    sort_rows := proc(a: Allocator, m: Sparse(T)) -> Result(Error) {
+        Pair := struct { column: u32, item: T };
+        pairs: std.List(Pair) = .{ };
+        defer pairs mut&.drop(a);
+        for i: in 0..m.shape[0] {
+            columns := m.columns[m.starts[i]*..m.starts[i + 1]*];
+            items := m.items[m.starts[i]*..m.starts[i + 1]*];
+            sorted := true;
+            for k: in 1..columns.len { sorted = sorted and columns[k - 1]* <= columns[k]* }
+            if sorted { continue }
+            if columns.len <= SHORT {
+                for k: in 1..columns.len {
+                    (column:, item:) = (columns[k]*, items[k]*);
+                    to := k;
+                    while to > 0 and columns[to - 1]* > column {
+                        columns[to]* = columns[to - 1]*;
+                        items[to]* = items[to - 1]*;
+                        to -= 1;
+                    }
+                    columns[to]* = column;
+                    items[to]* = item;
+                }
+                continue;
+            }
+            pairs mut&.clear();
+            for column: in columns, item: in items { try pairs mut&.append(a, .{ .column = column*, .item = item* }) }
+            try std.sort.stable_sort_by(a, pairs.elems, proc(x:, y:) -> { return x.column < y.column });
+            for p: in pairs.elems, k: in 0.. {
+                columns[k]* = p*.column;
+                items[k]* = p*.item;
+            }
+        }
+        return .ok;
+    };
+
+    // Adds up those of the same place, which are side by side, and says how many are left.
+    add_up := proc(m: Sparse(T)) -> usize {
+        to: usize = 0;
+        from: usize = 0;
+        for i: in 0..m.shape[0] {
+            first := to;
+            end := m.starts[i + 1]*;
+            while from < end {
+                if to > first and m.columns[to - 1]* == m.columns[from]* {
+                    m.items[to - 1]* += m.items[from]*;
+                } else {
+                    m.columns[to]* = m.columns[from]*;
+                    m.items[to]* = m.items[from]*;
+                    to += 1;
+                }
+                from += 1;
+            }
+            m.starts[i]* = first;
+        }
+        m.starts[m.shape[0]]* = to;
+        return to;
+    };
+
+    // --------------------------------------------------------- its items
+
+    // How many items it holds.
+    Sparse(T).count := proc(self: Self) -> usize { return self.items.len };
+
+    // Row `i`, a view: `for j: in row.columns, x: in row.items { ... }`.
+    Sparse(T).row := proc(self: Self, i: usize, location: *str = builtin.caller_location()&) -> SparseRow(T) {
+        if array.checked() and i >= self.shape[0] {
+            std.panic("index out of the matrix's bounds", location);
+        }
+        (from:, to:) = (self.starts[i]*, self.starts[i + 1]*);
+        return .{ .columns = self.columns[from..to], .items = self.items[from..to] };
+    };
+
+    // The address of the item at `index`, null when the matrix doesn't hold it: to change
+    // one, `(m.item([i, j])? orelse ...)* = 2.0`. A new one needs a new matrix.
+    Sparse(T).item := proc(self: Self, index: [2]usize, location: *str = builtin.caller_location()&) -> ?*mut T {
+        if array.checked() and index[1] >= self.shape[1] {
+            std.panic("index out of the matrix's bounds", location);
+        }
+        row := self.row(index[0], location);
+        from: usize = 0;
+        to := row.columns.len;
+        while from < to {
+            middle := (from + to) / 2;
+            if row.columns[middle]* < index[1] {
+                from = middle + 1;
+            } else {
+                to = middle;
+            }
+        }
+        if from == row.columns.len or row.columns[from]* != index[1] {
+            return null;
+        }
+        return row.items[from];
+    };
+
+    // The item at `index`, 0 when the matrix doesn't hold it.
+    Sparse(T).at := proc(self: Self, index: [2]usize, location: *str = builtin.caller_location()&) -> T {
+        item := self.item(index, location)? orelse return 0.0;
+        return item*;
+    };
+
+    // The items whose row and column have the same number, the zeros too.
+    Sparse(T).diagonal := proc(self: Self, a: Allocator) -> Result(Error, Vector(T)) {
+        out := try Vector(T).new(a, [math.min(self.shape[0], self.shape[1])]);
+        for i: in 0..out.shape[0] { out.set([i], self.at([i, i])) }
+        return out;
+    };
+
+    // ------------------------------------------------- another one from it
+
+    // Rows as columns and columns as rows.
+    Sparse(T).transpose := proc(self: Self, a: Allocator) -> Result(Error, Self) {
+        out := try Self.new(a, [self.shape[1], self.shape[0]], self.items.len);
+        for s: in out.starts { s* = 0 }
+        for j: in self.columns { out.starts[usize.from(j*) + 1]* += 1 }
+        for i: in 0..self.shape[1] { out.starts[i + 1]* += out.starts[i]* }
+        for i: in 0..self.shape[0] {
+            row := self.row(i);
+            for j: in row.columns, x: in row.items {
+                at := out.starts[j*]*;
+                out.starts[j*]* = at + 1;
+                out.columns[at]* = u32.from(i);
+                out.items[at]* = x*;
+            }
+        }
+        for i: in 0..self.shape[1] by -1 { out.starts[i + 1]* = out.starts[i]* }
+        out.starts[0]* = 0;
+        return out;
+    };
+
+    // `self + k · other`: `mass.add_scaled(a, dt, stiffness)`. It has a place wherever one of
+    // the two has.
+    Sparse(T).add_scaled := proc(self: Self, a: Allocator, k: T, other: Self) -> Result(Error, Self) {
+        if self.shape != other.shape {
+            return .shape_mismatch;
+        }
+        out := try Self.new(a, self.shape, self.items.len + other.items.len);
+        @undo defer out mut&.drop(a);
+        at: usize = 0;
+        for i: in 0..self.shape[0] {
+            out.starts[i]* = at;
+            (x:, y:) = (self.row(i), other.row(i));
+            p: usize = 0;
+            q: usize = 0;
+            while p < x.columns.len or q < y.columns.len {
+                (one:, two:) = (x.columns[p]* if p < x.columns.len else u32.max, y.columns[q]* if q < y.columns.len else u32.max);
+                sum: T = 0.0;
+                if one <= two {
+                    sum = x.items[p]*;
+                    p += 1;
+                }
+                if two <= one {
+                    sum += k * y.items[q]*;
+                    q += 1;
+                }
+                out.columns[at]* = math.min(one, two);
+                out.items[at]* = sum;
+                at += 1;
+            }
+        }
+        out.starts[self.shape[0]]* = at;
+        try out mut&.close(a, at);
+        break @undo;
+        return out;
+    };
+
+    // The sum of the two.
+    Sparse(T).add := proc(self: Self, a: Allocator, other: Self) -> Result(Error, Self) { return self.add_scaled(a, 1.0, other) };
+
+    // `other` taken from it.
+    Sparse(T).sub := proc(self: Self, a: Allocator, other: Self) -> Result(Error, Self) { return self.add_scaled(a, -1.0, other) };
+
+    // Every item times `k`.
+    Sparse(T).scale := proc(self: Self, a: Allocator, k: T) -> Result(Error, Self) {
+        out := try self.copy(a);
+        for x: in out.items { x* *= k }
+        return out;
+    };
+
+    // Without the items that `keep` answers false for:
+    // `m.filter(a, proc(row:, column:, x:) -> { return x != 0.0 })`.
+    Sparse(T).filter := proc(self: Self, a: Allocator, keep: proc(row: usize, column: usize, x: T) -> bool) -> Result(Error, Self) {
+        out := try self.copy(a);
+        @undo defer out mut&.drop(a);
+        to: usize = 0;
+        for i: in 0..self.shape[0] {
+            out.starts[i]* = to;
+            row := self.row(i);
+            for j: in row.columns, x: in row.items {
+                if keep(i, usize.from(j*), x*) {
+                    out.columns[to]* = j*;
+                    out.items[to]* = x*;
+                    to += 1;
+                }
+            }
+        }
+        out.starts[self.shape[0]]* = to;
+        try out mut&.close(a, to);
+        break @undo;
+        return out;
+    };
+
+    // The rows (axis 0) or columns (axis 1) at these places, in this order. A place may come
+    // twice.
+    Sparse(T).take := proc(self: Self, a: Allocator, axis: usize, places: *[]usize, location: *str = builtin.caller_location()&) -> Result(Error, Self) {
+        if array.checked() and axis > 1 {
+            std.panic("the matrix has no such axis", location);
+        }
+        if array.checked() {
+            for p: in places {
+                if p* >= self.shape[axis] { std.panic("index out of the matrix's bounds", location) }
+            }
+        }
+        if axis == 1 {
+            turned := try self.transpose(a);
+            defer turned mut&.drop(a);
+            some := try turned.take(a, 0, places);
+            defer some mut&.drop(a);
+            return some.transpose(a);
+        }
+        count: usize = 0;
+        for i: in places { count += self.starts[i* + 1]* - self.starts[i*]* }
+        out := try Self.new(a, [places.len, self.shape[1]], count);
+        at: usize = 0;
+        for i: in places, k: in 0.. {
+            row := self.row(i*);
+            out.starts[k]* = at;
+            mem.copy(out.columns[at..at + row.columns.len], row.columns);
+            mem.copy(out.items[at..at + row.items.len], row.items);
+            at += row.items.len;
+        }
+        out.starts[places.len]* = at;
+        return out;
+    };
+
+    // The matrix that has `other` in place of each item of this one, times that item. What a
+    // line of points does to its neighbours (`line`), a plane does in both directions:
+    // `line.kronecker(a, one)` plus `one.kronecker(a, line)`, with `one` the identity.
+    Sparse(T).kronecker := proc(self: Self, a: Allocator, other: Self) -> Result(Error, Self) {
+        rows := usize.checked.mul(self.shape[0], other.shape[0])? orelse return .too_large;
+        columns := usize.checked.mul(self.shape[1], other.shape[1])? orelse return .too_large;
+        count := usize.checked.mul(self.items.len, other.items.len)? orelse return .too_large;
+        out := try Self.new(a, [rows, columns], count);
+        at: usize = 0;
+        for i: in 0..rows {
+            out.starts[i]* = at;
+            (x:, y:) = (self.row(i / other.shape[0]), other.row(i % other.shape[0]));
+            for p: in x.columns, one: in x.items {
+                for q: in y.columns, two: in y.items {
+                    out.columns[at]* = u32.from(usize.from(p*) * other.shape[1] + q*);
+                    out.items[at]* = one* * two*;
+                    at += 1;
+                }
+            }
+        }
+        out.starts[rows]* = at;
+        return out;
+    };
+}

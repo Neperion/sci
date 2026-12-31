@@ -1,0 +1,52 @@
+// An allocator that several threads may use at once, made from one that needn't stand that:
+// an arena, or a test's that counts. (Used inside sci only.)
+
+export { Guarded }
+
+std := import("std.nox");
+mem := std.mem;
+thread := std.thread;
+Allocator := mem.Allocator;
+
+// Make it where it will stay.
+Guarded := struct { inner: Allocator, lock: thread.Mutex };
+
+Guarded.new := proc(inner: Allocator) -> Self {
+    out: Self;
+    out.inner = inner;
+    if thread.has_threads { out.lock = thread.Mutex.new() }
+    return out;
+};
+
+Guarded.drop := proc(this: *mut Self) {
+    if thread.has_threads { this*.lock mut&.drop() }
+    this* = undefined;
+};
+
+// What it gives goes back to the one that it was made from, or to this one.
+Guarded.allocator := proc(this: *mut Self) -> Allocator {
+    return this*.inner if !thread.has_threads else Allocator{ .ctx = usize.from(this), .vtable = vtable& };
+};
+
+vtable := mem.AllocatorVTable{ .alloc = alloc&, .resize = resize&, .free = free& };
+
+alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    this := (*mut Guarded).from(ctx);
+    this*.lock mut&.lock();
+    defer this*.lock mut&.unlock();
+    return this*.inner.vtable*.alloc*(this*.inner.ctx, len, alignment);
+};
+
+resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    this := (*mut Guarded).from(ctx);
+    this*.lock mut&.lock();
+    defer this*.lock mut&.unlock();
+    return this*.inner.vtable*.resize*(this*.inner.ctx, memory, alignment, new_len);
+};
+
+free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    this := (*mut Guarded).from(ctx);
+    this*.lock mut&.lock();
+    defer this*.lock mut&.unlock();
+    this*.inner.vtable*.free*(this*.inner.ctx, memory, alignment);
+};

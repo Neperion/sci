@@ -1,0 +1,371 @@
+// Which row of a matrix goes with which unknown, so that the diagonal is as large as it can
+// be, and how to scale rows and columns so that everything else is no larger. (Used inside
+// sci only.)
+//
+// Of all ways to give each unknown a row of its own, this is the one whose items have the
+// largest product: a cheapest assignment, where an item costs the logarithm of how much
+// smaller it is than the largest of its row (Olschowka and Neumaier 1996; Duff and Koster
+// 2001). What a row and a column are worth in the end are the logarithms of the scales.
+
+export { Matching, components, match }
+
+std := import("std.nox");
+
+errors := import("errors.nox");
+Heap := import("heap.nox").Heap;
+pattern := import("pattern.nox");
+sparse := import("sparse.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+Sparse := sparse.Sparse;
+NONE := pattern.NONE;
+freed := sparse.freed;
+room := sparse.room;
+
+Matching := struct {
+    // the row that goes with each column
+    rows: *mut []u32,
+    // the logarithms (to the base 2) of what each row and each column is multiplied by
+    row_scales: *mut []f32,
+    column_scales: *mut []f32,
+};
+
+Matching.drop := proc(this: *mut Self, a: Allocator) {
+    freed(a, this*.rows);
+    freed(a, this*.row_scales);
+    freed(a, this*.column_scales);
+    this* = undefined;
+};
+
+// The logarithm of `x` to the base 2, rounded down. Whole numbers are enough to tell what is
+// large, and make many ways equally cheap, so that one is found in less than half the time on
+// random matrices.
+whole_log := proc.inline(x: f64) -> f32 { return f32.from(i32.truncate(i64.bitcast(math.abs(x)) >> 52) - 1023) };
+
+// Everything the search for a column needs.
+Ways := proc(T: type) -> type {
+    return struct {
+        m: Sparse(T),
+        costs: *[]f32,
+        rows: *mut []f32,
+        columns: *mut []f32,
+        row_of: *mut []u32,
+        column_of: *mut []u32,
+        // the item that each row on the way tries next, and the rows on the way
+        next: *mut []usize,
+        stack: *mut []u32,
+        // the search that last tried each row, `DONE` while it leads nowhere
+        turn: *mut []u32,
+        tried: *mut []u32,
+        turns: u32 = 0,
+    };
+};
+
+with T: type {
+    // `.singular` when there is no such way: some rows have items in too few columns.
+    match := proc(a: Allocator, m: Sparse(T)) -> Result(Error, Matching) {
+        n := m.shape[0];
+        out: Matching = .{ .rows = []mut&, .row_scales = []mut&, .column_scales = []mut& };
+        @undo defer out mut&.drop(a);
+        out.rows = try room(a, u32, n);
+        out.row_scales = try room(a, f32, n);
+        out.column_scales = try room(a, f32, n);
+        costs := try room(a, f32, m.items.len);
+        defer freed(a, costs);
+        // what each row and each column is worth: no item costs less than both together
+        (rows:, columns:) = (out.row_scales, out.column_scales);
+        largest := try room(a, f32, n);
+        defer freed(a, largest);
+        for j: in out.rows { j* = NONE }
+        for x: in columns { x* = f32.inf }
+        for i: in 0..n {
+            row := m.row(i);
+            most: f32 = -f32.inf;
+            some := costs[m.starts[i]*..m.starts[i + 1]*];
+            for x: in row.items, c: in some {
+                c* = whole_log(x*) if x* != 0.0 else -f32.inf;
+                most = math.max(most, c*);
+            }
+            if most == -f32.inf {
+                return .singular;
+            }
+            largest[i]* = most;
+            for j: in row.columns, c: in some {
+                c* = most - c*;
+                columns[j*]* = math.min(columns[j*]*, c*);
+            }
+        }
+        for x: in columns {
+            if x* == f32.inf {
+                return .singular;
+            }
+        }
+
+        // what a row's cheapest item costs more than its column is worth, the row is worth
+        for i: in 0..n {
+            least: f32 = f32.inf;
+            for j: in m.row(i).columns, c: in costs[m.starts[i]*..m.starts[i + 1]*] { least = math.min(least, c* - columns[j*]*) }
+            rows[i]* = least;
+        }
+
+        // Rows go to columns where nothing is wasted, as many as can. Then what rows and
+        // columns are worth changes by the least that lets another row in, for all rows
+        // without a column at once, and so on (as Gabow and Tarjan 1989 do it).
+        small := try room(a, u32, 8 * n);
+        defer freed(a, small);
+        next := try room(a, usize, n);
+        defer freed(a, next);
+        ways: Ways(T) = .{ .m = m, .costs = costs, .rows = rows, .columns = columns, .row_of = out.rows, .column_of = small[..n], .next = next, .stack = small[n..2 * n], .turn = small[2 * n..3 * n], .tried = small[7 * n..] };
+        scales := try room(a, f32, n);
+        defer freed(a, scales);
+        for x: in scales, y: in largest { x* = y* }
+        near: Near = .{ .heap = .{ .keys = largest, .list = small[3 * n..4 * n], .place = small[4 * n..5 * n] }, .seen = small[5 * n..6 * n], .same = small[6 * n..7 * n] };
+        for x: in near.heap.keys { x* = f32.inf }
+        for x: in near.heap.place { x* = NONE }
+        for x: in ways.column_of { x* = NONE }
+        for x: in ways.turn { x* = 0 }
+        while ways mut&.fill() {
+            if !ways mut&.make_way(near mut&) {
+                return .singular;
+            }
+        }
+        for x: in rows, y: in scales { x* = x* - y* }
+        break @undo;
+        return out;
+    };
+
+    // Gives columns to more rows, by moving others to columns that cost them nothing more,
+    // until no row can get one that way. Whether some row still has none.
+    Ways(T).fill := proc(this: *mut Self) -> bool {
+        while true {
+            before := this*.turns + 1;
+            left: usize = 0;
+            found: usize = 0;
+            for column: in this*.column_of, i: in 0.. {
+                if column* != NONE { continue }
+                if this*.turn[i]* != DONE and this.try_row(u32.from(i), before) { found += 1 } else { left += 1 }
+            }
+            if left == 0 {
+                return false;
+            }
+            if found == 0 {
+                return true;
+            }
+        }
+    };
+
+    // Whether row `i` got a column. Searches from `before` on belong to the same round, in
+    // which each row is tried once.
+    Ways(T).try_row := proc(this: *mut Self, i: u32, before: u32) -> bool {
+        this*.turns += 1;
+        (m:, columns:) = (this*.m, this*.columns);
+        depth: usize = 1;
+        this*.stack[0]* = i;
+        this*.turn[i]* = this*.turns;
+        this*.next[i]* = m.starts[i]*;
+        this*.tried[0]* = i;
+        tried: usize = 1;
+        is_shut := true;
+        fresh := true;
+        while depth > 0 {
+            row := this*.stack[depth - 1]*;
+            worth := this*.rows[row]*;
+            end := m.starts[usize.from(row) + 1]*;
+            if fresh {
+                // a free column ends the search
+                for j: in m.row(row).columns, c: in this*.costs[m.starts[row]*..end] {
+                    if this*.row_of[j*]* == NONE and c* - columns[j*]* - worth <= 0.0 {
+                        column := j*;
+                        while depth > 0 {
+                            depth -= 1;
+                            one := this*.stack[depth]*;
+                            old := this*.column_of[one]*;
+                            this*.column_of[one]* = column;
+                            this*.row_of[column]* = one;
+                            column = old;
+                        }
+                        return true;
+                    }
+                }
+                fresh = false;
+            }
+            at := this*.next[row]*;
+            while at < end {
+                j := m.columns[at]*;
+                other := this*.row_of[j]*;
+                at += 1;
+                if other != NONE and this*.turn[other]* != DONE and this*.costs[at - 1]* - columns[j]* - worth <= 0.0 {
+                    if this*.turn[other]* >= before {
+                        // One that a search before this one took may lead on next time.
+                        is_shut = is_shut and this*.turn[other]* == this*.turns;
+                        continue;
+                    }
+                    this*.tried[tried]* = other;
+                    tried += 1;
+                    this*.turn[other]* = this*.turns;
+                    this*.next[other]* = m.starts[other]*;
+                    this*.stack[depth]* = other;
+                    depth += 1;
+                    fresh = true;
+                    break;
+                }
+            }
+            this*.next[row]* = at;
+            if !fresh { depth -= 1 }
+        }
+        if is_shut {
+            for k: in this*.tried[..tried] { this*.turn[k*]* = DONE }
+        }
+        return false;
+    };
+
+    // Changes what rows and columns are worth by the least that lets a row without a column
+    // come to a free one. False if none can.
+    Ways(T).make_way := proc(this: *mut Self, near: *mut Near) -> bool {
+        (m:, columns:, rows:) = (this*.m, this*.columns, this*.rows);
+        near*.heap.count = 0;
+        seen: usize = 0;
+        same: usize = 0;
+        nearest: f32 = f32.inf;
+        from: usize = 0;
+        n := m.shape[0];
+        while true {
+            // the rows without a column come first, then the ones whose columns are nearest
+            row: usize = 0;
+            passed: f32 = 0.0;
+            if from < n {
+                row = from;
+                from += 1;
+                if this*.column_of[row]* != NONE { continue }
+            } else {
+                j: u32 = 0;
+                if same > 0 {
+                    same -= 1;
+                    j = near*.same[same]*;
+                } else {
+                    if near*.heap.count == 0 { break }
+                    j = near*.heap mut&.take();
+                }
+                passed = near*.heap.keys[j]*;
+                if passed >= nearest { break }
+                near*.heap.place[j]* = DONE;
+                row = usize.from(this*.row_of[j]*);
+            }
+            worth := rows[row]* - passed;
+            for j: in m.row(row).columns, c: in this*.costs[m.starts[row]*..m.starts[row + 1]*] {
+                d := c* - columns[j*]* - worth;
+                if d >= nearest or d >= near*.heap.keys[j*]* { continue }
+                if this*.row_of[j*]* == NONE {
+                    nearest = d;
+                    continue;
+                }
+                is_new := near*.heap.keys[j*]* == f32.inf;
+                if is_new {
+                    near*.seen[seen]* = j*;
+                    seen += 1;
+                }
+                if is_new and from == n and d == passed {
+                    near*.heap.keys[j*]* = d;
+                    near*.same[same]* = j*;
+                    same += 1;
+                } else {
+                    near*.heap mut&.set(j*, d);
+                }
+            }
+        }
+        if nearest < f32.inf {
+            // what is nearer than the free column costs that much more now
+            for j: in near*.seen[..seen] {
+                if near*.heap.place[j*]* == DONE {
+                    more := nearest - near*.heap.keys[j*]*;
+                    columns[j*]* -= more;
+                    rows[this*.row_of[j*]*]* += more;
+                }
+            }
+            for column: in this*.column_of, worth: in rows { worth* += nearest if column* == NONE else 0.0 }
+            for turn: in this*.turn { turn* = 0 }
+            this*.turns = 0;
+        }
+        for j: in near*.seen[..seen] {
+            near*.heap.keys[j*]* = f32.inf;
+            near*.heap.place[j*]* = NONE;
+        }
+        return nearest < f32.inf;
+    };
+}
+
+// No longer in the heap: its distance is final.
+DONE := NONE - 1;
+
+// The columns that a search has come to, the nearest first, and apart from those the ones
+// that are as near as the last one taken.
+Near := struct { heap: Heap(f32), seen: *mut []u32, same: *mut []u32 };
+
+// Which unknowns depend on each other, directly or by way of others: `of[i]` is the number
+// of the group that unknown i is in, and a group's equations have no unknowns of later
+// groups, so that one can be solved after the other (Tarjan 1972). Equation i is row
+// `rows[i]`. The answer is how many groups there are.
+components := proc(a: Allocator, n: usize, starts: *[]usize, columns: *[]u32, rows: *[]u32, of: *mut []u32) -> Result(Error, usize) {
+    small := try room(a, u32, 4 * n);
+    defer freed(a, small);
+    at := try room(a, usize, n);
+    defer freed(a, at);
+    // when each was come to, and the earliest that it leads back to
+    came := small[..n];
+    back := small[n..2 * n];
+    // those that aren't in a group yet, and the way to where the search is
+    open := small[2 * n..3 * n];
+    way := small[3 * n..];
+    for x: in of { x* = NONE }
+    for x: in came { x* = NONE }
+    groups: usize = 0;
+    now: u32 = 0;
+    many_open: usize = 0;
+    for start: in 0..n {
+        if came[start]* != NONE { continue }
+        long: usize = 1;
+        way[0]* = u32.from(start);
+        while long > 0 {
+            i := usize.from(way[long - 1]*);
+            row := usize.from(rows[i]*);
+            if came[i]* == NONE {
+                came[i]* = now;
+                back[i]* = now;
+                now += 1;
+                at[i]* = starts[row]*;
+                open[many_open]* = u32.from(i);
+                many_open += 1;
+            }
+            further := false;
+            while at[i]* < starts[row + 1]* {
+                j := columns[at[i]*]*;
+                at[i]* += 1;
+                if came[j]* == NONE {
+                    way[long]* = j;
+                    long += 1;
+                    further = true;
+                    break;
+                }
+                if of[j]* == NONE { back[i]* = math.min(back[i]*, came[j]*) }
+            }
+            if further { continue }
+            if back[i]* == came[i]* {
+                while true {
+                    many_open -= 1;
+                    j := open[many_open]*;
+                    of[j]* = u32.from(groups);
+                    if j == i { break }
+                }
+                groups += 1;
+            }
+            long -= 1;
+            if long > 0 {
+                before := way[long - 1]*;
+                back[before]* = math.min(back[before]*, back[i]*);
+            }
+        }
+    }
+    return groups;
+};

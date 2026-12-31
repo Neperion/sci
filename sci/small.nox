@@ -1,0 +1,194 @@
+// Products of matrices that are too small to be worth copying first, as the kernels of
+// `multiply.nox` want them: they are read where they are. Written once, and compiled for each
+// level of processors (`std.cpu`). (Used inside sci only.)
+
+export { BESIDE, dots, less, load, store, take_product }
+
+std := import("std.nox");
+builtin := import("builtin");
+math := std.math;
+cpu := std.cpu;
+Vec := builtin.Vec;
+
+// How many items after the last one of `y` are read too, and thrown away.
+BESIDE := 15;
+
+with T: type, L: compl cpu.Level {
+    // out -= x · y: `rows` by `columns` items of `out`, whose rows are `step` apart; item
+    // (i, p) of `x`, `depth` wide, is `x[i * across + p * along]`, and the rows of `y` are
+    // `y_step` apart. `above`: only the items on and above the diagonal are wanted, and some
+    // below it are changed too.
+    take_product := proc(on: cpu.On(L), out: [*mut]T, step: usize, x: [*]T, across: usize, along: usize, y: [*]T, y_step: usize, rows: usize, columns: usize, depth: usize, above: bool) {
+        i: usize = 0;
+        while i < rows {
+            high := math.min(rows - i, 4);
+            left := i if above else 0;
+            (to:, from:) = (out + i * step + left, x + i * across);
+            if high == 4 {
+                strip(on, 4, to, step, from, across, along, y + left, y_step, columns - left, depth);
+            } else if high == 3 {
+                strip(on, 3, to, step, from, across, along, y + left, y_step, columns - left, depth);
+            } else if high == 2 {
+                strip(on, 2, to, step, from, across, along, y + left, y_step, columns - left, depth);
+            } else {
+                strip(on, 1, to, step, from, across, along, y + left, y_step, columns - left, depth);
+            }
+            i += high;
+        }
+    };
+
+    // The same for R rows.
+    strip := proc(on: cpu.On(L), R: compl usize, out: [*mut]T, step: usize, x: [*]T, across: usize, along: usize, y: [*]T, y_step: usize, columns: usize, depth: usize) {
+        W := cpu.On(L).lanes(T);
+        j: usize = 0;
+        while j < columns {
+            left := columns - j;
+            if left > 2 * W {
+                tile(on, R, 3, out + j, step, x, across, along, y + j, y_step, math.min(left - 2 * W, W), depth);
+                j += 3 * W;
+            } else if left > W {
+                tile(on, R, 2, out + j, step, x, across, along, y + j, y_step, left - W, depth);
+                j += 2 * W;
+            } else {
+                tile(on, R, 1, out + j, step, x, across, along, y + j, y_step, left, depth);
+                j += W;
+            }
+        }
+    };
+
+    // The sums of the products of each of R rows, `step` apart, with `x`, `n` items long.
+    dots := proc(_on: cpu.On(L), R: compl usize, rows: [*]T, step: usize, x: [*]T, n: usize) -> [4]T {
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        zero := V.splat(0.0);
+        (a0:, a1:) = (zero, zero);
+        (b0:, b1:) = (zero, zero);
+        (c0:, c1:) = (zero, zero);
+        (d0:, d1:) = (zero, zero);
+        (a:, b:, c:, d:) = (rows, rows + step, rows + 2 * step, rows + 3 * step);
+        j: usize = 0;
+        while j + 2 * W <= n {
+            (x0:, x1:) = (V.from(x[j..j + W]), V.from(x[j + W..j + 2 * W]));
+            a0 = less(L, a0, V.from(a[j..j + W]), x0);
+            a1 = less(L, a1, V.from(a[j + W..j + 2 * W]), x1);
+            if R >= 2 {
+                b0 = less(L, b0, V.from(b[j..j + W]), x0);
+                b1 = less(L, b1, V.from(b[j + W..j + 2 * W]), x1);
+            }
+            if R >= 3 {
+                c0 = less(L, c0, V.from(c[j..j + W]), x0);
+                c1 = less(L, c1, V.from(c[j + W..j + 2 * W]), x1);
+            }
+            if R >= 4 {
+                d0 = less(L, d0, V.from(d[j..j + W]), x0);
+                d1 = less(L, d1, V.from(d[j + W..j + 2 * W]), x1);
+            }
+            j += 2 * W;
+        }
+        out: [4]T = [(a0 + a1).sum(), (b0 + b1).sum(), (c0 + c1).sum(), (d0 + d1).sum()];
+        while j < n {
+            out[0] -= a[j]* * x[j]*;
+            if R >= 2 { out[1] -= b[j]* * x[j]* }
+            if R >= 3 { out[2] -= c[j]* * x[j]* }
+            if R >= 4 { out[3] -= d[j]* * x[j]* }
+            j += 1;
+        }
+        return [-out[0], -out[1], -out[2], -out[3]];
+    };
+
+    // And for C registers of columns, the last with `last` items.
+    tile := proc(_on: cpu.On(L), R: compl usize, C: compl usize, out: [*mut]T, step: usize, x: [*]T, across: usize, along: usize, y: [*]T, y_step: usize, last: usize, depth: usize) {
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        zero := V.splat(0.0);
+        (a0:, a1:, a2:) = (zero, zero, zero);
+        (b0:, b1:, b2:) = (zero, zero, zero);
+        (c0:, c1:, c2:) = (zero, zero, zero);
+        (d0:, d1:, d2:) = (zero, zero, zero);
+        (p:, q:) = (x, y);
+        for _ in 0..depth {
+            y0 := V.from(q[0..W]);
+            y1 := V.from(q[W..2 * W]) if C >= 2 else zero;
+            y2 := V.from(q[2 * W..3 * W]) if C >= 3 else zero;
+            k := V.splat(p[0]*);
+            a0 = less(L, a0, k, y0);
+            if C >= 2 { a1 = less(L, a1, k, y1) }
+            if C >= 3 { a2 = less(L, a2, k, y2) }
+            if R >= 2 {
+                l := V.splat(p[across]*);
+                b0 = less(L, b0, l, y0);
+                if C >= 2 { b1 = less(L, b1, l, y1) }
+                if C >= 3 { b2 = less(L, b2, l, y2) }
+            }
+            if R >= 3 {
+                m := V.splat(p[2 * across]*);
+                c0 = less(L, c0, m, y0);
+                if C >= 2 { c1 = less(L, c1, m, y1) }
+                if C >= 3 { c2 = less(L, c2, m, y2) }
+            }
+            if R >= 4 {
+                n := V.splat(p[3 * across]*);
+                d0 = less(L, d0, n, y0);
+                if C >= 2 { d1 = less(L, d1, n, y1) }
+                if C >= 3 { d2 = less(L, d2, n, y2) }
+            }
+            p += along;
+            q += y_step;
+        }
+        put(C, out, a0, a1, a2, last);
+        if R >= 2 { put(C, out + step, b0, b1, b2, last) }
+        if R >= 3 { put(C, out + 2 * step, c0, c1, c2, last) }
+        if R >= 4 { put(C, out + 3 * step, d0, d1, d2, last) }
+    };
+}
+
+with V: type {
+    // sum - x · y (at the lowest level with the same bits on every processor)
+    less := proc.inline(L: compl cpu.Level, sum: V, x: V, y: V) -> V {
+        return math.vec.fma(-x, y, sum) if L != .common else sum - x * y;
+    };
+}
+
+with T: type, V: type {
+    // Adds the C registers to the items at `out`, of the last one only `last` items.
+    put := proc.inline(C: compl usize, out: [*mut]T, x: V, y: V, z: V, last: usize) {
+        W := usize.from(V.len);
+        if C >= 2 { (V.from(out[0..W]) + x).store(out[0..W]) }
+        if C >= 3 { (V.from(out[W..2 * W]) + y).store(out[W..2 * W]) }
+        end := out + (C - 1) * W;
+        sums := x if C == 1 else y if C == 2 else z;
+        if last == W {
+            (V.from(end[0..W]) + sums).store(end[0..W]);
+            return;
+        }
+        room: [W]T = undefined;
+        sums.store(room mut&);
+        for to: in end[0..last], sum: in room&[..last] { to* += sum* }
+    };
+}
+
+with T: type {
+    // The first `n` of a register's items; the others are 0.
+    load := proc.inline(V: type, from: [*]T, n: usize) -> V {
+        W := usize.from(V.len);
+        if n == W {
+            return V.from(from[0..W]);
+        }
+        some: [W]T = [0.0].repeat(W);
+        for x: in some mut&[..n], y: in from[0..n] { x* = y* }
+        return V.from(some);
+    };
+}
+
+with T: type, V: type {
+    store := proc.inline(to: [*mut]T, x: V, n: usize) {
+        W := usize.from(V.len);
+        if n == W {
+            x.store(to[0..W]);
+            return;
+        }
+        some: [W]T = undefined;
+        x.store(some mut&);
+        for y: in to[0..n], one: in some&[..n] { y* = one* }
+    };
+}

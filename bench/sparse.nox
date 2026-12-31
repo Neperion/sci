@@ -1,0 +1,110 @@
+// Sparse matrices: how long products and solving take. The same with SciPy, Julia and Fortran
+// (MUMPS): sparse.py, sparse.jl, sparse.f90, which read the matrices from files:
+//
+//   nox run -O fast bench/sparse.nox -- write DIRECTORY
+//   nox run -O fast bench/sparse.nox -- [THREADS]
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+nets := import("../tests/nets.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Sparse := sci.Sparse;
+Error := sci.Error;
+
+NAMES: [7]*str = ["flat"&, "body"&, "solid"&, "windy_flat"&, "windy_body"&, "circuit"&, "plant"&];
+
+make := proc(a: Allocator, name: *str) -> Result(Error, Sparse(f64)) {
+    r := std.random.Xoshiro256.new(1);
+    if name.eq("flat"&) { return nets.grid(f64, a, 1000, 2, 0.0) }       // a grid of 1000 x 1000
+    if name.eq("body"&) { return nets.grid(f64, a, 50, 3, 0.0) }         // and of 50 x 50 x 50 points
+    if name.eq("solid"&) { return nets.solid(f64, a, 26) }               // elastic cubes, 3 unknowns a point
+    if name.eq("windy_flat"&) { return nets.grid(f64, a, 700, 2, 0.6) }  // not symmetric from here on
+    if name.eq("windy_body"&) { return nets.grid(f64, a, 45, 3, 0.6) }
+    if name.eq("circuit"&) { return nets.circuit(f64, a, r mut&.random(), 200_000) }
+    return nets.plant(f64, a, r mut&.random(), 1500, 60);
+};
+
+// The best of a few runs, in ms.
+timed := proc(f: proc() -> Result(Error)) -> Result(Error, f64) {
+    clock := std.Stream.blocking();
+    best := i64.max;
+    runs: usize = 0;
+    began := clock.now(.monotonic);
+    while runs < 3 or clock.now(.monotonic) - began < 300_000_000 {
+        start := clock.now(.monotonic);
+        try f();
+        best = math.min(best, clock.now(.monotonic) - start);
+        runs += 1;
+    }
+    return f64.from(best) / 1e6;
+};
+
+main := proc() -> Result(Error) {
+    a := std.heap.allocator;
+    args := std.process.args();
+    if args.len > 2 {
+        for name: in NAMES& {
+            m := try make(a, name*);
+            defer m mut&.drop(a);
+            try write(a, args[2]*, name*, m);
+        }
+        return .ok;
+    }
+    options: sci.Options = .{ };
+    if args.len > 1 { options.pool = std.jobs.Pool.start(a, .{ .threads = (usize.parse(args[1]*).ok orelse 1) - 1 }).ok orelse return .out_of_memory }
+    println(f"{"ms"&#<12}{"unknowns"&#>9}{"items"&#>9}{"factors"&#>10}{"again"&#>10}{"solve"&#>9}{"wrong by"&#>10}{"· vector"&#>10}{"· itself"&#>10}{"in factors"&#>12}");
+    for name: in NAMES& {
+        m := try make(a, name*);
+        defer m mut&.drop(a);
+        n := m.shape[0];
+        ones := try sci.Vector(f64).full(a, [n], 1.0);
+        defer ones mut&.drop(a);
+        b := try m.mul(a, ones);
+        defer b mut&.drop(a);
+        f := try m.factor(a, options);
+        defer f mut&.drop(a);
+        factors := try timed(proc() -> {
+            g := try m.factor(a, options);
+            g mut&.drop(a);
+            return .ok;
+        });
+        again := try timed(proc() -> { return f mut&.renew(a, m, options) });
+        x := try f.solve(a, b, options);
+        defer x mut&.drop(a);
+        solve := try timed(proc() -> {
+            y := try f.solve(a, b, options);
+            y mut&.drop(a);
+            return .ok;
+        });
+        off := 0.0;
+        for y: in x.memory { off = math.max(off, math.abs(y* - 1.0)) }
+        vector := try timed(proc() -> { return m.mul_into(b, ones, options) });
+        square := try timed(proc() -> {
+            y := try m.mul_sparse(a, m, options);
+            y mut&.drop(a);
+            return .ok;
+        });
+        println(f"{name*#<12}{n#9}{m.count()#9}{factors#10.1}{again#10.1}{solve#9.1}{off#10.1e}{vector#10.2}{square#10.1}{f.count()#12}");
+    }
+    return .ok;
+};
+
+// How many rows and items, then the rows, the columns and the items.
+write := proc(a: Allocator, directory: *[]u8, name: *str, m: Sparse(f64)) -> Result(Error) {
+    out: std.List(u8) = .{ };
+    defer out mut&.drop(a);
+    head := [u64.from(m.shape[0]), u64.from(m.count())];
+    try out mut&.extend(a, std.mem.bytes_of(head&[..]));
+    for i: in 0..m.shape[0] {
+        row := u32.from(i);
+        for _ in m.row(i).columns { try out mut&.extend(a, std.mem.as_bytes(row&)) }
+    }
+    try out mut&.extend(a, std.mem.bytes_of(m.columns));
+    try out mut&.extend(a, std.mem.bytes_of(m.items));
+    path := f"{directory#s}/{name#s}".allocate(a).ok orelse return .out_of_memory;
+    defer a.free(path);
+    if std.fs.write_file(std.Stream.blocking(), path, out.elems).err => e: { println(f"{path#s}: {e.describe()}") }
+    return .ok;
+};

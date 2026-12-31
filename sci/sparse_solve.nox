@@ -1,0 +1,779 @@
+// Solving a system of equations whose matrix is mostly zeros.
+//
+//   x := try m.solve(a, b);                 // m · x = b, once
+//
+//   f := try m.factor(a);                   // or for many `b`s
+//   defer f mut&.drop(a);
+//   x := try f.solve(a, b);
+//   try f mut&.renew(a, other);             // other numbers at the same places
+//
+// Nothing has to be said about the matrix. A symmetric one that is positive definite gets one
+// triangle (Cholesky), every other one two (LU), with the largest items it can find on the
+// diagonal; and equations that can be solved one group after the other are.
+
+export { SparseFactors }
+
+std := import("std.nox");
+builtin := import("builtin");
+any := import("fronts_any.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+matching := import("matching.nox");
+measuring := import("condition.nox");
+multiply := import("multiply.nox");
+pattern := import("pattern.nox");
+small := import("small.nox");
+sparse := import("sparse.nox");
+symmetric := import("fronts_symmetric.nox");
+cut_up := import("cuts.nox").cut_up;
+least_degree := import("degree.nox").least_degree;
+LogDet := import("lu.nox").LogDet;
+Tree := import("tree.nox").Tree;
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Error := errors.Error;
+Front := any.Front;
+NONE := pattern.NONE;
+Options := multiply.Options;
+Pattern := pattern.Pattern;
+Result := std.Result;
+Sparse := sparse.Sparse;
+System := any.System;
+Turn := any.Turn;
+Turns := any.Turns;
+freed := sparse.freed;
+room := sparse.room;
+
+// A sparse matrix taken apart, to solve systems with it.
+SparseFactors := proc(T: type) -> type {
+    return struct {
+        // How much a mistake in `b`, or the rounding of its last digit, can grow on its way
+        // into x (an estimate, once the rows and columns are scaled alike). Infinite for a
+        // singular matrix.
+        condition: T = 0.0,
+        // how much larger the largest unknown may be than the smallest, by their scales
+        spread: T = 1.0,
+        // whether the matrix is symmetric and positive definite
+        is_definite: bool = false,
+        // the matrix itself, for a second look at each answer
+        m: Sparse(T),
+        tree: Tree = .{ },
+        // what the fronts made, and where each one's begins
+        items: *mut []T = []mut&,
+        at: *mut []usize = []mut&,
+        widest: usize = 0,
+        // the rest is empty for one that is positive definite: which row goes with which
+        // unknown, and what the rows and the columns are multiplied by
+        rows: *mut []u32 = []mut&,
+        row_scales: *mut []T = []mut&,
+        column_scales: *mut []T = []mut&,
+        // the group of each unknown, when there are several
+        group: *mut []u32 = []mut&,
+        fronts: *mut []Front(T) = []mut&,
+        names: *mut []u32 = []mut&,
+        // the groups, in the order to solve them, and what their equations have of others
+        turns: *mut []Turn = []mut&,
+        across_starts: *mut []usize = []mut&,
+        across_columns: *mut []u32 = []mut&,
+        across: *mut []T = []mut&,
+    };
+};
+
+// An item of the diagonal that is no more than so many times smaller than the largest of its
+// row and of its column is good enough to begin with.
+FIT := 16.0;
+// How often an answer is corrected at most.
+CORRECTIONS := 4;
+
+// 2 to the power of a whole number, as far as the type goes.
+power := proc.inline(T: type, log: i64) -> T {
+    most: i64 = 1000 if T == f64 else 120;
+    return T.from(f64.bitcast((math.clamp(log, -most, most) + 1023) << 52));
+};
+
+// Finding good cuts takes about as long as this many multiplications for each item of the
+// matrix.
+CUTTING := 10_000.0;
+
+// The order to solve in: that of the fewest neighbours, or when that means so much work that
+// a better one is worth looking for, the one that cuts the system in parts, if it is.
+plan := proc(a: Allocator, p: *Pattern, options: Options) -> Result(Error, Tree) {
+    order := try least_degree(a, p, []&);
+    defer freed(a, order);
+    tree := try Tree.new(a, p, order);
+    @undo defer tree mut&.drop(a);
+    if tree.work > CUTTING * f64.from(p*.others.len + order.len) {
+        cuts := try cut_up(a, p, options);
+        defer freed(a, cuts);
+        better := try least_degree(a, p, cuts);
+        defer freed(a, better);
+        other := try Tree.new(a, p, better);
+        if other.work < tree.work {
+            tree mut&.drop(a);
+            break @undo;
+            return other;
+        }
+        other mut&.drop(a);
+    }
+    break @undo;
+    return tree;
+};
+
+with T: type {
+    require(T == f64 or T == f32, "systems are solved for f32 and f64");
+
+    // Takes the matrix apart, to solve for one right side after the other. A singular one
+    // isn't an error, solving with it is.
+    Sparse(T).factor := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, SparseFactors(T)) {
+        if self.shape[0] != self.shape[1] {
+            return .not_square;
+        }
+        if !is_finite(self.items) {
+            return .not_finite;
+        }
+        out: SparseFactors(T) = .{ .m = try self.copy(a) };
+        @undo defer out mut&.drop(a);
+        try out mut&.begin(a, options);
+        break @undo;
+        return out;
+    };
+
+    // Takes another matrix apart instead. When it has its items at the same places, what was
+    // found out about them is kept, which is half of the work or more.
+    SparseFactors(T).renew := proc(this: *mut Self, a: Allocator, m: Sparse(T), options: Options = .{ }) -> Result(Error) {
+        if !is_finite(m.items) {
+            return .not_finite;
+        }
+        same := m.shape == this*.m.shape and m.starts.eq(this*.m.starts) and m.columns.eq(this*.m.columns);
+        if !same {
+            other := try m.factor(a, options);
+            this.drop(a);
+            this* = other;
+            return .ok;
+        }
+        std.mem.copy(this*.m.items, m.items);
+        if this*.at.len == 0 or this*.is_definite != try may_be_definite(a, m) {
+            return this.begin(a, options);
+        }
+        this*.condition = 1.0;
+        if this*.is_definite {
+            switch this.fill_definite(a, options) {
+                .ok do { }
+                .err => e: do {
+                    if e != .not_positive_definite {
+                        return e;
+                    }
+                    return this.begin(a, options);
+                }
+            }
+        } else {
+            for s: in this*.row_scales { s* = 0.0 }
+            this.even_out();
+            waiting := try this.fill_any(a, options);
+            // (what went with what doesn't any longer)
+            if waiting * 20 > m.shape[0] or this*.condition == T.inf {
+                return this.begin(a, options);
+            }
+        }
+        return this.measure(a, options);
+    };
+
+    is_finite := proc(items: *[]T) -> bool {
+        for x: in items {
+            if !(math.abs(x*) < T.inf) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Whether the matrix is its own mirror image, but for what rounding makes, and has only
+    // numbers above 0 on its diagonal.
+    may_be_definite := proc(a: Allocator, m: Sparse(T)) -> Result(Error, bool) {
+        n := m.shape[0];
+        // the first item of each row whose mirror image hasn't been seen
+        next := try room(a, usize, n);
+        defer freed(a, next);
+        near := measuring.epsilon(T) * 1000.0;
+        largest: T = 0.0;
+        apart: T = 0.0;
+        for i: in 0..n {
+            next[i]* = m.starts[i + 1]*;
+            for at: in m.starts[i]*..m.starts[i + 1]* {
+                j := m.columns[at]*;
+                x := m.items[at]*;
+                if j < i {
+                    mirror := next[j]*;
+                    if mirror == m.starts[usize.from(j) + 1]* or m.columns[mirror]* != i {
+                        return false;
+                    }
+                    next[j]* += 1;
+                    apart = math.max(apart, math.abs(m.items[mirror]* - x));
+                    largest = math.max(largest, math.abs(x));
+                } else if j == i {
+                    if !(x > 0.0) {
+                        return false;
+                    }
+                    next[i]* = at + 1;
+                } else {
+                    if next[i]* == m.starts[i + 1]* {
+                        return false;            // (nothing on the diagonal)
+                    }
+                    break;
+                }
+            }
+            if next[i]* == m.starts[i + 1]* and (m.starts[i]* == m.starts[i + 1]* or m.columns[m.starts[i + 1]* - 1]* != i) {
+                return false;
+            }
+        }
+        for i: in 0..n {
+            if next[i]* != m.starts[i + 1]* {
+                return false;
+            }
+        }
+        return apart <= largest * near;
+    };
+
+    // Everything from the start, for `m`.
+    SparseFactors(T).begin := proc(this: *mut Self, a: Allocator, options: Options) -> Result(Error) {
+        this.clear(a);
+        this*.condition = 1.0;
+        if this*.m.shape[0] == 0 {
+            return .ok;
+        }
+        if try may_be_definite(a, this*.m) {
+            try this.plan_definite(a, options);
+            switch this.fill_definite(a, options) {
+                .ok do { return this.measure(a, options) }
+                .err => e: do {
+                    if e != .not_positive_definite {
+                        return e;
+                    }
+                }
+            }
+            this.clear(a);
+        }
+        switch this.plan_any(a, options) {
+            .ok do { }
+            .err => e: do {
+                if e != .singular {
+                    return e;
+                }
+                this.clear(a);
+                this*.condition = T.inf;
+                return .ok;
+            }
+        }
+        _ = try this.fill_any(a, options);
+        return this.measure(a, options);
+    };
+
+    // Frees everything but the matrix.
+    SparseFactors(T).clear := proc(this: *mut Self, a: Allocator) {
+        this*.tree mut&.drop(a);
+        freed(a, this*.items);
+        freed(a, this*.at);
+        freed(a, this*.rows);
+        freed(a, this*.row_scales);
+        freed(a, this*.column_scales);
+        freed(a, this*.group);
+        for f: in this*.fronts {
+            freed(a, f*.memory);
+            freed(a, f*.names);
+        }
+        freed(a, this*.fronts);
+        freed(a, this*.names);
+        freed(a, this*.turns);
+        freed(a, this*.across_starts);
+        freed(a, this*.across_columns);
+        freed(a, this*.across);
+        this* = .{ .m = this*.m };
+    };
+
+    // Frees the factors, which are undefined afterwards.
+    SparseFactors(T).drop := proc(this: *mut Self, a: Allocator) {
+        this.clear(a);
+        this*.m mut&.drop(a);
+        this* = undefined;
+    };
+
+    // Where each front's numbers go, for `size` of its unknowns and of the others.
+    SparseFactors(T).lay_out := proc(this: *mut Self, a: Allocator, size: proc(own: usize, rest: usize) -> usize) -> Result(Error) {
+        many := this*.tree.fronts();
+        this*.at = try room(a, usize, many + 1);
+        total: usize = 0;
+        for f: in 0..many {
+            (own:, rest:) = (this*.tree.own(f), this*.tree.rest(f));
+            this*.at[f]* = total;
+            total += size(own, rest);
+            this*.widest = math.max(this*.widest, own + rest);
+        }
+        this*.at[many]* = total;
+        this*.items = try room(a, T, total + small.BESIDE);
+        return .ok;
+    };
+
+    // ------------------------------------------- symmetric and positive definite
+
+    SparseFactors(T).plan_definite := proc(this: *mut Self, a: Allocator, options: Options) -> Result(Error) {
+        n := this*.m.shape[0];
+        shared := try Pattern.of_symmetric(a, n, this*.m.starts, this*.m.columns);
+        defer shared mut&.drop(a);
+        this*.tree = try plan(a, shared&, options);
+        this*.is_definite = true;
+        return this.lay_out(a, proc(own:, rest:) -> { return own * (own + rest) });
+    };
+
+    SparseFactors(T).fill_definite := proc(this: *mut Self, a: Allocator, options: Options) -> Result(Error) {
+        return symmetric.factor_symmetric(a, this*.m, this*.tree&, this*.items, this*.at, options);
+    };
+
+    // ------------------------------------------------------------- any other
+
+    // Which row goes with which unknown, and the order. `.singular` when some rows have
+    // items in too few columns.
+    SparseFactors(T).plan_any := proc(this: *mut Self, a: Allocator, options: Options) -> Result(Error) {
+        n := this*.m.shape[0];
+        this*.rows = try room(a, u32, n);
+        this*.row_scales = try room(a, T, n);
+        this*.column_scales = try room(a, T, n);
+        for i: in this*.rows, k: in 0.. { i* = u32.from(k) }
+        for s: in this*.row_scales { s* = 0.0 }
+        this.even_out();
+        if !(try this.is_fit(a)) {
+            found := try matching.match(a, this*.m);
+            defer found mut&.drop(a);
+            std.mem.copy(this*.rows, found.rows);
+            for s: in this*.row_scales, log: in found.row_scales { s* = power(T, i64.from(log*)) }
+            for s: in this*.column_scales, log: in found.column_scales { s* = power(T, i64.from(log*)) }
+        }
+        this*.group = try room(a, u32, n);
+        groups := try matching.components(a, n, this*.m.starts, this*.m.columns, this*.rows, this*.group);
+        if groups == 1 {
+            freed(a, this*.group);
+            this*.group = []mut&;
+        }
+        shared := try Pattern.of(a, n, this*.m.starts, this*.m.columns, this*.rows, this*.group);
+        defer shared mut&.drop(a);
+        this*.tree = try plan(a, shared&, options);
+        many := this*.tree.fronts();
+        this*.fronts = try room(a, Front(T), many);
+        for f: in this*.fronts { f* = .{ } }
+        this*.names = try room(a, u32, 2 * n);
+        try this.lay_out(a, proc(own:, rest:) -> { return own * (own + rest) + own * rest });
+
+        // The fronts of a group are a tree of their own, whose root is the last of them.
+        turns: usize = 1;
+        if groups > 1 {
+            turns = 0;
+            for p: in this*.tree.parent { turns += 1 if p* == NONE else 0 }
+        }
+        this*.turns = try room(a, Turn, turns);
+        this*.turns[0]* = .{ .from = 0, .to = u32.from(many) };
+        if groups > 1 {
+            from: u32 = 0;
+            for p: in this*.tree.parent, f: in 0.. {
+                if p* == NONE {
+                    g := this*.group[this*.tree.order[this*.tree.first[f]*]*]*;
+                    this*.turns[g]* = .{ .from = from, .to = u32.from(f + 1) };
+                    from = u32.from(f + 1);
+                }
+            }
+        }
+        return .ok;
+    };
+
+    // Scales the rows so that the largest item of each is about 1, then the columns.
+    SparseFactors(T).even_out := proc(this: *mut Self) {
+        m := this*.m;
+        (rows:, columns:) = (this*.row_scales, this*.column_scales);
+        for s: in columns { s* = 0.0 }
+        for i: in 0..m.shape[0] {
+            row := m.row(i);
+            for x: in row.items { rows[i]* = math.max(rows[i]*, math.abs(x*)) }
+            rows[i]* = inverse(rows[i]*);
+            for j: in row.columns, x: in row.items { columns[j*]* = math.max(columns[j*]*, math.abs(x*) * rows[i]*) }
+        }
+        for s: in columns { s* = inverse(s*) }
+    };
+
+    // About 1 / x, a power of 2, so that nothing is rounded.
+    inverse := proc.inline(x: T) -> T { return 1.0 if x == 0.0 else power(T, 1023 - (i64.bitcast(f64.from(x)) >> 52)) };
+
+    // Whether each item of the diagonal is among the larger ones of its row and column.
+    SparseFactors(T).is_fit := proc(this: *Self, a: Allocator) -> Result(Error, bool) {
+        m := this*.m;
+        n := m.shape[0];
+        most := try room(a, T, 2 * n);
+        defer freed(a, most);
+        for x: in most { x* = 0.0 }
+        for i: in 0..n {
+            row := m.row(i);
+            for j: in row.columns, x: in row.items {
+                size := math.abs(x*) * this*.row_scales[i]* * this*.column_scales[j*]*;
+                most[i]* = math.max(most[i]*, size);
+                most[n + j*]* = math.max(most[n + j*]*, size);
+            }
+        }
+        for i: in 0..n {
+            x := math.abs(m.at([i, i])) * this*.row_scales[i]* * this*.column_scales[i]*;
+            if x == 0.0 or x * FIT < most[i]* or x * FIT < most[n + i]* {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // The numbers. The answer is how many rows had to wait for a later front.
+    SparseFactors(T).fill_any := proc(this: *mut Self, a: Allocator, options: Options) -> Result(Error, usize) {
+        m := this*.m;
+        n := m.shape[0];
+        tree := this*.tree&;
+        for f: in this*.fronts {
+            freed(a, f*.memory);
+            freed(a, f*.names);
+            f* = .{ };
+        }
+        place := try room(a, u32, n);
+        defer freed(a, place);
+        for j: in tree*.order, g: in 0.. { place[j*]* = u32.from(g) }
+        // the items below the diagonal by columns, and those of other groups by rows
+        starts := try room(a, usize, n + 1);
+        defer freed(a, starts);
+        for s: in starts { s* = 0 }
+        others: usize = 0;
+        for g: in 0..n {
+            j := tree*.order[g]*;
+            for i: in m.row(this*.rows[j]*).columns {
+                if this*.group.len > 0 and this*.group[i*]* != this*.group[j]* {
+                    others += 1;
+                } else if place[i*]* < g {
+                    starts[usize.from(place[i*]*) + 1]* += 1;
+                }
+            }
+        }
+        for g: in 0..n { starts[g + 1]* += starts[g]* }
+        below := try room(a, u32, starts[n]*);
+        defer freed(a, below);
+        items := try room(a, T, starts[n]*);
+        defer freed(a, items);
+        if others > 0 and this*.across_starts.len == 0 {
+            this*.across_starts = try room(a, usize, n + 1);
+            this*.across_columns = try room(a, u32, others);
+            this*.across = try room(a, T, others);
+        }
+        done: usize = 0;
+        for g: in 0..n {
+            j := tree*.order[g]*;
+            from := this*.rows[j]*;
+            row := m.row(from);
+            if others > 0 { this*.across_starts[g]* = done }
+            for i: in row.columns, x: in row.items {
+                to := place[i*]*;
+                scaled := x* * this*.row_scales[from]* * this*.column_scales[i*]*;
+                if this*.group.len > 0 and this*.group[i*]* != this*.group[j]* {
+                    this*.across_columns[done]* = to;
+                    this*.across[done]* = scaled;
+                    done += 1;
+                } else if to < g {
+                    slot := starts[to]*;
+                    starts[to]* += 1;
+                    below[slot]* = u32.from(g);
+                    items[slot]* = scaled;
+                }
+            }
+        }
+        if others > 0 { this*.across_starts[n]* = done }
+        for g: in 0..n by -1 { starts[g + 1]* = starts[g]* }
+        starts[0]* = 0;
+
+        system: System(T) = .{ .m = m, .rows = this*.rows, .row_scales = this*.row_scales, .column_scales = this*.column_scales, .place = place, .starts = starts, .below = below, .items = items, .group = this*.group };
+        switch any.factor_any(a, system&, tree, this*.fronts, this*.items, this*.at, this*.names[..n], this*.names[n..], options) {
+            .ok do { }
+            .err => e: do {
+                if e != .singular {
+                    return e;
+                }
+                this*.condition = T.inf;
+                return 0;
+            }
+        }
+        waiting: usize = 0;
+        for f: in this*.fronts, i: in 0.. {
+            waiting += f*.own - f*.pivots;
+            this*.widest = math.max(this*.widest, usize.from(f*.own) + tree*.rest(i));
+        }
+        return waiting;
+    };
+
+    // ---------------------------------------------------------- the answers
+
+    // Finds out how exact the answers will be, from two of them. The first one, for numbers
+    // without a pattern, is nearly all in the direction that the matrix makes smallest, if
+    // there is one that it makes much smaller than others: how much it grows once more,
+    // with rows as columns, is by how much. (LAPACK's way takes five or so, which here is
+    // half as long as the factors took.)
+    SparseFactors(T).measure := proc(this: *mut Self, a: Allocator, options: Options) -> Result(Error) {
+        if this*.condition == T.inf {
+            return .ok;
+        }
+        m := this*.m;
+        n := m.shape[0];
+        // the scaled matrix is s[i][j] = m[i][j] · rows[i] · columns[j]
+        size := 3 * n + this*.widest + small.BESIDE;
+        numbers := try room(a, T, 4 * n + size);
+        defer freed(a, numbers);
+        (rows:, columns:, x:, sums:) = (numbers[..n], numbers[n..2 * n], numbers[2 * n..3 * n], numbers[3 * n..4 * n]);
+        for i: in 0..n {
+            rows[i]* = 1.0 / math.sqrt(m.at([i, i])) if this*.is_definite else this*.row_scales[i]*;
+            columns[i]* = rows[i]* if this*.is_definite else this*.column_scales[i]*;
+            sums[i]* = 0.0;
+        }
+        most_across: T = 0.0;
+        for i: in 0..n {
+            row := m.row(i);
+            across: T = 0.0;
+            for j: in row.columns, y: in row.items {
+                part := math.abs(y*) * rows[i]* * columns[j*]*;
+                across += part;
+                sums[j*]* += part;
+            }
+            most_across = math.max(most_across, across);
+        }
+        most_down: T = 0.0;
+        for y: in sums { most_down = math.max(most_down, y*) }
+
+        signs := std.random.Xoshiro256.new(1);
+        for y: in x, r: in rows { y* = (1.0 if signs mut&.next() >> 63 == 0 else -1.0) / r* }
+        this*.undo_with(x, numbers[4 * n..], false, options);
+        for y: in x, c: in columns { y* /= c* }
+        one := length(x);
+        for y: in x, c: in columns { y* = y* / one / c* }
+        this*.undo_with(x, numbers[4 * n..], true, options);
+        for y: in x, r: in rows { y* /= r* }
+        grown := math.max(length(x), one / math.sqrt(T.from(n)));
+        this*.condition = math.max(grown * math.sqrt(most_across * most_down), 1.0);
+        (least:, most:) = (T.inf, T.from(0.0));
+        for c: in columns {
+            least = math.min(least, c*);
+            most = math.max(most, c*);
+        }
+        this*.spread = most / least;
+        if !(this*.condition < T.inf) { this*.condition = T.inf }
+        return .ok;
+    };
+
+    // The length of a vector whose numbers may be too large for their squares.
+    length := proc(x: *[]T) -> T {
+        most: T = 0.0;
+        for y: in x { most = math.max(most, math.abs(y*)) }
+        if most == 0.0 or !(most < T.inf) {
+            return most;
+        }
+        sum: T = 0.0;
+        for y: in x { sum += (y* / most) * (y* / most) }
+        return most * math.sqrt(sum);
+    };
+
+    // How many items the factors have: about what they take of memory, in numbers.
+    SparseFactors(T).count := proc(self: Self) -> usize {
+        out := math.max(self.items.len, small.BESIDE) - small.BESIDE + self.across.len;
+        for f: in self.fronts { out += f*.memory.len }
+        return out;
+    };
+
+    // Whether the matrix is singular, as far as numbers of this type can tell.
+    SparseFactors(T).is_singular := proc(self: Self) -> bool { return self.condition * measuring.epsilon(T) >= 1.0 };
+
+    // The sign of the determinant, and the logarithm of its size. (The determinant itself is
+    // too large or too small for a number for most matrices of this size.)
+    SparseFactors(T).log_determinant := proc(self: Self, a: Allocator) -> Result(Error, LogDet(T)) {
+        out: LogDet(T) = .{ .sign = 1.0, .log = 0.0 };
+        n := self.m.shape[0];
+        if self.is_singular() {
+            return LogDet(T){ .sign = 0.0, .log = -T.inf };
+        }
+        if self.is_definite {
+            for f: in 0..self.tree.fronts() {
+                (own:, rest:) = (self.tree.own(f), self.tree.rest(f));
+                for p: in 0..own { out.log += 2.0 * math.log(self.items[self.at[f]* + p * (own + rest) + p]*) }
+            }
+            return out;
+        }
+        // which column each row was solved for, to see in how many exchanges that ends
+        columns := try room(a, u32, n);
+        defer freed(a, columns);
+        for f: in self.fronts, k: in 0.. {
+            wide := usize.from(f*.own) + self.tree.rest(k);
+            for p: in 0..usize.from(f*.pivots) {
+                pivot := f*.rows[p * wide + p]*;
+                out.log += math.log(math.abs(pivot));
+                if pivot < 0.0 { out.sign = -out.sign }
+                columns[self.rows[self.tree.order[f*.row_names[p]*]*]*]* = self.tree.order[f*.column_names[p]*]*;
+            }
+        }
+        for s: in self.row_scales, z: in self.column_scales { out.log -= math.log(s*) + math.log(z*) }
+        for i: in 0..n {
+            while columns[i]* != i {
+                j := columns[i]*;
+                columns[i]* = columns[j]*;
+                columns[j]* = j;
+                out.sign = -out.sign;
+            }
+        }
+        return out;
+    };
+
+    // Makes x the solution of m · x = x, or of mᵀ · x = x. `work` has room for two of `x`,
+    // the widest front and BESIDE.
+    SparseFactors(T).undo_with := proc(self: Self, x: *mut []T, work: *mut []T, turned: bool, options: Options) {
+        n := x.len;
+        order := self.tree.order;
+        (b:, y:, beside:) = (work[..n], work[n..2 * n], work[2 * n..]);
+        if self.is_definite {
+            for i: in order, to: in y { to* = x[i*]* }
+            symmetric.solve_down(self.tree&, self.items, self.at, y, beside, options);
+            symmetric.solve_up(self.tree&, self.items, self.at, y, beside, options);
+            for i: in order, from: in y { x[i*]* = from* }
+            return;
+        }
+        turns: Turns(T) = .{ .list = self.turns, .starts = self.across_starts, .columns = self.across_columns, .items = self.across };
+        if turned {
+            for j: in order, to: in b { to* = x[j*]* * self.column_scales[j*]* }
+            any.solve_turned(self.tree&, self.fronts, turns&, b, y, beside, options);
+            for j: in order, from: in y {
+                i := self.rows[j*]*;
+                x[i]* = from* * self.row_scales[i]*;
+            }
+            return;
+        }
+        for j: in order, to: in b {
+            i := self.rows[j*]*;
+            to* = x[i]* * self.row_scales[i]*;
+        }
+        any.solve_any(self.tree&, self.fronts, turns&, b, y, beside, options);
+        for j: in order, from: in y { x[j*]* = from* * self.column_scales[j*]* }
+    };
+
+    // Solves for one right side, and corrects the answer by what it leaves of `b`, until that
+    // is no more than rounding makes. `work` has room for four of `x`, the widest front and
+    // BESIDE. `.singular` when no digit of the answer is right.
+    SparseFactors(T).answer := proc(self: Self, b: *[]T, x: *mut []T, work: *mut []T, options: Options) -> Result(Error) {
+        n := b.len;
+        left := work[..n];
+        better := work[n..2 * n];
+        std.mem.copy(x, b);
+        self.undo_with(x, work[2 * n..], false, options);
+        before := T.inf;
+        for go: in 0..CORRECTIONS + 1 {
+            // how far it is off beside what is added up there
+            off: T = 0.0;
+            for i: in 0..n {
+                row := self.m.row(i);
+                sum := b[i]*;
+                size := math.abs(sum);
+                for j: in row.columns, y: in row.items {
+                    part := y* * x[j*]*;
+                    sum -= part;
+                    size += math.abs(part);
+                }
+                left[i]* = sum;
+                if math.abs(sum) > off * size { off = math.abs(sum) / size }
+            }
+            if go > 0 and !(off < before) {
+                // (the last one was no better)
+                std.mem.copy(x, better);
+                break;
+            }
+            if off <= 8.0 * measuring.epsilon(T) or !(off < 0.5 * before) or go == CORRECTIONS { break }
+            before = off;
+            std.mem.copy(better, x);
+            self.undo_with(left, work[2 * n..], false, options);
+            for y: in x, more: in left { y* += more* }
+        }
+        largest: T = 0.0;
+        for y: in x { largest = math.max(largest, math.abs(y*)) }
+        if !(largest < T.inf) {
+            return .singular;
+        }
+        if self.condition * self.spread * measuring.epsilon(T) < 0.01 {
+            return .ok;
+        }
+        // The unknowns are of so different sizes that the condition, which compares each with
+        // its own size, doesn't tell: how much does what rounding leaves of `b` change them?
+        signs := std.random.Xoshiro256.new(2);
+        for i: in 0..n {
+            row := self.m.row(i);
+            size := math.abs(b[i]*);
+            for j: in row.columns, y: in row.items { size += math.abs(y* * x[j*]*) }
+            left[i]* = size * measuring.epsilon(T) * (1.0 if signs mut&.next() >> 63 == 0 else -1.0);
+        }
+        self.undo_with(left, work[2 * n..], false, options);
+        off: T = 0.0;
+        for y: in left {
+            if !(math.abs(y*) <= off) { off = math.abs(y*) }
+        }
+        if off > 0.5 * largest or !(off < T.inf) {
+            return .singular;
+        }
+        return .ok;
+    };
+}
+
+with T: type, M: usize {
+    require(M == 1 or M == 2, "the right side is a vector, or a matrix with one in each column");
+
+    // The x of m · x = b, for the matrix `m` that was taken apart: `b` is a vector, or a
+    // matrix whose columns are solved for one by one. `.singular` when there is no solution,
+    // or more than one.
+    SparseFactors(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        n := self.m.shape[0];
+        if b.shape[0] != n {
+            return .shape_mismatch;
+        }
+        if self.is_singular() {
+            return .singular;
+        }
+        out := try Array(T, M).new(a, b.shape);
+        @undo defer out mut&.drop(a);
+        many := 1 if M == 1 else b.shape[M - 1];
+        if n == 0 or many == 0 {
+            break @undo;
+            return out;
+        }
+        size := 4 * n + self.widest + small.BESIDE;
+        if M == 1 {
+            work := try room(a, T, size + n);
+            defer freed(a, work);
+            for i: in 0..n { work[size + i]* = (b.data + isize.from(i) * b.strides[0])[0]* }
+            if !is_finite(work[size..]) {
+                return .not_finite;
+            }
+            try self.answer(work[size..], out.memory, work[..size], options);
+        } else {
+            work := try room(a, T, size + 2 * n);
+            defer freed(a, work);
+            for c: in 0..many {
+                (one:, x:) = (work[size..size + n], work[size + n..]);
+                for i: in 0..n { one[i]* = (b.data + isize.from(i) * b.strides[0] + isize.from(c) * b.strides[1])[0]* }
+                if !is_finite(one) {
+                    return .not_finite;
+                }
+                try self.answer(one, x, work[..size], options);
+                for i: in 0..n { out.memory[i * many + c]* = x[i]* }
+            }
+        }
+        break @undo;
+        return out;
+    };
+
+    // The x of self · x = b: `b` is a vector, or a matrix whose columns are solved for one by
+    // one. `.singular` when there is no solution, or more than one.
+    Sparse(T).solve := proc(self: Self, a: Allocator, b: Array(T, M), options: Options = .{ }) -> Result(Error, Array(T, M)) {
+        f := try self.factor(a, options);
+        defer f mut&.drop(a);
+        return f.solve(a, b, options);
+    };
+}

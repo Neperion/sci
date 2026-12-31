@@ -1,0 +1,89 @@
+// How warm a metal plate gets that a chip heats. It is cut into 5,000 squares, one unknown
+// each, and each square has to do with its four neighbours only. First where it ends, then
+// how it gets there.
+//
+//   nox run examples/plate.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Entry := sci.Entry;
+Sparse := sci.Sparse;
+Vector := sci.Vector;
+
+// aluminium, 20 by 10 cm and 1 mm thick, in squares of 2 mm
+WIDE: usize = 100;
+HIGH: usize = 50;
+// W that flow from a square to the next for each degree between them, and to the air
+BESIDE := 0.237;
+TO_AIR := 8e-5;
+// J that warm a square by one degree
+HEAT := 9.7e-3;
+SECONDS := 5.0;             // from one step to the next
+
+main := proc() -> Result(sci.Error) {
+    a := std.heap.allocator;
+    entries: std.List(Entry(f64)) = .{ };
+    defer entries mut&.drop(a);
+    count := WIDE * HIGH;
+    for i: in 0..count {
+        try entries mut&.append(a, .{ .row = i, .column = i, .item = TO_AIR });
+        // Entries for the same place are added up, so each pair of neighbours says its own
+        // part and nothing has to know how many a square has.
+        if (i + 1) % WIDE != 0 { try pair(a, entries mut&, i, i + 1) }
+        if i + WIDE < count { try pair(a, entries mut&, i, i + WIDE) }
+    }
+    flow := try Sparse(f64).from_entries(a, [count, count], entries.elems);
+    defer flow mut&.drop(a);
+    println(f"{flow&.fmt()}\n");
+
+    // a chip of 2 by 2 cm that gives off 10 W
+    heat := try Vector(f64).new(a, [count]);
+    defer heat mut&.drop(a);
+    for y: in 10..20 {
+        for x: in 15..25 { heat.data[y * WIDE + x]* = 0.1 }
+    }
+
+    end := try flow.solve(a, heat);
+    defer end mut&.drop(a);
+    println("degrees above the air, in the end:");
+    show(end);
+
+    // Each step solves for the warmth after it, which stays calm however long the step is. The
+    // matrix is taken apart once for all of them.
+    keep := try Sparse(f64).identity(a, count);
+    defer keep mut&.drop(a);
+    step := try flow.add_scaled(a, HEAT / SECONDS, keep);
+    defer step mut&.drop(a);
+    factors := try step.factor(a);
+    defer factors mut&.drop(a);
+    now := try Vector(f64).new(a, [count]);
+    defer now mut&.drop(a);
+    println("\nafter   under the chip   far corner");
+    for n: in 1..=60 {
+        try now.zip_into(now, heat, proc(t:, w:) -> { return t * HEAT / SECONDS + w });
+        next := try factors.solve(a, now);
+        now mut&.drop(a);
+        now = next;
+        if n % 12 == 0 {
+            println(f"{f64.from(n) * SECONDS#>3.0} s {now.at([15 * WIDE + 20])#>14.1} {now.at([count - 1])#>12.1}");
+        }
+    }
+    return .ok;
+};
+
+// What flows between the squares i and j: as much as leaves one gets to the other.
+pair := proc(a: std.mem.Allocator, entries: *mut std.List(Entry(f64)), i: usize, j: usize) -> Result(sci.Error) {
+    try entries.append(a, .{ .row = i, .column = i, .item = BESIDE });
+    try entries.append(a, .{ .row = j, .column = j, .item = BESIDE });
+    try entries.append(a, .{ .row = i, .column = j, .item = -BESIDE });
+    try entries.append(a, .{ .row = j, .column = i, .item = -BESIDE });
+    return .ok;
+};
+
+// Every tenth square of the plate.
+show := proc(warmth: Vector(f64)) {
+    for y: in 5..HIGH by 10 {
+        for x: in 5..WIDE by 10 { print(f"{warmth.at([y * WIDE + x])#>6.1}") }
+        println("");
+    }
+};

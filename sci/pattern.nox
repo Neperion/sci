@@ -1,0 +1,110 @@
+// Which unknowns of a system share an equation: the places of the items of a matrix and of
+// its transpose, as lists of neighbours. (Used inside sci only.)
+
+export { NONE, Pattern }
+
+std := import("std.nox");
+errors := import("errors.nox");
+sparse := import("sparse.nox");
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+freed := sparse.freed;
+room := sparse.room;
+
+// No unknown.
+NONE := u32.max;
+
+// The neighbours of unknown i are `others[starts[i]..starts[i + 1]]`, each once, without i
+// itself, in no order. When j is a neighbour of i, i is one of j.
+Pattern := struct {
+    starts: *mut []usize,
+    others: *mut []u32,
+};
+
+Pattern.drop := proc(this: *mut Self, a: Allocator) {
+    freed(a, this*.starts);
+    freed(a, this*.others);
+    this* = undefined;
+};
+
+Pattern.neighbours := proc.inline(this: *Self, i: usize) -> *[]u32 { return this*.others[this*.starts[i]*..this*.starts[i + 1]*] };
+
+// Of the square matrix whose row i has its items in the columns `columns[starts[i]..starts[i + 1]]`,
+// in order. Row i of it is `rows[i]` of those; with `rows` empty they are as they are. What two
+// unknowns of different groups (`group`, if it isn't empty) share is left out.
+Pattern.of := proc(a: Allocator, n: usize, starts: *[]usize, columns: *[]u32, rows: *[]u32, group: *[]u32) -> Result(Error, Self) {
+    // the rows that have an item in each column, in order
+    down := try room(a, usize, n + 1);
+    defer freed(a, down);
+    up := try room(a, u32, columns.len);
+    defer freed(a, up);
+    for s: in down { s* = 0 }
+    for j: in columns { down[usize.from(j*) + 1]* += 1 }
+    for i: in 0..n { down[i + 1]* += down[i]* }
+    for i: in 0..n {
+        from := usize.from(rows[i]*) if rows.len > 0 else i;
+        for j: in columns[starts[from]*..starts[from + 1]*] {
+            up[down[j*]*]* = u32.from(i);
+            down[j*]* += 1;
+        }
+    }
+    for i: in 0..n by -1 { down[i + 1]* = down[i]* }
+    down[0]* = 0;
+
+    // two lists in order make one, counted first
+    out: Self = .{ .starts = try room(a, usize, n + 1), .others = std.mem.empty(u32) };
+    @undo defer out mut&.drop(a);
+    count: usize = 0;
+    for go: in 0..2 {
+        if go == 1 {
+            out.others = try room(a, u32, count);
+            count = 0;
+        }
+        for i: in 0..n {
+            out.starts[i]* = count;
+            from := usize.from(rows[i]*) if rows.len > 0 else i;
+            across := columns[starts[from]*..starts[from + 1]*];
+            above := up[down[i]*..down[i + 1]*];
+            p: usize = 0;
+            q: usize = 0;
+            while p < across.len or q < above.len {
+                (one:, two:) = (across[p]* if p < across.len else NONE, above[q]* if q < above.len else NONE);
+                next := one if one < two else two;
+                p += 1 if one == next else 0;
+                q += 1 if two == next else 0;
+                if next != i and (group.len == 0 or group[next]* == group[i]*) {
+                    if go == 1 { out.others[count]* = next }
+                    count += 1;
+                }
+            }
+        }
+        out.starts[n]* = count;
+    }
+    break @undo;
+    return out;
+};
+
+// The same where it is known that i is a neighbour of j when j is one of i.
+Pattern.of_symmetric := proc(a: Allocator, n: usize, starts: *[]usize, columns: *[]u32) -> Result(Error, Self) {
+    count: usize = 0;
+    for i: in 0..n {
+        for j: in columns[starts[i]*..starts[i + 1]*] { count += 1 if j* != i else 0 }
+    }
+    out: Self = .{ .starts = try room(a, usize, n + 1), .others = std.mem.empty(u32) };
+    @undo defer out mut&.drop(a);
+    out.others = try room(a, u32, count);
+    to: usize = 0;
+    for i: in 0..n {
+        out.starts[i]* = to;
+        for j: in columns[starts[i]*..starts[i + 1]*] {
+            if j* != i {
+                out.others[to]* = j*;
+                to += 1;
+            }
+        }
+    }
+    out.starts[n]* = to;
+    break @undo;
+    return out;
+};

@@ -1,0 +1,261 @@
+// How the fronts of a tree are shared among threads, and the memory for the changes that
+// wait to be added. (Used inside sci only.)
+//
+// Whole branches of the tree are done by one thread each, several at once; what is left near
+// the root is few and large fronts, which are done one after the other, by all threads
+// together. The numbers are added up in the same order whoever does it, so that the result
+// is the same with any number of threads.
+
+export { Branch, Branches, Child, Desk, Range, size_of, take, wide_step }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+small := import("small.nox");
+sparse := import("sparse.nox");
+Tree := import("tree.nox").Tree;
+multiply := import("multiply.nox");
+pattern := import("pattern.nox");
+cpu := std.cpu;
+math := std.math;
+Allocator := std.mem.Allocator;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+NONE := pattern.NONE;
+freed := sparse.freed;
+room := sparse.room;
+
+// How far apart the rows of a front's changes are: whole registers of 64 bytes, so that
+// loops can go on past the end of each.
+wide_step := proc(T: type, n: usize) -> usize {
+    lanes := 64 / T.size;
+    return (n + lanes - 1) / lanes * lanes;
+};
+
+// The memory for the changes of a front to `r` others.
+size_of := proc(T: type, r: usize) -> usize { return r * wide_step(T, r) + (small.BESIDE if r > 0 else 0) };
+
+// Products with more multiplications than this are left to `multiply.nox`, which copies
+// first and has the fastest kernels.
+LARGE := 60_000.0;
+
+with T: type, L: compl cpu.Level {
+    // out -= x · y, as `take_product` of `small.nox` does it, or on the threads there are when
+    // it is much work.
+    take := proc(on: cpu.On(L), a: Allocator, out: [*mut]T, step: usize, x: [*mut]T, across: usize, along: usize, y: [*mut]T, y_step: usize, rows: usize, columns: usize, depth: usize, above: bool, options: multiply.Options) -> Result(Error) {
+        if f64.from(rows) * f64.from(columns) * f64.from(depth) <= LARGE {
+            small.take_product(on, out, step, x, across, along, y, y_step, rows, columns, depth, above);
+            return .ok;
+        }
+        to: Matrix(T) = .{ .data = out, .shape = [rows, columns], .strides = [isize.from(step), 1] };
+        left: Matrix(T) = .{ .data = x, .shape = [rows, depth], .strides = [isize.from(across), isize.from(along)] };
+        right: Matrix(T) = .{ .data = y, .shape = [depth, columns], .strides = [isize.from(y_step), 1] };
+        if above {
+            return multiply.add_above(a, to, -1.0, left, right, options);
+        }
+        return multiply.add_product(a, to, -1.0, left, right, options);
+    };
+}
+
+// A run of fronts, all before the front `to`, that no front outside of it adds to.
+Branch := struct { from: usize, to: usize, work: f64 };
+
+Branches := struct {
+    // those done by one thread each, the one with the most work first
+    list: std.List(Branch) = .{ },
+    // the fronts after them, in order
+    top: std.List(u32) = .{ },
+};
+
+Branches.drop := proc(this: *mut Self, a: Allocator) {
+    this*.list mut&.drop(a);
+    this*.top mut&.drop(a);
+};
+
+// Work that isn't worth a thread's while.
+LITTLE := 2e5;
+
+Branches.new := proc(a: Allocator, tree: *Tree, options: multiply.Options) -> Result(Error, Self) {
+    out: Self = .{ };
+    @undo defer out mut&.drop(a);
+    many := tree*.fronts();
+    if options.pool == null {
+        if many > 0 { try out.list mut&.append(a, .{ .from = 0, .to = many, .work = 0.0 }) }
+        break @undo;
+        return out;
+    }
+    threads := f64.from(options.pool?*&.thread_count() + 1);
+    // the work of each front and of all before it that lead to it, and the first of those
+    below := try room(a, f64, many);
+    defer freed(a, below);
+    begins := try room(a, u32, many);
+    defer freed(a, begins);
+    total := 0.0;
+    for f: in 0..many {
+        below[f]* = 0.0;
+        begins[f]* = u32.from(f);
+    }
+    for f: in 0..many {
+        (own:, size:) = (f64.from(tree*.own(f)), f64.from(tree*.own(f) + tree*.rest(f)));
+        work := own * size * size + 1000.0;
+        total += work;
+        below[f]* += work;
+        up := tree*.parent[f]*;
+        if up != NONE {
+            below[up]* += below[f]*;
+            begins[up]* = math.min(begins[up]*, begins[f]*);
+        }
+    }
+    most := math.max(total / (6.0 * threads), LITTLE);
+    // from the last front back: a whole branch, or its root alone and then what is below it
+    f := many;
+    while f > 0 {
+        f -= 1;
+        if below[f]* <= most {
+            try out.list mut&.append(a, .{ .from = begins[f]*, .to = f + 1, .work = below[f]* });
+            f = begins[f]*;
+        } else {
+            try out.top mut&.append(a, u32.from(f));
+        }
+    }
+    out.top.elems.reverse();
+    // small ones that are neighbours are done together
+    to: usize = 0;
+    for b: in out.list.elems {
+        last := out.list.elems[math.max(to, 1) - 1];
+        if to > 0 and last*.from == b*.to and last*.work + b*.work <= most {
+            last*.from = b*.from;
+            last*.work += b*.work;
+        } else {
+            out.list.elems[to]* = b*;
+            to += 1;
+        }
+    }
+    out.list mut&.truncate(to);
+    std.sort.sort_by(out.list.elems, proc(x:, y:) -> { return x.work > y.work or x.work == y.work and x.from < y.from });
+    break @undo;
+    return out;
+};
+
+// The changes of a child, as they are added row by row to its parent's front.
+Child := proc(T: type) -> type {
+    return struct {
+        changes: [*]T,
+        step: usize,
+        // The row and the column of the parent's front that each of its own goes to, and
+        // how many go on side by side from there. Whether that is worth a look.
+        to: *[]u32,
+        run: *[]u32,
+        in_runs: bool,
+        // how many go to the rows and columns that the front solves for
+        own: usize,
+        // the first row that isn't added yet
+        next: usize = 0,
+    };
+};
+
+// What one thread needs to work on fronts.
+Desk := proc(T: type) -> type {
+    return struct {
+        // where each unknown is in the front at hand
+        local: *mut []u32,
+        // the same for those that the children change, and how many go on side by side
+        to: *mut []u32,
+        run: *mut []u32,
+        children: *mut []Child(T),
+        // The changes that wait. Those of a front and those of its children are never in the
+        // same one of the two, so that the last ones that came are always the first to go.
+        waiting: [2]*mut []T,
+        used: [2]usize = [0, 0],
+    };
+};
+
+with T: type {
+    // For the fronts `list` of `tree`, whose changes take `size(f)` items; those that go to a
+    // front that isn't among them (`is_apart(f)`) have memory of their own.
+    Desk(T).new := proc(a: Allocator, tree: *Tree, list: *Range, size: proc(f: usize) -> usize, is_apart: proc(f: usize) -> bool) -> Result(Error, Self) {
+        n := tree*.order.len;
+        out: Self = .{ .local = []mut&, .to = []mut&, .run = []mut&, .children = []mut&, .waiting = [[]mut&, []mut&] };
+        @undo defer out mut&.drop(a);
+        out.local = try room(a, u32, n);
+        used: [2]usize = [0, 0];
+        most: [2]usize = [0, 0];
+        changed: usize = 0;
+        children: usize = 0;
+        for i: in 0..list*.len() {
+            f := list*.at(i);
+            side := tree*.side[f]*;
+            if !is_apart(f) {
+                used[side] += size(f);
+                most[side] = math.max(most[side], used[side]);
+            }
+            c := tree*.child[f]*;
+            some: usize = 0;
+            count: usize = 0;
+            while c != NONE {
+                if !is_apart(c) { used[1 - side] -= size(c) }
+                some += tree*.rest(c);
+                count += 1;
+                c = tree*.next[c]*;
+            }
+            changed = math.max(changed, some);
+            children = math.max(children, count);
+        }
+        out.to = try room(a, u32, changed);
+        out.run = try room(a, u32, changed);
+        out.children = try room(a, Child(T), children);
+        for w: in out.waiting mut&, m: in most { w* = try room(a, T, m) }
+        break @undo;
+        return out;
+    };
+
+    Desk(T).drop := proc(this: *mut Self, a: Allocator) {
+        freed(a, this*.local);
+        freed(a, this*.to);
+        freed(a, this*.run);
+        freed(a, this*.children);
+        for w: in this*.waiting { freed(a, w) }
+        this* = undefined;
+    };
+
+    // The children of front `f`, which solves for the unknowns from `first` up to `end`; for
+    // the others that it changes, `local` says where they are in it. (No run goes from the
+    // ones to the others.)
+    Desk(T).open := proc(this: *mut Self, tree: *Tree, f: usize, first: u32, end: u32, changes: *[]*mut []T) -> *mut []Child(T) {
+        count: usize = 0;
+        done: usize = 0;
+        c := tree*.child[f]*;
+        while c != NONE {
+            others := tree*.others[tree*.starts[c]*..tree*.starts[usize.from(c) + 1]*];
+            n := others.len;
+            to := this*.to[done..done + n];
+            run := this*.run[done..done + n];
+            own: usize = 0;
+            for i: in others, p: in to {
+                p* = i* - first if i* < end else this*.local[i*]*;
+                own += 1 if i* < end else 0;
+            }
+            runs: usize = 0;
+            for p: in 0..n by -1 {
+                next := p + 1 < n and to[p + 1]* == to[p]* + 1 and to[p + 1]* != end - first;
+                run[p]* = run[p + 1]* + 1 if next else 1;
+                runs += 0 if next else 1;
+            }
+            this*.children[count]* = .{ .changes = changes[c]*.ptr, .step = wide_step(T, n), .to = to, .run = run, .in_runs = runs * 6 <= n, .own = own };
+            done += n;
+            count += 1;
+            c = tree*.next[c]*;
+        }
+        return this*.children[..count];
+    };
+}
+
+// Some fronts, in order: those of a branch, or those near the root.
+Range := struct {
+    from: usize = 0,
+    to: usize = 0,
+    list: *[]u32 = []&,
+};
+Range.len := proc.inline(self: Self) -> usize { return self.list.len if self.list.len > 0 else self.to - self.from };
+Range.at := proc.inline(self: Self, i: usize) -> usize { return usize.from(self.list[i]*) if self.list.len > 0 else self.from + i };

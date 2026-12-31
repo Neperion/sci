@@ -1,0 +1,389 @@
+// The triangle of a sparse matrix that is symmetric and positive definite, front by front
+// (Duff and Reid 1983): each is a small full matrix, which is worked on as such.
+// (Used inside sci only.)
+//
+// A front has a row for each of its unknowns and one for each other one that they change.
+// The first are the rows of the triangle, and stay; the others are the changes, which are
+// added to the parent's front. Only the items on and above the diagonal are made.
+
+export { factor_symmetric, solve_down, solve_up }
+
+std := import("std.nox");
+builtin := import("builtin");
+branches := import("branches.nox");
+errors := import("errors.nox");
+Guarded := import("guarded.nox").Guarded;
+multiply := import("multiply.nox");
+pattern := import("pattern.nox");
+small := import("small.nox");
+sparse := import("sparse.nox");
+tree_of := import("tree.nox");
+cpu := std.cpu;
+math := std.math;
+Vec := builtin.Vec;
+Allocator := std.mem.Allocator;
+Branches := branches.Branches;
+Child := branches.Child;
+Desk := branches.Desk;
+Error := errors.Error;
+NONE := pattern.NONE;
+Options := multiply.Options;
+Range := branches.Range;
+Result := std.Result;
+Sparse := sparse.Sparse;
+Tree := tree_of.Tree;
+freed := sparse.freed;
+room := sparse.room;
+size_of := branches.size_of;
+take := branches.take;
+wide_step := branches.wide_step;
+
+// Up to so many rows are worked on four by four; more are split in halves.
+FEW := 32;
+// All that a thread needs to know.
+Job := proc(T: type) -> type {
+    return struct {
+        a: Allocator,
+        m: Sparse(T),
+        tree: *Tree,
+        // where each unknown is in the order
+        place: *[]u32,
+        // The rows of front f are the triangle's `items[at[f]..]`, as long as the front is
+        // wide.
+        items: *mut []T,
+        at: *[]usize,
+        // the changes of each front that wait, and whether they have memory of their own
+        changes: *mut []*mut []T,
+        is_apart: *mut []bool,
+        list: *[]branches.Branch,
+        failed: *mut std.atomic.Value(u32),
+        options: Options,
+    };
+};
+
+with T: type {
+    // Fills `items` with the triangle of `m`, whose rows and columns are `tree.order`.
+    factor_symmetric := proc(a: Allocator, m: Sparse(T), tree: *Tree, items: *mut []T, at: *[]usize, options: Options) -> Result(Error) {
+        many := tree*.fronts();
+        place := try room(a, u32, tree*.order.len);
+        defer freed(a, place);
+        for i: in tree*.order, k: in 0.. { place[i*]* = u32.from(k) }
+        changes := try room(a, *mut []T, many);
+        defer freed(a, changes);
+        for c: in changes { c* = []mut& }
+        is_apart := try room(a, bool, many);
+        defer freed(a, is_apart);
+        for x: in is_apart { x* = false }
+        parts := try Branches.new(a, tree, options);
+        defer parts mut&.drop(a);
+        for b: in parts.list.elems {
+            for f: in b*.from..b*.to { is_apart[f]* = tree*.parent[f]* != NONE and tree*.parent[f]* >= b*.to }
+        }
+        defer {
+            for c: in changes, own: in is_apart {
+                if own* { freed(a, c*) }
+            }
+        }
+        failed: std.atomic.Value(u32) = .{ .raw = 0 };
+        job := Job(T){ .a = a, .m = m, .tree = tree, .place = place, .items = items, .at = at, .changes = changes, .is_apart = is_apart, .list = parts.list.elems, .failed = failed mut&, .options = options };
+        if options.pool? => pool: and parts.list.elems.len > 1 {
+            guarded := Guarded.new(a);
+            defer guarded mut&.drop();
+            alone := job;
+            alone.a = guarded mut&.allocator();
+            alone.options.pool = null;
+            try pool.each(parts.list.elems.len, 1, proc(from: usize, to: usize, job: Job(T)) {
+                for b: in job.list[from..to] { job.note(some(job, .{ .from = b*.from, .to = b*.to })) }
+            }, alone);
+        } else {
+            for b: in parts.list.elems { job.note(some(job, .{ .from = b*.from, .to = b*.to })) }
+        }
+        if failed&.load(.relaxed) == 0 and parts.top.elems.len > 0 { job.note(some(job, .{ .list = parts.top.elems })) }
+        switch failed&.load(.relaxed) {
+            0 do { return .ok }
+            1 do { return .not_positive_definite }
+            else { return .out_of_memory }
+        }
+    };
+
+    Job(T).note := proc(self: Self, done: Result(Error)) {
+        switch done {
+            .ok do { }
+            .err => e: do {
+                // (running out of memory says nothing about the matrix)
+                _ = self.failed.fetch_max(1 if e == .not_positive_definite else 2, .relaxed);
+            }
+        }
+    };
+
+    // Works on some fronts, one after the other.
+    some := proc(job: Job(T), list: Range) -> Result(Error) {
+        if job.options.same_everywhere {
+            return some_on(cpu.common, job, list);
+        }
+        switch cpu.best() {
+            .common => on: do { return some_on(on, job, list) }
+            .avx2 => on: do { return some_on(on, job, list) }
+            .avx512 => on: do { return some_on(on, job, list) }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    some_on := proc(on: cpu.On(L), job: Job(T), list: Range) -> Result(Error) {
+        a := job.a;
+        tree := job.tree;
+        desk := try Desk(T).new(a, tree, list&, proc(f:) -> { return size_of(T, tree*.rest(f)) }, proc(f:) -> { return job.is_apart[f]* });
+        defer desk mut&.drop(a);
+        for i: in 0..list.len() {
+            if job.failed.load(.relaxed) != 0 {
+                return .ok;
+            }
+            f := list.at(i);
+            side := tree*.side[f]*;
+            if job.is_apart[f]* {
+                job.changes[f]* = try room(a, T, size_of(T, tree*.rest(f)));
+            } else {
+                from := desk.used[side];
+                desk.used[side] += size_of(T, tree*.rest(f));
+                job.changes[f]* = desk.waiting[side][from..desk.used[side]];
+            }
+            try one(on, job, desk mut&, f);
+        }
+        return .ok;
+    };
+
+    one := proc(on: cpu.On(L), job: Job(T), desk: *mut Desk(T), f: usize) -> Result(Error) {
+        tree := job.tree;
+        (first:, end:) = (tree*.first[f]*, tree*.first[f + 1]*);
+        (k:, r:) = (tree*.own(f), tree*.rest(f));
+        w := k + r;
+        others := tree*.others[tree*.starts[f]*..][0..r];
+        rows := job.items[job.at[f]*..].ptr;
+        changes := job.changes[f]*.ptr;
+        step := wide_step(T, r);
+        for i: in others, p: in 0.. { desk*.local[i*]* = u32.from(k + p) }
+        children := desk.open(tree, f, first, end, job.changes);
+
+        // A row at a time, from the diagonal on: the items of the matrix, and what the
+        // children change
+        for p: in 0..w {
+            to := rows + p * w if p < k else changes + (p - k) * step - k;
+            for x: in to[p..w] { x* = 0.0 }
+            if p < k {
+                row := job.m.row(tree*.order[first + p]*);
+                for column: in row.columns, x: in row.items {
+                    i := job.place[column*]*;
+                    if i >= first + p { to[i - first if i < end else desk*.local[i]*]* += x* }
+                }
+            }
+            for c: in children { add_row(on, c, u32.from(p), to) }
+        }
+        c := tree*.child[f]*;
+        while c != NONE {
+            if job.is_apart[c]* {
+                freed(job.a, job.changes[c]*);
+                job.is_apart[c]* = false;
+            } else {
+                desk*.used[tree*.side[c]*] -= job.changes[c]*.len;
+            }
+            job.changes[c]* = []mut&;
+            c = tree*.next[c]*;
+        }
+
+        if !(try rows_down(on, job.a, rows, w, 0, k, job.options)) {
+            return .not_positive_definite;
+        }
+        if r > 0 { try take(on, job.a, changes, step, rows + k, 1, w, rows + k, w, r, r, k, true, job.options) }
+        return .ok;
+    };
+
+    // Adds what a child has for row `p` of the front, if anything, to that row.
+    add_row := proc.inline(_on: cpu.On(L), c: *mut Child(T), p: u32, to: [*mut]T) {
+        i := c*.next;
+        if i == c*.to.len or c*.to[i]* != p {
+            return;
+        }
+        c*.next = i + 1;
+        n := c*.to.len;
+        row := c*.changes + i * c*.step;
+        if c*.in_runs {
+            j := i;
+            while j < n {
+                many := usize.from(c*.run[j]*);
+                for x: in (to + c*.to[j]*)[0..many], y: in (row + j)[0..many] { x* += y* }
+                j += many;
+            }
+        } else {
+            for q: in c*.to[i..n], y: in (row + i)[0..n - i] { (to + q*)[0]* += y* }
+        }
+    };
+
+    // Turns `count` rows of a front from `top` on, in which those before are done, into rows
+    // of the triangle. False when the matrix isn't positive definite.
+    rows_down := proc(on: cpu.On(L), a: Allocator, rows: [*mut]T, w: usize, top: usize, count: usize, options: Options) -> Result(Error, bool) {
+        if count <= FEW {
+            q := top;
+            while q < top + count {
+                high := math.min(top + count - q, 4);
+                at := rows + q * w + q;
+                if q > top { small.take_product(on, at, w, rows + top * w + q, 1, w, rows + top * w + q, w, high, w - q, q - top, false) }
+                done := false;
+                if high == 4 {
+                    done = finish(on, 4, at, w, w - q);
+                } else if high == 3 {
+                    done = finish(on, 3, at, w, w - q);
+                } else if high == 2 {
+                    done = finish(on, 2, at, w, w - q);
+                } else {
+                    done = finish(on, 1, at, w, w - q);
+                }
+                if !done {
+                    return false;
+                }
+                q += high;
+            }
+            return true;
+        }
+        half := (count / 2 + 7) / 8 * 8;
+        if !(try rows_down(on, a, rows, w, top, half, options)) {
+            return false;
+        }
+        middle := top + half;
+        try take(on, a, rows + middle * w + middle, w, rows + top * w + middle, 1, w, rows + top * w + middle, w, count - half, w - middle, half, true, options);
+        return rows_down(on, a, rows, w, middle, count - half, options);
+    };
+
+    // The last step for R rows that nothing is left to take from: `row` is where their
+    // diagonal starts, and they have `columns` items from there.
+    finish := proc(_on: cpu.On(L), R: compl usize, row: [*mut]T, w: usize, columns: usize) -> bool {
+        times: [4]T = [0.0].repeat(4);
+        for p: in 0..R {
+            for q: in 0..p {
+                t := row[q * w + p]*;
+                for j: in p..R { (row + p * w)[j]* -= t * row[q * w + j]* }
+            }
+            d := row[p * w + p]*;
+            if !(d > 0.0 and d < T.inf) {
+                return false;                    // (or a NaN)
+            }
+            root := math.sqrt(d);
+            times[p] = 1.0 / root;
+            row[p * w + p]* = root;
+            for j: in p + 1..R { row[p * w + j]* *= times[p] }
+        }
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        j: usize = R;
+        while j < columns {
+            wide := math.min(columns - j, usize.from(W));
+            x0 := small.load(V, row + j, wide) * times[0];
+            small.store(row + j, x0, wide);
+            if R >= 2 {
+                x1 := small.less(L, small.load(V, row + w + j, wide), V.splat(row[1]*), x0) * times[1];
+                small.store(row + w + j, x1, wide);
+                if R >= 3 {
+                    x2 := small.less(L, small.less(L, small.load(V, row + 2 * w + j, wide), V.splat(row[2]*), x0), V.splat(row[w + 2]*), x1) * times[2];
+                    small.store(row + 2 * w + j, x2, wide);
+                    if R >= 4 {
+                        x3 := small.less(L, small.less(L, small.less(L, small.load(V, row + 3 * w + j, wide), V.splat(row[3]*), x0), V.splat(row[w + 3]*), x1), V.splat(row[2 * w + 3]*), x2) * times[3];
+                        small.store(row + 3 * w + j, x3, wide);
+                    }
+                }
+            }
+            j += wide;
+        }
+        return true;
+    };
+}
+
+with T: type {
+    // Solves for the triangle transposed, then for the triangle itself: `x`, whose unknowns
+    // are in the order of the tree, is the right side before and the solution after.
+    // `beside` has room for the widest front, and BESIDE more.
+    solve_down := proc(tree: *Tree, items: *[]T, at: *[]usize, x: *mut []T, beside: *mut []T, options: Options) {
+        if options.same_everywhere {
+            down_on(cpu.common, tree, items, at, x, beside);
+            return;
+        }
+        switch cpu.best() {
+            .common => on: do { down_on(on, tree, items, at, x, beside) }
+            .avx2 => on: do { down_on(on, tree, items, at, x, beside) }
+            .avx512 => on: do { down_on(on, tree, items, at, x, beside) }
+        }
+    };
+
+    solve_up := proc(tree: *Tree, items: *[]T, at: *[]usize, x: *mut []T, beside: *mut []T, options: Options) {
+        if options.same_everywhere {
+            up_on(cpu.common, tree, items, at, x, beside);
+            return;
+        }
+        switch cpu.best() {
+            .common => on: do { up_on(on, tree, items, at, x, beside) }
+            .avx2 => on: do { up_on(on, tree, items, at, x, beside) }
+            .avx512 => on: do { up_on(on, tree, items, at, x, beside) }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    down_on := proc(on: cpu.On(L), tree: *Tree, items: *[]T, at: *[]usize, x: *mut []T, beside: *mut []T) {
+        for f: in 0..tree*.fronts() {
+            (k:, r:) = (tree*.own(f), tree*.rest(f));
+            w := k + r;
+            rows := items[at[f]*..].ptr;
+            own := x[tree*.first[f]*..][0..k];
+            z := beside.ptr;
+            for y: in z[0..k], b: in own { y* = b* }
+            for y: in z[k..w] { y* = 0.0 }
+            q: usize = 0;
+            while q < k {
+                high := math.min(k - q, 4);
+                for p: in q..q + high {
+                    left := z[p]*;
+                    for i: in q..p { left -= z[i]* * rows[i * w + p]* }
+                    z[p]* = left / rows[p * w + p]*;
+                }
+                after := q + high;
+                if after < w { small.take_product(on, z + after, w, z + q, 0, 1, rows + q * w + after, w, 1, w - after, high, false) }
+                q = after;
+            }
+            for y: in z[0..k], b: in own { b* = y* }
+            for i: in tree*.others[tree*.starts[f]*..][0..r], y: in z[k..w] { x[i*]* += y* }
+        }
+    };
+
+    up_on := proc(on: cpu.On(L), tree: *Tree, items: *[]T, at: *[]usize, x: *mut []T, beside: *mut []T) {
+        for f: in 0..tree*.fronts() by -1 {
+            (k:, r:) = (tree*.own(f), tree*.rest(f));
+            w := k + r;
+            rows := items[at[f]*..].ptr;
+            own := x[tree*.first[f]*..][0..k];
+            z := beside.ptr;
+            for y: in z[0..k], b: in own { y* = b* }
+            for i: in tree*.others[tree*.starts[f]*..][0..r], y: in z[k..w] { y* = x[i*]* }
+            q := k;
+            while q > 0 {
+                high := (q - 1) % 4 + 1;
+                after := q;
+                q -= high;
+                sums: [4]T = undefined;
+                if high == 4 {
+                    sums = small.dots(on, 4, rows + q * w + after, w, z + after, w - after);
+                } else if high == 3 {
+                    sums = small.dots(on, 3, rows + q * w + after, w, z + after, w - after);
+                } else if high == 2 {
+                    sums = small.dots(on, 2, rows + q * w + after, w, z + after, w - after);
+                } else {
+                    sums = small.dots(on, 1, rows + q * w + after, w, z + after, w - after);
+                }
+                for p: in q..after by -1 {
+                    left := z[p]* - sums[p - q];
+                    for i: in p + 1..after { left -= rows[p * w + i]* * z[i]* }
+                    z[p]* = left / rows[p * w + p]*;
+                }
+            }
+            for y: in z[0..k], b: in own { b* = y* }
+        }
+    };
+}
