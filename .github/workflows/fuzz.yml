@@ -20,8 +20,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Neperion/nox
-          # (as in ci.yml)
-          ref: claude/sci-needs
           path: nox
       - name: Build Nox
         run: cd nox && sh bootstrap/build.sh
