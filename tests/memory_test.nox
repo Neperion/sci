@@ -130,5 +130,46 @@ test_memory_runs_out := proc() -> Result(Error) {
         x mut&.drop(l);
         return .ok;
     });
+    // (a length of each kind: one with a large prime factor, a long one)
+    for n: usize in [90, 89, 1 << 16] {
+        x := try Vector(f64).full(a, [n], 0.5);
+        defer x mut&.drop(a);
+        try run_short(proc(l:) -> {
+            z := try x.fft(l);
+            defer z mut&.drop(l);
+            y := try z.ifft(l);
+            y mut&.drop(l);
+            return .ok;
+        });
+        try run_short(proc(l:) -> {
+            z := try x.rfft(l);
+            defer z mut&.drop(l);
+            y := try z.irfft(l, n);
+            y mut&.drop(l);
+            return .ok;
+        });
+        try run_short(proc(l:) -> {
+            f := try sci.Fourier(f64).new(l, n);
+            f mut&.drop(l);
+            return .ok;
+        });
+        try run_short(proc(l:) -> {
+            // by sums, by blocks, and by one transform
+            for m: in [3, n / 100 + 1, n] {
+                y := try x.convolve(l, x.slice([.{ .to = m, .step = -1 }]));
+                y mut&.drop(l);
+            }
+            return .ok;
+        });
+    }
+    try run_short(proc(l:) -> {
+        z := try m.rfft(l);
+        defer z mut&.drop(l);
+        y := try z.irfft(l, 90);
+        y mut&.drop(l);
+        w := try m.convolve(l, m);
+        w mut&.drop(l);
+        return .ok;
+    });
     return .ok;
 };

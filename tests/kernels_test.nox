@@ -4,7 +4,11 @@ std := import("std.nox");
 builtin := import("builtin");
 using std.prelude;
 kernels := import("../sci/kernels.nox");
+passes := import("../sci/passes.nox");
 runs := import("../sci/runs.nox");
+shuffles := import("../sci/shuffles.nox");
+sliding := import("../sci/sliding.nox");
+cpu := std.cpu;
 expect := std.testing.expect;
 
 against_a_loop := proc(T: type, tolerance: T) -> Result(std.Error) {
@@ -136,4 +140,122 @@ test_four_rows := proc() -> Result(std.Error) {
     try four_rows(f32, .add, 1e-5);
     try four_rows(f32, .dot, 1e-5);
     return four_rows(f32, .both, 1e-5);
+};
+
+// What is written for each level of processor gives the same bits on all of them.
+same_on_every_level := proc(T: type) -> Result(std.Error) {
+    r := std.random.Xoshiro256.new(13);
+    g := r mut&.random();
+    N := 16 * 9 * 5 * 7 * 2;
+    x: [2 * N]T = undefined;
+    for item: in x mut& { item* = g.float(T) - 0.5 }
+    turns: [4 * N]T = undefined;
+    for item: in turns mut& { item* = g.float(T) - 0.5 }
+    steps := passes.factors(N)?;
+    first := x;
+    summed: [N]T = [0.0].repeat(N);
+    paired := x;
+    turned := x;
+    for level: in cpu.all(), which: in 0.. {
+        from := x;
+        to: [2 * N]T = undefined;
+        (fr:, fi:, tr:, ti:) = (from mut&[..N], from mut&[N..], to mut&[..N], to mut&[N..]);
+        in_from := false;
+        switch level* {
+            .common => on: do { in_from = passes.run_on(on, steps&, N, 1, fr, fi, tr, ti, turns&) }
+            .avx2 => on: do { in_from = passes.run_on(on, steps&, N, 1, fr, fi, tr, ti, turns&) }
+            .avx512 => on: do { in_from = passes.run_on(on, steps&, N, 1, fr, fi, tr, ti, turns&) }
+        }
+        made := from if in_from else to;
+        out: [N]T = [0.25].repeat(N);
+        weights := turns&[..37];
+        switch level* {
+            .common => on: do { sliding.weigh_on(on, out mut&, x&[..].ptr, weights) }
+            .avx2 => on: do { sliding.weigh_on(on, out mut&, x&[..].ptr, weights) }
+            .avx512 => on: do { sliding.weigh_on(on, out mut&, x&[..].ptr, weights) }
+        }
+        pairs := x;
+        H := N / 2 - 3;
+        (ar:, ai:, br:, bi:) = (pairs mut&[..H], pairs mut&[H..2 * H], pairs mut&[2 * H..3 * H], pairs mut&[3 * H..4 * H]);
+        switch level* {
+            .common => on: do { passes.pair_up_on(on, .each, ar, ai, br, bi, turns&[..H], turns&[H..2 * H], 0.5) }
+            .avx2 => on: do { passes.pair_up_on(on, .each, ar, ai, br, bi, turns&[..H], turns&[H..2 * H], 0.5) }
+            .avx512 => on: do { passes.pair_up_on(on, .each, ar, ai, br, bi, turns&[..H], turns&[H..2 * H], 0.5) }
+        }
+        rows := x;
+        R := N / 16;
+        (re:, im:) = (rows mut&[..N], rows mut&[N..]);
+        (row_r:, row_i:, each_r:, each_i:) = (turns&[..R], turns&[R..2 * R], turns&[N..2 * N], turns&[2 * N..3 * N]);
+        switch level* {
+            .common => on: do { passes.turn_rows_on(on, re, im, 16, row_r, row_i, each_r, each_i) }
+            .avx2 => on: do { passes.turn_rows_on(on, re, im, 16, row_r, row_i, each_r, each_i) }
+            .avx512 => on: do { passes.turn_rows_on(on, re, im, 16, row_r, row_i, each_r, each_i) }
+        }
+        if which == 0 {
+            (first, summed, paired, turned) = (made, out, pairs, rows);
+            // (and one of them is right)
+            for i: usize in [0, 1, 700, N - 1] {
+                sum: T = 0.25;
+                for w: in weights, j: in 0.. { sum += w* * x[i + j] }
+                try expect(sum == out[i]);
+            }
+        }
+        try std.testing.expect_equal_slices(made&, first&);
+        try std.testing.expect_equal_slices(out&, summed&);
+        try std.testing.expect_equal_slices(pairs&, paired&);
+        try std.testing.expect_equal_slices(rows&, turned&);
+    }
+    return .ok;
+};
+
+test_same_on_every_level := proc() -> Result(std.Error) {
+    try same_on_every_level(f64);
+    return same_on_every_level(f32);
+};
+
+// Each shuffle does what the loop in its comment does, whatever is left over.
+shuffled := proc(T: type) -> Result(std.Error) {
+    x: [400]T = undefined;
+    for item: in x mut&, i: in 0.. { item* = T.from(i) }
+    for n: usize in [0, 1, 3, 4, 7, 8, 9, 16, 31, 50] {
+        a: [100]T = [-1.0].repeat(100);
+        b := a;
+        shuffles.pairs_apart(a mut&[..].ptr, b mut&[..].ptr, x&[..].ptr, n);
+        for i: in 0..100 {
+            try expect(a[i] == (T.from(2 * i) if i < n else -1.0));
+            try expect(b[i] == (T.from(2 * i + 1) if i < n else -1.0));
+        }
+        c: [300]T = [-1.0].repeat(300);
+        shuffles.pairs_together(c mut&[..].ptr, a&[..].ptr, b&[..].ptr, 2.0, n);
+        for i: in 0..300 { try expect(c[i] == (2.0 * T.from(i) if i < 2 * n else -1.0)) }
+        c = [-1.0].repeat(300);
+        shuffles.fours_together(c mut&[..].ptr, x&[..].ptr, n);
+        for i: in 0..300 { try expect(c[i] == (T.from(i % 4 * n + i / 4) if i < 4 * n else -1.0)) }
+        a = [-1.0].repeat(100);
+        shuffles.backwards(a mut&[..].ptr, x&[..].ptr, n);
+        for i: in 0..100 { try expect(a[i] == (T.from(n - 1 - i) if i < n else -1.0)) }
+        // four columns of n rows to four rows, and back
+        if n > 12 { continue }
+        c = [-1.0].repeat(300);
+        base := c mut&[..].ptr;
+        from := ([*mut]T).unconst(x&[..].ptr);
+        columns: shuffles.Fours(T) = .{ .one = from, .two = from + 4, .apart = 8, .next = 16 };
+        rows: shuffles.Fours(T) = .{ .one = base, .two = base + 100, .apart = 50, .next = 4 };
+        shuffles.turn_fours(rows, columns, 3.0, n);
+        for i: in 0..4 {
+            row := [0, 100, 50, 150][i];
+            for j: in 0..4 * n { try expect(c[row + j] == 3.0 * T.from(j * 4 + i)) }
+            if n < 12 { try expect(c[row + 4 * n] == -1.0) }
+        }
+        d: [500]T = [-1.0].repeat(500);
+        out := d mut&[..].ptr;
+        shuffles.turn_fours(.{ .one = out, .two = out + 4, .apart = 8, .next = 16 }, rows, 1.0, n);
+        for i: in 0..500 { try expect(d[i] == (3.0 * T.from(i) if i < 16 * n else -1.0)) }
+    }
+    return .ok;
+};
+
+test_shuffles := proc() -> Result(std.Error) {
+    try shuffled(f64);
+    return shuffled(f32);
 };

@@ -27,3 +27,7 @@ m = np.array([[(i * 7 + j * 13) % 11 for j in range(300)] for i in range(300)], 
 right = m[50:250, 50:250] @ m[50:250, 50:250]
 np.matmul(m[50:250, 50:250], m[50:250, 50:250], out=m[:200, :200])
 say("product over its own operand", lambda: "right" if np.array_equal(m[:200, :200], right) else "wrong")
+x = np.array([1.0, 2, 3, 4, 5])
+say("irfft of rfft of 5 numbers", lambda: np.fft.irfft(np.fft.rfft(x)))
+say("5 numbers by 8 weights, inside", lambda: np.convolve(x, np.ones(8), "valid"))
+say("the same, as many as before", lambda: f"{len(np.convolve(x, np.ones(8), 'same'))} numbers")

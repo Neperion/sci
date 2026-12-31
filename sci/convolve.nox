@@ -1,0 +1,305 @@
+// Convolution: each item of the result is a sum of those around it, weighed.
+//
+//   smooth := try signal.convolve(a, weights, .{ .part = .same });
+//   sharp := try image.correlate(a, weights, .{ .part = .inside });
+//
+// Item i is Σⱼ signal[i - j] · weights[j], and for `correlate` Σⱼ signal[i + j] ·
+// weights[j], along every axis. Short weights are summed up, long ones go by
+// Fourier transforms, whichever is faster.
+
+export { Convolution, Part }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+plans := import("plan.nox");
+sliding := import("sliding.nox");
+Complex := std.math.Complex;
+jobs := std.jobs;
+math := std.math;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+share := multiply.share;
+
+// Which items of a convolution are wanted. Beyond its ends the signal counts as 0.
+Part := union {
+    whole:,                      // all that aren't 0 everywhere: n + m - 1 along each axis
+    same:,                       // as many as the signal has, the weights' middle on each
+    inside:,                     // those that nothing beyond the ends is in: n - m + 1
+};
+
+// How a convolution is done.
+Convolution := struct {
+    part: Part = .whole,
+    // Long weights go by Fourier transforms, whose errors are as large for every item:
+    // about 1e-16 of the largest there could be. This sums up each for itself,
+    // which small items next to large ones may need, and takes n · m steps.
+    exact: bool = false,
+    // the threads to work on; none: the calling thread alone
+    pool: ?*mut jobs.Pool = null,
+};
+
+// How many blocks of a long signal a thread transforms at a time.
+BLOCKS := 16;
+// How many numbers these have at most, so that they stay in the second cache.
+CLOSE := 1 << 16;
+// The rows, or parts of a long one, that the direct sums are made of at a time.
+PIECE := 4096;
+
+Job := proc(T: type, N: compl usize) -> type {
+    return struct {
+        // both next to each other in memory; the weights last one first
+        signal: Array(T, N),
+        weights: Array(T, N),
+        out: Array(T, N),
+        // the item of the signal that the first weight is for in item 0 of the result
+        from: [N]isize,
+        // in how many pieces each row of the result is made
+        pieces: usize,
+    };
+};
+
+with T: type, N: usize {
+    // The signal convolved with `weights`: number i is Σⱼ self[i - j] · weights[j].
+    // `.shape_mismatch` when the weights are longer than the signal and only the items
+    // inside are wanted.
+    Array(T, N).convolve := proc(self: Self, a: Allocator, weights: Self, options: Convolution = .{ }) -> Result(Error, Self) {
+        return slide(a, self, weights, options, true);
+    };
+
+    // The signal with weights slid along it, not turned round as `convolve` does:
+    // number i is Σⱼ self[i + j] · weights[j]. Of the whole of it, the first item is the
+    // one with only the last weight on the signal.
+    Array(T, N).correlate := proc(self: Self, a: Allocator, weights: Self, options: Convolution = .{ }) -> Result(Error, Self) {
+        return slide(a, self, weights, options, false);
+    };
+
+    slide := proc(a: Allocator, signal: Array(T, N), weights: Array(T, N), options: Convolution, turn: bool) -> Result(Error, Array(T, N)) {
+        if signal.len() == 0 or weights.len() == 0 {
+            return .empty;
+        }
+        // (from here on the weights are turned round by what follows)
+        (x:, k:) = (signal, weights if turn else backwards(weights));
+        if options.part == .whole and k.len() > x.len() { (x, k) = (k, x) }
+        shape := x.shape;
+        from: [N]isize = [0].repeat(N);
+        for n: in shape mut&, first: in from mut&, m: in k.shape {
+            switch options.part {
+                .whole do {
+                    n* += m - 1;
+                    first* = 1 - isize.from(m);
+                }
+                .same do { first* = -isize.from(m / 2) }
+                .inside do {
+                    if m > n* {
+                        return .shape_mismatch;
+                    }
+                    n* -= m - 1;
+                }
+            }
+        }
+        out := try Array(T, N).full(a, shape, 0);
+        @undo defer out mut&.drop(a);
+        if T == f32 or T == f64 {
+            if !options.exact {
+                size := transform_shape(x.shape, k.shape, shape, from);
+                if size? => size: {
+                    try by_transforms(a, out, x, k, from, size, Options{ .pool = options.pool });
+                    break @undo;
+                    return out;
+                }
+            }
+        }
+
+        // (a view has nothing to free)
+        run := x.view();
+        if x.run() == null { run = try x.copy(a) }
+        defer run mut&.drop(a);
+        w := try backwards(k).copy(a);
+        defer w mut&.drop(a);
+        job: Job(T, N) = .{ .signal = run, .weights = w, .out = out, .from = from, .pieces = (shape[N - 1] + PIECE - 1) / PIECE };
+        rows := out.len() / shape[N - 1];
+        try share(rows * job.pieces, out.len() * w.len(), Options{ .pool = options.pool }, proc(first: usize, last: usize, w: Job(T, N)) {
+            for i: in first..last { one_piece(w&, i / w.pieces, i % w.pieces) }
+        }, job);
+        break @undo;
+        return out;
+    };
+
+    // The items in the opposite order along every axis, a view.
+    backwards := proc(m: Array(T, N)) -> Array(T, N) {
+        spans: [N]array.Span = [array.Span{ .step = -1 }].repeat(N);
+        return m.slice(spans);
+    };
+
+    one_piece := proc(w: *Job(T, N), row: usize, piece: usize) {
+        LAST := N - 1;
+        (n:, m:) = (w*.signal.shape[LAST], w*.weights.shape[LAST]);
+        start := piece * PIECE;
+        count := math.min(PIECE, w*.out.shape[LAST] - start);
+        out := (w*.out.data + (row * w*.out.shape[LAST] + start))[0..count];
+        from := w*.from[LAST] + isize.from(start);
+        // those with all weights on the signal, and those before and after with some
+        low := usize.from(math.clamp(-from, 0, isize.from(count)));
+        high := usize.from(math.clamp(isize.from(n) - isize.from(m) - from + 1, isize.from(low), isize.from(count)));
+        for of: in 0..w*.weights.len() / m {
+            // which row of the signal the row of weights is on
+            (left:, left_weights:) = (row, of);
+            (at: usize, apart: usize, on: bool) = (0, 1, true);
+            for axis: in 0..LAST by -1 {
+                i := isize.from(left % w*.out.shape[axis]) + w*.from[axis] + isize.from(left_weights % w*.weights.shape[axis]);
+                left /= w*.out.shape[axis];
+                left_weights /= w*.weights.shape[axis];
+                if i < 0 or i >= isize.from(w*.signal.shape[axis]) {
+                    on = false;
+                    break;
+                }
+                at += usize.from(i) * apart;
+                apart *= w*.signal.shape[axis];
+            }
+            if !on { continue }
+            x := w*.signal.data + at * n;
+            weights := (w*.weights.data + of * m)[0..m];
+            if high > low { sliding.weigh(out[low..high], x + (from + isize.from(low)), weights) }
+            for part: in [[0, low], [high, count]] {
+                for i: in part[0]..part[1] {
+                    first := from + isize.from(i);
+                    low_j := usize.from(math.max(-first, 0));
+                    high_j := usize.from(math.clamp(isize.from(n) - first, 0, isize.from(m)));
+                    sum := out[i]*;
+                    for j: in low_j..high_j { sum += weights[j]* * (x + (first + isize.from(j)))[0]* }
+                    out[i]* = sum;
+                }
+            }
+        }
+    };
+
+    // ------------------------------------------------------ by transforms
+
+    // The same by transforms of `size` numbers along each axis.
+    by_transforms := proc(a: Allocator, out: Array(T, N), x: Array(T, N), k: Array(T, N), from: [N]isize, size: [N]usize, options: Options) -> Result(Error) {
+        room := try Array(T, N).full(a, size, 0.0);
+        defer room mut&.drop(a);
+        try room.slice(first_items(k.shape)).assign(k);
+        other := try room.rfft(a, options);
+        defer other mut&.drop(a);
+        if N == 1 {
+            if size[0] - k.shape[0] + 1 < out.shape[0] {
+                return by_blocks(a, out.data[0..out.shape[0]], x, k.shape[0], from[0], size[0], other.data[0..other.shape[0]], options);
+            }
+        }
+        room.fill(0.0);
+        try room.slice(first_items(x.shape)).assign(x);
+        made := try room.rfft(a, options);
+        defer made mut&.drop(a);
+        multiply_run(made.data[0..made.len()], other.data[0..made.len()]);
+        try made.irfft_into(a, room, options);
+        spans: [N]array.Span = [array.Span{ }].repeat(N);
+        for span: in spans mut&, first: in from, m: in k.shape, n: in out.shape {
+            start := usize.from(first + isize.from(m) - 1);
+            span* = .{ .from = start, .to = start + n };
+        }
+        return out.assign(room.slice(spans));
+    };
+
+    // A long signal in blocks of `length` numbers, of which the first m - 1 are those
+    // before the block: they get the sums that come round from its end.
+    by_blocks := proc(a: Allocator, out: *mut []T, x: Array(T, N), m: usize, from: isize, length: usize, other: *[]Complex(T), options: Options) -> Result(Error) {
+        step := length - m + 1;
+        blocks := (out.len - 1) / step + 1;
+        rows := math.clamp(CLOSE / length, 1, BLOCKS);
+        if options.pool? => pool: { rows *= pool*&.thread_count() + 1 }
+        rows = math.min(rows, blocks);
+        room := try Array(T, 2).new(a, [rows, length]);
+        defer room mut&.drop(a);
+        made := try Array(Complex(T), 2).new(a, [rows, other.len]);
+        defer made mut&.drop(a);
+        done: usize = 0;
+        while done < blocks {
+            count := math.min(rows, blocks - done);
+            (some:, spectrum:) = (room.part(0, 0, count), made.part(0, 0, count));
+            for i: in 0..count {
+                // items `first` to `first` + length of the signal, 0 beyond its ends
+                first := from + isize.from((done + i) * step);
+                row := (some.data + i * length)[0..length];
+                low := usize.from(math.clamp(-first, 0, isize.from(length)));
+                high := usize.from(math.clamp(isize.from(x.shape[0]) - first, isize.from(low), isize.from(length)));
+                for to: in row[..low] { to* = 0.0 }
+                source := x.data + (first + isize.from(low)) * x.strides[0];
+                if x.strides[0] == 1 {
+                    row[low..high] = source[0..high - low];
+                } else {
+                    for to: in row[low..high], j: in 0.. { to* = (source + isize.from(j) * x.strides[0])[0]* }
+                }
+                for to: in row[high..] { to* = 0.0 }
+            }
+            try some.rfft_axis_into(a, spectrum, 1, options);
+            for i: in 0..count { multiply_run((spectrum.data + i * other.len)[0..other.len], other) }
+            try spectrum.irfft_axis_into(a, some, 1, options);
+            for i: in 0..count {
+                at := (done + i) * step;
+                n := math.min(step, out.len - at);
+                out[at..at + n] = (some.data + (i * length + m - 1))[0..n];
+            }
+            done += count;
+        }
+        return .ok;
+    };
+}
+
+with N: usize {
+    // How long the transforms along each axis are when they are the faster way: long
+    // enough that what comes round from the other end isn't in the part that is
+    // wanted, or for one axis perhaps shorter, for several blocks. Null when sums are
+    // faster.
+    transform_shape := proc(signal: [N]usize, weights: [N]usize, out: [N]usize, from: [N]isize) -> ?[N]usize {
+        size := out;
+        (many: usize, each: usize, all: usize) = (1, 1, 1);
+        for length: in size mut&, n: in signal, m: in weights, count: in out, first: in from {
+            start := usize.from(first + isize.from(m) - 1);
+            length* = plans.good_length(math.max(start + count, n + m - 1 - start));
+            many *= count;
+            each *= m;
+            all *= length*;
+        }
+        cost := 1.5 * time_for(all);
+        if N == 1 {
+            length := plans.good_length(2 * each);
+            while length < size[0] and length <= math.max(1 << 14, 4 * each) {
+                blocks := (many - 1) / (length - each + 1) + 1;
+                // (and half as much for the weights)
+                time := (f64.from(blocks) + 0.5) * time_for(length);
+                if time < cost {
+                    cost = time;
+                    all = length;
+                }
+                length = plans.good_length(length * 3 / 2);
+            }
+            size[0] = all;
+        }
+        return size if cost < f64.from(many) * f64.from(each) else null;
+    };
+
+    // The first items along each axis.
+    first_items := proc(shape: [N]usize) -> [N]array.Span {
+        out: [N]array.Span = [array.Span{ }].repeat(N);
+        for span: in out mut&, n: in shape { span*.to = n }
+        return out;
+    };
+}
+
+with T: type {
+    multiply_run := proc(z: *mut []Complex(T), other: *[]Complex(T)) {
+        for to: in z, k: in other { to* = to*.mul(k*) }
+    };
+}
+
+// About how long a transform of `n` real numbers and the way back take, in products of
+// a direct sum.
+time_for := proc(n: usize) -> f64 {
+    return 14.0 * f64.from(n) * math.log2(f64.from(n) + 1.0);
+};

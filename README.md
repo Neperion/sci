@@ -1,7 +1,8 @@
 # sci
 
 Scientific computing for [Nox](https://github.com/Neperion/nox), written in Nox:
-arrays, linear algebra, eigenvalues, and NumPy's files. No BLAS, no LAPACK, no C compiler.
+arrays, linear algebra, eigenvalues, Fourier transforms, and NumPy's files. No BLAS, no
+LAPACK, no FFTW, no C compiler.
 
 ```nox
 std := import("std.nox");
@@ -25,7 +26,8 @@ main := proc() -> Result(sci.Error) {
 ```
 
 - **As fast as the usual C libraries, or close**, on one thread: a product of
-  two 1000 by 1000 matrices takes 31 ms, with NumPy 29. The program asks the
+  two 1000 by 1000 matrices takes 31 ms, with NumPy 29; the Fourier transform of a
+  million numbers 14 ms, with NumPy 28. The program asks the
   processor for AVX2 and AVX-512 as it runs, so that it is fast on a new one and
   still runs on an old one. [Every timing](docs/design.md#speed), beside NumPy,
   Julia and Fortran, the slower ones too.
@@ -42,9 +44,11 @@ the same mistakes made in NumPy, Julia and Fortran.
 ## Getting started
 
 sci needs a Nox newer than its last release, built from the repository; for now
-from its branch `claude/sci-needs`, until
-[383](https://github.com/Neperion/nox/pull/383) and
-[384](https://github.com/Neperion/nox/pull/384) are merged. In a folder of your
+from its branch `claude/sci-needs`, until what sci needs is merged
+([383](https://github.com/Neperion/nox/pull/383),
+[384](https://github.com/Neperion/nox/pull/384),
+[398](https://github.com/Neperion/nox/pull/398) and
+[418](https://github.com/Neperion/nox/pull/418) with those before it). In a folder of your
 program:
 
 ```
@@ -69,6 +73,10 @@ with the program above as `program.nox`.
 | find singular values, the rank, the main directions of data | `m.svd(a)`, `m.singular_values(a)` | [directions](examples/directions.nox) |
 | solve what has no answer or many | `m.svd(a)`, then its `solve` | [directions](examples/directions.nox) |
 | invert, find a determinant | `m.inverse(a)`, `m.determinant(a)` | [solve](examples/solve.nox) |
+| find the frequencies of a signal, or of a picture | `x.rfft(a)` and back with `irfft(a, n)`, `z.fft(a)` and `ifft` for complex numbers, `fft_axis` along one axis, `rfft_frequencies` | [tones](examples/tones.nox) |
+| the same for sound as it comes in | `sci.Fourier(f32).new(a, 1024)`, then its `rfft` for each block, without new memory | [tones](examples/tones.nox) |
+| smooth, sharpen, look for a pattern | `x.convolve(a, weights)`, `x.correlate(a, weights)` | [tones](examples/tones.nox) |
+| compute with complex numbers | `std.math.Complex(f64)`, and of an array of them `z.real()`, `z.imaginary()`, without a copy | [tones](examples/tones.nox) |
 | share arrays with Python | `npy.load`, `npy.save` | [numpy_files](examples/numpy_files.nox) |
 
 Every operation that makes an array has a twin that writes to one that exists:
@@ -94,8 +102,9 @@ Build programs that compute with `-O fast`.
 
 ## What isn't there yet
 
-Fourier transforms and statistics come next, then the eigenvalues of matrices that
-aren't symmetric. There are no complex numbers, no sparse matrices and nothing on the graphics card.
+Statistics come next, then the eigenvalues of matrices that aren't symmetric. There are
+no systems of equations with complex numbers, no sparse matrices and nothing on the
+graphics card.
 [The whole list](docs/design.md#what-isnt-there), and what is slower than it
 should be.
 

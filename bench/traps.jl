@@ -2,7 +2,7 @@
 using LinearAlgebra, Printf
 
 function say(f, what)
-    r = try f() catch e; sprint(showerror, e) end
+    r = try f() catch e; first(split(sprint(showerror, e), '\n')) end
     println(rpad(what, 34), r isa AbstractArray ? join((@sprintf("%.4g", x) for x in r), " ") : r)
 end
 
@@ -25,3 +25,7 @@ m = [Float64((i * 7 + j * 13) % 11) for i in 0:299, j in 0:299]
 from = view(m, 51:250, 51:250)
 right = copy(from) * copy(from)
 say(() -> (mul!(view(m, 1:200, 1:200), from, copy(from)); view(m, 1:200, 1:200) == right ? "right" : "wrong"), "product over its own operand")
+# (with the package FFTW, as speed.jl)
+using FFTW
+x = [1.0, 2, 3, 4, 5]
+say(() -> irfft(rfft(x)), "irfft of rfft of 5 numbers")

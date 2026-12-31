@@ -1,0 +1,397 @@
+// Every signal along one axis of an array, transformed: which ones are worked on
+// together, by which thread, and how their numbers get to the passes and back.
+// (Used inside sci only.)
+
+export { Kind, Side, room_for, transform_lines, transform_one }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+passes := import("passes.nox");
+plans := import("plan.nox");
+shuffles := import("shuffles.nox");
+math := std.math;
+mem := std.mem;
+Allocator := std.mem.Allocator;
+Plan := plans.Plan;
+Fours := shuffles.Fours;
+Result := std.Result;
+Error := errors.Error;
+Options := multiply.Options;
+share := multiply.share;
+
+// How many signals are transformed side by side: each register then has numbers of
+// several, and what is read and written is read and written in long runs.
+LINES := 16;
+// Up to this length that is faster than one after the other, even for signals
+// whose own numbers lie side by side.
+SHORT := 4096;
+
+// Rows this many numbers apart aren't read ahead by the processor itself: it is told
+// so many rows in advance.
+FAR := 128;
+AHEAD := 8;
+
+// What is done with each signal.
+Kind := union {
+    forth:,                      // complex numbers to complex numbers
+    back:,
+    real:,                       // n real numbers to the frequencies 0 to n/2
+    real_back:,
+};
+
+// The numbers of an array, complex ones as pairs: strides count floats.
+Side := proc(T: type, N: compl usize) -> type {
+    return struct { data: [*mut]T, strides: [N]isize };
+};
+
+Job := proc(T: type, N: compl usize) -> type {
+    return struct {
+        kind: Kind,
+        out: Side(T, N),
+        from: Side(T, N),
+        // the axis of the signals, how long they are, and how many there are along the
+        // others
+        axis: usize,
+        n: usize,
+        shape: [N]usize,
+        // the axis along which signals are taken side by side, and how many
+        beside: usize,
+        lines: usize,
+        // how many such lots there are along `beside`, and in all
+        lots: usize,
+        count: usize,
+        workers: usize,
+        plan: *Plan(T),
+        // for real numbers: the factors of `plans.fill_pairs`
+        turns: *mut []T,
+        // what each result is multiplied with
+        scale: T,
+        room: *mut []T,
+    };
+};
+
+with T: type, N: usize {
+    // The signals of `n` numbers along `axis`; `shape` is that of the array. An array of
+    // real numbers has `n` of them along the axis, one of complex numbers `n`, or
+    // n/2 + 1 beside real ones.
+    transform_lines := proc(a: Allocator, kind: Kind, out: Side(T, N), from: Side(T, N), shape: [N]usize, axis: usize, n: usize, scale: T, options: Options) -> Result(Error) {
+        real := kind == .real or kind == .real_back;
+        // two real numbers next to each other are taken for a complex one
+        length := n / 2 if real and n % 2 == 0 else n;
+        plan := try Plan(T).new(a, length);
+        defer plan mut&.drop(a);
+        halved := length < n;
+        turns := try a.alloc(T, 2 * (length / 2 + 1) if halved else 1);
+        defer a.free(turns);
+        if halved { try plans.fill_pairs(a, turns, n, kind == .real_back) }
+
+        job: Job(T, N) = .{ .kind = kind, .out = out, .from = from, .axis = axis, .n = n, .shape = shape, .beside = axis, .lines = 1, .lots = 1, .count = 1, .workers = 1, .plan = plan&, .turns = turns, .scale = scale, .room = mem.empty(T) };
+        job.shape[axis] = 1;
+        // the axis along which the others lie closest
+        for other: in 0..N {
+            if other != axis and shape[other] > 1 {
+                if job.beside == axis or math.abs(out.strides[other]) < math.abs(out.strides[job.beside]) { job.beside = other }
+            }
+        }
+        if math.abs(out.strides[axis]) <= 2 and (n > SHORT or job.shape[job.beside] < 4) { job.beside = axis }
+        if job.beside != axis {
+            job.lines = math.min(LINES, shape[job.beside]);
+            job.lots = (shape[job.beside] + job.lines - 1) / job.lines;
+        }
+        signals := 1;
+        for other: in 0..N {
+            signals *= job.shape[other];
+            if other != axis and other != job.beside { job.count *= shape[other] }
+        }
+        job.count *= job.lots;
+        // (about as much work as a product of so many numbers)
+        work := 4 * signals * length * (64 - usize.from(math.clz(u64.from(n))));
+        if options.pool? => pool: and work >= multiply.SHARED / 4 { job.workers = math.min(pool*&.thread_count() + 1, job.count) }
+        each := room_for(plan&, job.lines);
+        job.room = try array.alloc_large(a, T, each * job.workers);
+        defer a.free(job.room);
+        return share(job.workers, work, options, proc(first: usize, last: usize, w: Job(T, N)) { do_lots(first, last, w) }, job);
+    };
+
+    do_lots := proc(first: usize, last: usize, w: Job(T, N)) {
+        size := w.room.len / w.workers;
+        for worker: in first..last {
+            room := w.room[worker * size..(worker + 1) * size];
+            for i: in w.count * worker / w.workers..w.count * (worker + 1) / w.workers { do_lot(w&, i, room) }
+        }
+    };
+
+    do_lot := proc(w: *Job(T, N), i: usize, room: *mut []T) {
+        // which signals
+        out: Lines(T) = .{ .data = w*.out.data, .step = w*.out.strides[w*.axis], .beside = w*.out.strides[w*.beside], .lines = w*.lines };
+        from: Lines(T) = .{ .data = w*.from.data, .step = w*.from.strides[w*.axis], .beside = w*.from.strides[w*.beside], .lines = w*.lines };
+        if w*.beside != w*.axis {
+            first := i % w*.lots * w*.lines;
+            out.lines = math.min(w*.lines, w*.shape[w*.beside] - first);
+            from.lines = out.lines;
+            out.data += isize.from(first) * out.beside;
+            from.data += isize.from(first) * from.beside;
+        }
+        rest := i / w*.lots;
+        for other: in 0..N by -1 {
+            if other != w*.axis and other != w*.beside {
+                at := isize.from(rest % w*.shape[other]);
+                rest /= w*.shape[other];
+                out.data += at * w*.out.strides[other];
+                from.data += at * w*.from.strides[other];
+            }
+        }
+        whole := w*.plan*.length * out.lines;
+        (x:, more:) = (room[..4 * whole], room[4 * whole..]);
+        switch w*.kind {
+            .forth do {
+                from.take(x[..whole], x[whole..], w*.n);
+                y := w*.plan.go(out.lines, x);
+                out.give(y[..whole], y[whole..], w*.n, w*.scale);
+            }
+            // (back is forth with the two parts exchanged)
+            .back do {
+                from.take(x[whole..], x[..whole], w*.n);
+                y := w*.plan.go(out.lines, x);
+                out.give(y[whole..], y[..whole], w*.n, w*.scale);
+            }
+            .real do { real_forth(w, out, from, x, more) }
+            .real_back do { real_back(w, out, from, x, more) }
+        }
+    };
+
+    // Of n = 2h real numbers, the even ones and the odd ones, as the two parts of h
+    // complex numbers, are transformed together, and told apart afterwards: the transform
+    // of the first is what doesn't change when the frequencies are read
+    // backwards and conjugated, that of the second what changes its sign.
+    real_forth := proc(w: *Job(T, N), out: Lines(T), from: Lines(T), x: *mut []T, more: *mut []T) {
+        (lines:, half:) = (out.lines, w*.n / 2);
+        whole := x.len / 4;
+        if w*.n % 2 != 0 {
+            from.take_real(x[..whole], w*.n);
+            for im: in x[whole..2 * whole] { im* = 0.0 }
+            y := w*.plan.go(lines, x);
+            out.give(y[..whole], y[whole..], half + 1, w*.scale);
+            return;
+        }
+        from.pairs().take(x[..whole], x[whole..], half);
+        z := w*.plan.go(lines, x);
+        (zr:, zi:) = (z[..half * lines], z[whole..][0..half * lines]);
+        (last_r:, last_i:) = (more[..lines], more[lines..2 * lines]);
+        for r: in zr[..lines], i: in zi[..lines], end_r: in last_r, end_i: in last_i {
+            (r*, i*, end_r*, end_i*) = (r* + i*, 0.0, r* - i*, 0.0);
+        }
+        pairs_up(zr, zi, lines, w*.turns, 0.5, more[2 * lines..]);
+        out.give(zr, zi, half, w*.scale);
+        out.after(half).give(last_r, last_i, 1, w*.scale);
+    };
+
+    real_back := proc(w: *Job(T, N), out: Lines(T), from: Lines(T), x: *mut []T, more: *mut []T) {
+        (lines:, half:) = (out.lines, w*.n / 2);
+        whole := x.len / 4;
+        // (back is forth with the two parts exchanged)
+        (zr:, zi:) = (x[whole..2 * whole], x[..whole]);
+        if w*.n % 2 != 0 {
+            from.take(zr, zi, half + 1);
+            for item: in zi[..lines] { item* = 0.0 }
+            for k: in half + 1..w*.n {
+                other := (w*.n - k) * lines;
+                for i: in 0..lines { (zr[k * lines + i]*, zi[k * lines + i]*) = (zr[other + i]*, -zi[other + i]*) }
+            }
+            y := w*.plan.go(lines, x);
+            out.give_real(y[whole..], w*.n, w*.scale);
+            return;
+        }
+        from.take(zr, zi, half);
+        (last_r:, last_i:) = (more[..lines], more[lines..2 * lines]);
+        from.after(half).take(last_r, last_i, 1);
+        // (the imaginary parts of the first and the last are 0 for real numbers, and
+        // not looked at)
+        for r: in zr[..lines], i: in zi[..lines], end: in last_r { (r*, i*) = (r* + end*, r* - end*) }
+        pairs_up(zr[..half * lines], zi[..half * lines], lines, w*.turns, 1.0, more[2 * lines..]);
+        y := w*.plan.go(lines, x);
+        out.pairs().give(y[whole..], y[..whole], half, w*.scale);
+    };
+}
+
+// How many numbers of a single signal are paired at a time.
+BLOCK := 256;
+
+with T: type {
+    // How many numbers the transform of so many signals at a time needs room for.
+    room_for := proc(plan: *Plan(T), lines: usize) -> usize {
+        return (4 * plan*.length + 2) * lines + 2 * BLOCK;
+    };
+
+    // One signal, whose numbers are `step` floats apart; what the plan and the turns are
+    // made for depends on the kind, as in `transform_lines`.
+    transform_one := proc(kind: Kind, out: [*mut]T, out_step: isize, from: [*mut]T, from_step: isize, n: usize, plan: *Plan(T), turns: *mut []T, scale: T, room: *mut []T) {
+        job: Job(T, 1) = .{ .kind = kind, .out = .{ .data = out, .strides = [out_step] }, .from = .{ .data = from, .strides = [from_step] }, .axis = 0, .n = n, .shape = [1], .beside = 0, .lines = 1, .lots = 1, .count = 1, .workers = 1, .plan = plan, .turns = turns, .scale = scale, .room = room };
+        do_lot(job&, 0, room);
+    };
+
+    // `passes.pair_up` for the rows 1, 2... and the last ones, of `lines` numbers each.
+    // `room` is for 2 · BLOCK numbers.
+    pairs_up := proc(re: *mut []T, im: *mut []T, lines: usize, turns: *[]T, scale: T, room: *mut []T) {
+        half := re.len / lines;
+        (p:, q:) = (turns[..turns.len / 2], turns[turns.len / 2..]);
+        // the one in the middle is its own partner
+        if half % 2 == 0 {
+            at := half / 2 * lines;
+            for r: in re[at..at + lines], i: in im[at..at + lines] { (r*, i*) = (2.0 * scale * r*, -2.0 * scale * i*) }
+        }
+        k: usize = 1;
+        end := (half + 1) / 2;
+        while k < end {
+            if lines > 1 {
+                (one:, two:) = (k * lines, (half - k) * lines);
+                passes.pair_up(.same, re[one..one + lines], im[one..one + lines], re[two..two + lines], im[two..two + lines], p[k..k + 1], q[k..k + 1], scale);
+                k += 1;
+            } else {
+                count := math.min(BLOCK, end - k);
+                two := half + 1 - k - count;
+                (r:, i:) = (room[..count], room[BLOCK..][0..count]);
+                shuffles.backwards(r.ptr, re.ptr + two, count);
+                shuffles.backwards(i.ptr, im.ptr + two, count);
+                passes.pair_up(.each, re[k..k + count], im[k..k + count], r, i, p[k..k + count], q[k..k + count], scale);
+                shuffles.backwards(re.ptr + two, r.ptr, count);
+                shuffles.backwards(im.ptr + two, i.ptr, count);
+                k += count;
+            }
+        }
+    };
+}
+
+// Signals next to each other in an array.
+Lines := proc(T: type) -> type {
+    return struct {
+        data: [*mut]T,
+        // from one number to the next, and from its real part to the other
+        step: isize,
+        second: isize = 1,
+        // from one signal to the next
+        beside: isize,
+        lines: usize,
+    };
+};
+
+with T: type {
+    // Real signals with every two numbers taken for a complex one.
+    Lines(T).pairs := proc(self: Self) -> Self {
+        out := self;
+        (out.step, out.second) = (2 * self.step, self.step);
+        return out;
+    };
+
+    // The signals from number `j` on.
+    Lines(T).after := proc(self: Self, j: usize) -> Self {
+        out := self;
+        out.data += isize.from(j) * self.step;
+        return out;
+    };
+
+    // Copies the first `n` numbers of each signal into two buffers, number j of
+    // signal k to [j * lines + k].
+    Lines(T).take := proc(self: Self, re: *mut []T, im: *mut []T, n: usize) {
+        lines := self.lines;
+        if lines == 1 and self.step == 2 and self.second == 1 {
+            shuffles.pairs_apart(re.ptr, im.ptr, self.data, n);
+            return;
+        }
+        if self.runs() {
+            // two numbers of four signals at a time: they are runs of four
+            for j: in 0..n / 2 {
+                at := self.data + isize.from(2 * j) * self.step;
+                to := 2 * j * lines;
+                rows: Fours(T) = .{ .one = re.ptr + to, .two = im.ptr + to, .apart = isize.from(lines), .next = 4 };
+                signals: Fours(T) = .{ .one = at, .two = at + self.beside, .apart = 2 * self.beside, .next = 4 * self.beside };
+                shuffles.turn_fours(rows, signals, 1.0, lines / 4);
+            }
+        }
+        for j: in 0..n {
+            from: usize = 0;
+            if self.runs() and j < n / 2 * 2 { from = lines / 4 * 4 }
+            row := self.data + isize.from(j) * self.step;
+            (x_row:, y_row:) = (re[j * lines..(j + 1) * lines], im[j * lines..(j + 1) * lines]);
+            if self.second == 1 and self.beside == 2 {
+                self.soon(row, lines);
+                shuffles.pairs_apart(x_row.ptr, y_row.ptr, row, lines);
+            } else if self.beside == 1 {
+                self.soon(row, lines);
+                x_row[..] = row[0..lines];
+                y_row[..] = (row + self.second)[0..lines];
+            } else {
+                for k: in from..lines {
+                    z := row + isize.from(k) * self.beside;
+                    (x_row[k]*, y_row[k]*) = (z[0]*, (z + self.second)[0]*);
+                }
+            }
+        }
+    };
+
+    // Copies them back, times `scale`.
+    Lines(T).give := proc(self: Self, re: *mut []T, im: *mut []T, n: usize, scale: T) {
+        lines := self.lines;
+        if lines == 1 and self.step == 2 and self.second == 1 {
+            shuffles.pairs_together(self.data, re.ptr, im.ptr, scale, n);
+            return;
+        }
+        if self.runs() {
+            for j: in 0..n / 2 {
+                at := self.data + isize.from(2 * j) * self.step;
+                from := 2 * j * lines;
+                signals: Fours(T) = .{ .one = at, .two = at + self.beside, .apart = 2 * self.beside, .next = 4 * self.beside };
+                rows: Fours(T) = .{ .one = re.ptr + from, .two = im.ptr + from, .apart = isize.from(lines), .next = 4 };
+                shuffles.turn_fours(signals, rows, scale, lines / 4);
+            }
+        }
+        for j: in 0..n {
+            from: usize = 0;
+            if self.runs() and j < n / 2 * 2 { from = lines / 4 * 4 }
+            row := self.data + isize.from(j) * self.step;
+            (x_row:, y_row:) = (re[j * lines..(j + 1) * lines], im[j * lines..(j + 1) * lines]);
+            if self.second == 1 and self.beside == 2 {
+                self.soon_written(row, lines);
+                shuffles.pairs_together(row, x_row.ptr, y_row.ptr, scale, lines);
+            } else if self.beside == 1 {
+                self.soon_written(row, lines);
+                for to: in row[0..lines], x: in x_row { to* = x* * scale }
+                for to: in (row + self.second)[0..lines], y: in y_row { to* = y* * scale }
+            } else {
+                for k: in from..lines {
+                    z := row + isize.from(k) * self.beside;
+                    (z[0]*, (z + self.second)[0]*) = (x_row[k]* * scale, y_row[k]* * scale);
+                }
+            }
+        }
+    };
+
+    // Whether two complex numbers of a signal are a run of four in memory.
+    Lines(T).runs := proc(self: Self) -> bool { return self.step == 2 and self.second == 1 and self.beside != 2 and self.lines >= 4 };
+
+    // Tells the memory of a run that is read, or written, a few rows further on.
+    Lines(T).soon := proc(self: Self, row: [*]T, lines: usize) {
+        if math.abs(self.step) >= FAR { shuffles.soon(usize.from(row + AHEAD * self.step), lines * usize.from(math.abs(self.beside)) * T.size) }
+    };
+
+    Lines(T).soon_written := proc(self: Self, row: [*]T, lines: usize) {
+        if math.abs(self.step) >= FAR { shuffles.soon_written(usize.from(row + AHEAD * self.step), lines * usize.from(math.abs(self.beside)) * T.size) }
+    };
+
+    // The same for real numbers.
+    Lines(T).take_real := proc(self: Self, re: *mut []T, n: usize) {
+        for j: in 0..n {
+            row := self.data + isize.from(j) * self.step;
+            for x: in re[j * self.lines..(j + 1) * self.lines], k: in 0.. { x* = (row + isize.from(k) * self.beside)[0]* }
+        }
+    };
+
+    Lines(T).give_real := proc(self: Self, re: *[]T, n: usize, scale: T) {
+        for j: in 0..n {
+            row := self.data + isize.from(j) * self.step;
+            for x: in re[j * self.lines..(j + 1) * self.lines], k: in 0.. { (row + isize.from(k) * self.beside)[0]* = x* * scale }
+        }
+    };
+}

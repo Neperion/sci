@@ -4,7 +4,7 @@ sci is for programs that compute with arrays of numbers: a system of equations
 solved, a curve fitted, a table summed. This page says which choices were made,
 which mistakes of other libraries they avoid, and which test or timing shows it.
 
-It was compared with NumPy 2.5 and SciPy (Python), Julia 1.13, Fortran
+It was compared with NumPy 2.5 and SciPy 1.18 (Python), Julia 1.13, Fortran
 (gfortran 13), and to a lesser degree MATLAB, Rust's ndarray and faer.
 
 ## The same mistakes in four languages
@@ -23,6 +23,8 @@ mistakes. This is what came out:
 | 0.1 added ten million times (f32), by row | 1000000.0 | 1000000.0 | 1088000 | 1087937 |
 | the same, by column | 1000000.0 | 1087900 | 1000000 | 1000000 |
 | 100 bytes of 100 added up | 10000 | 10000 | 10000 | 16 |
+| the transform of 5 numbers and back | asks how many | 4 numbers | asks how many | |
+| 5 numbers smoothed with 8 weights, "same" length | 5 numbers | 8 numbers | | |
 | a product written over a part of its own operand | error | right | **wrong** | not checked |
 | a part of an array copied onto itself, one further | error | right | right | not checked |
 
@@ -194,6 +196,62 @@ ten kinds of matrices: noise, all equal, numbers that double with each row until
 ends, values that come twice. The vectors are at right angles to within a few last
 digits times the number of rows in every one.
 
+### Fourier transforms without a planner
+
+FFTW, which Julia and most Fortran programs use, tries out many ways of doing a
+transform and keeps the best as a plan. The price is on the caller: while it tries, it
+[overwrites the numbers](https://fftw.org/doc/Complex-One_002dDimensional-DFTs.html), and
+[only one thread may plan at a time](https://fftw.org/doc/Thread-safety.html). A plan that
+is made without trying is not faster than what is here.
+
+Here there is one way for each size, taken by looking at the memory rather than at the
+count of operations:
+
+- **The real and the imaginary parts are apart** while it works, so that every
+  register holds one kind and nothing is shuffled inside a pass.
+- **Up to 16 signals are transformed side by side.** Reading a matrix by columns is then
+  as fast as by rows, where one column at a time waits for the memory at every
+  number.
+- **Signals beyond the caches are taken as a matrix** (Bailey 1990): columns, then rows, and
+  the memory is gone over three times instead of once for each pass. A million numbers
+  take half as long as with NumPy, SciPy and FFTW.
+- **Large arrays ask for large pages** on Linux, as NumPy's do. That alone halved the
+  time of a long transform.
+- Any length works. Those with a prime factor above 31 go by a longer transform
+  (Bluestein 1970).
+
+Every operation is the same whatever the width of the registers, so that the
+result has the same bits on every processor and with any number of threads
+(`test_same_on_every_level`).
+
+What it takes from others, and what not:
+
+- `fft` transforms every axis, as in Julia, and `fft_axis` one. NumPy's `fft` does the
+  last axis only, of a picture too, and `fftn` all of them.
+- `irfft` has to be told how many numbers there were. NumPy guesses an even count: five
+  numbers transformed and back are four others.
+- Real numbers have `rfft`, with half the work and half the result. `fft` of them
+  gives all frequencies, so that code from a book works as written.
+- The way back divides by n, as in all four languages.
+- `sci.Fourier` is a plan for one length, for sound as it comes in: after `new` it
+  asks for no memory.
+
+### A convolution picks its way
+
+NumPy's `convolve` always sums up n · m products. SciPy has several to choose
+from (`convolve`, `fftconvolve`, `oaconvolve`, `ndimage.convolve`). Here
+there is one: it sums up short weights, takes a long signal in blocks through Fourier
+transforms for longer ones, and counts beforehand which is faster.
+
+Transforms spread their rounding errors over all items: next to a sum of 1e10, one of
+600 comes out as 600.0000002. `.exact = true` sums up each item by itself.
+
+The parts have names (`.whole`, `.same`, `.inside`), and `.same` is as long as the
+signal. In NumPy it is as long as the longer of the two, and "valid" exchanges them
+when the weights are longer; that is an error here.
+
+`correlate` doesn't turn the weights round, as filters for pictures are written.
+
 ## Speed
 
 The machine is a cloud server (Xeon at 2.1 GHz with AVX-512, 4 processors), the
@@ -229,6 +287,25 @@ One thread:
 | singular values alone | 291 | 285 | 287 | |
 | singular values and vectors, 1000 by 100 | 5.2 | 5.7 | 5.4 | |
 
+Fourier transforms and convolution, one thread. (Julia uses FFTW 3.3.11 and DSP.jl.
+Fortran programs use FFTW too. Each call makes its own plan, in Julia and in sci.)
+
+| | sci | NumPy | SciPy | Julia |
+|---|---|---|---|---|
+| 1000 complex numbers | 0.0086 | 0.0115 | 0.0090 | 0.0168 |
+| 1000 real numbers | 0.0049 | 0.0084 | 0.0079 | 0.0283 |
+| 1024 complex numbers | 0.0062 | 0.0110 | 0.0092 | 0.0088 |
+| 1024 real numbers | 0.0052 | 0.0073 | 0.0074 | 0.0317 |
+| 1009 complex numbers (a prime) | 0.043 | 0.064 | 0.039 | 0.088 |
+| 1009 real numbers | 0.044 | 0.064 | 0.041 | 0.158 |
+| 1048576 complex numbers | 14.5 | 28.2 | 30.5 | 31.0 |
+| 1048576 real numbers | 6.9 | 14.9 | 13.4 | 8.3 |
+| 1000 by 1000, complex | 13.3 | 20.3 | 13.8 | 23.1 |
+| 1000 by 1000, real | 6.8 | 8.0 | 5.8 | 9.8 |
+| the way back from that | 7.1 | 7.1 | 7.4 | 10.4 |
+| 100000 numbers convolved with 31 | 0.20 | 1.43 | 1.18 | 0.65 |
+| 100000 numbers convolved with 1000 | 1.14 | 7.91 | 1.65 | 1.17 |
+
 Four threads:
 
 | | sci | NumPy | Julia |
@@ -245,6 +322,8 @@ Four threads:
 | singular values and vectors | 298 | 300 | 270 |
 | singular values alone | 222 | 191 | 185 |
 | singular values and vectors, 1000 by 100 | 5.1 | 12.7 | 11.3 |
+| Fourier transform, 1048576 complex numbers | 4.7 | | 10.2 |
+| Fourier transform, 1000 by 1000, complex | 3.8 | | 16.9 |
 
 sci's times to solve, for the inverse and for Cholesky include the condition,
 which the others don't compute.
@@ -265,8 +344,10 @@ What is slower than it should be:
 
 ## What isn't there
 
-- Fourier transforms and statistics: next
-- eigenvalues of matrices that aren't symmetric, and complex numbers
+- statistics: next, then eigenvalues of matrices that aren't symmetric
+- matrices of complex numbers beyond the Fourier transform: products, solving
+- cosine and sine transforms, windows, spectrograms, filters
+- convolution that mirrors or repeats the signal beyond its ends: it counts as 0
 - only some of the eigenvalues, or of the singular values
 - sparse and banded matrices, and systems solved step by step
 - graphics cards: a package of its own later, on top of `gpu`

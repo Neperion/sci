@@ -1,0 +1,137 @@
+// Numbers put side by side that weren't, and the other way round: what
+// arithmetic on whole registers needs before and after, where the numbers of
+// an array are pairs or groups. (Used inside sci only.)
+
+export { backwards, Fours, fours_together, pairs_apart, pairs_together, soon, soon_written, turn_fours }
+
+std := import("std.nox");
+builtin := import("builtin");
+
+// Whether to use registers of 32 bytes.
+wide := proc.inline(T: type) -> bool {
+    if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
+        return std.cpu.has(.avx);
+    } else {
+        return false;
+    }
+};
+
+with T: type {
+    // a[i], b[i] = from[2 · i], from[2 · i + 1], for `n` of them
+    pairs_apart := proc(a: [*mut]T, b: [*mut]T, from: [*]T, n: usize) {
+        done: usize = 0;
+        L := 32 / T.size;
+        if builtin.target.arch == .x86_64 {
+            if n >= L and wide(T) {
+                done = n / L * L;
+                APART := "vunpcklpd %ymm3, %ymm2, %ymm4\nvunpckhpd %ymm3, %ymm2, %ymm5" if T == f64 else "vshufps $0x88, %ymm3, %ymm2, %ymm4\nvshufps $0xdd, %ymm3, %ymm2, %ymm5";
+                _ = builtin.assemble(f"1:\nvmovups (%[from]), %ymm0\nvmovups 32(%[from]), %ymm1\nvperm2f128 $0x20, %ymm1, %ymm0, %ymm2\nvperm2f128 $0x31, %ymm1, %ymm0, %ymm3\n{APART}\nvmovups %ymm4, (%[a])\nvmovups %ymm5, (%[b])\naddq $64, %[from]\naddq $32, %[a]\naddq $32, %[b]\ndecq %[count]\njne 1b\nvzeroupper", .{ .a = a, .b = b, .from = from, .count = n / L }, struct { a: [*mut]T, b: [*mut]T, from: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true });
+            }
+        }
+        for i: in done..n { (a[i]*, b[i]*) = (from[2 * i]*, from[2 * i + 1]*) }
+    };
+
+    // out[2 · i], out[2 · i + 1] = a[i] · k, b[i] · k
+    pairs_together := proc(out: [*mut]T, a: [*]T, b: [*]T, k: T, n: usize) {
+        done: usize = 0;
+        L := 32 / T.size;
+        if builtin.target.arch == .x86_64 {
+            if n >= L and wide(T) {
+                done = n / L * L;
+                P := "pd" if T == f64 else "ps";
+                S := "sd" if T == f64 else "ss";
+                times := k;
+                _ = builtin.assemble(f"vbroadcast{S} (%[k]), %ymm6\n1:\nvmul{P} (%[a]), %ymm6, %ymm0\nvmul{P} (%[b]), %ymm6, %ymm1\nvunpckl{P} %ymm1, %ymm0, %ymm2\nvunpckh{P} %ymm1, %ymm0, %ymm3\nvperm2f128 $0x20, %ymm3, %ymm2, %ymm4\nvperm2f128 $0x31, %ymm3, %ymm2, %ymm5\nvmovups %ymm4, (%[out])\nvmovups %ymm5, 32(%[out])\naddq $64, %[out]\naddq $32, %[a]\naddq $32, %[b]\ndecq %[count]\njne 1b\nvzeroupper", .{ .out = out, .a = a, .b = b, .k = times&, .count = n / L }, struct { out: [*mut]T, a: [*]T, b: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true });
+            }
+        }
+        for i: in done..n { (out[2 * i]*, out[2 * i + 1]*) = (a[i]* * k, b[i]* * k) }
+    };
+
+    // out[4 · i + k] = from[k · n + i], for `n` groups of four
+    fours_together := proc(out: [*mut]T, from: [*]T, n: usize) {
+        done: usize = 0;
+        L := 32 / T.size;
+        if builtin.target.arch == .x86_64 {
+            if n >= L and wide(T) {
+                done = n / L * L;
+                TURN := "vunpcklpd %ymm1, %ymm0, %ymm4\nvunpckhpd %ymm1, %ymm0, %ymm5\nvunpcklpd %ymm3, %ymm2, %ymm6\nvunpckhpd %ymm3, %ymm2, %ymm7\nvperm2f128 $0x20, %ymm6, %ymm4, %ymm0\nvperm2f128 $0x20, %ymm7, %ymm5, %ymm1\nvperm2f128 $0x31, %ymm6, %ymm4, %ymm2\nvperm2f128 $0x31, %ymm7, %ymm5, %ymm3" if T == f64 else "vunpcklps %ymm1, %ymm0, %ymm4\nvunpckhps %ymm1, %ymm0, %ymm5\nvunpcklps %ymm3, %ymm2, %ymm6\nvunpckhps %ymm3, %ymm2, %ymm7\nvunpcklpd %ymm6, %ymm4, %ymm8\nvunpckhpd %ymm6, %ymm4, %ymm9\nvunpcklpd %ymm7, %ymm5, %ymm10\nvunpckhpd %ymm7, %ymm5, %ymm11\nvperm2f128 $0x20, %ymm9, %ymm8, %ymm0\nvperm2f128 $0x20, %ymm11, %ymm10, %ymm1\nvperm2f128 $0x31, %ymm9, %ymm8, %ymm2\nvperm2f128 $0x31, %ymm11, %ymm10, %ymm3";
+                _ = builtin.assemble(f"1:\nvmovups (%[a]), %ymm0\nvmovups (%[a],%[n]), %ymm1\nvmovups (%[c]), %ymm2\nvmovups (%[c],%[n]), %ymm3\n{TURN}\nvmovups %ymm0, (%[out])\nvmovups %ymm1, 32(%[out])\nvmovups %ymm2, 64(%[out])\nvmovups %ymm3, 96(%[out])\naddq $32, %[a]\naddq $32, %[c]\nsubq $-128, %[out]\ndecq %[count]\njne 1b\nvzeroupper", .{ .out = out, .a = from, .c = from + 2 * n, .n = n * T.size, .count = n / L }, struct { out: [*mut]T, a: [*]T, c: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true });
+            }
+        }
+        for i: in done..n {
+            to := out + 4 * i;
+            (to[0]*, to[1]*, to[2]*, to[3]*) = (from[i]*, from[n + i]*, from[2 * n + i]*, from[3 * n + i]*);
+        }
+    };
+}
+
+// Four runs of four numbers in memory: at `one`, `two`, and both of them `apart`
+// further. The next four runs are `next` further.
+Fours := proc(T: type) -> type {
+    return struct { one: [*mut]T, two: [*mut]T, apart: isize, next: isize };
+};
+
+with T: type {
+    // For `count` blocks one after the other: number j of run i of `out` is number i of
+    // run j of `from`, times `k`.
+    turn_fours := proc(out: Fours(T), from: Fours(T), k: T, count: usize) {
+        if builtin.target.arch == .x86_64 {
+            if count > 0 and wide(T) {
+                S := isize.from(T.size);
+                times := k;
+                Ends := struct { a: [*mut]T, b: [*mut]T, c: [*mut]T, d: [*mut]T, count: usize };
+                WAY := "vunpcklpd %ymm1, %ymm0, %ymm4\nvunpckhpd %ymm1, %ymm0, %ymm5\nvunpcklpd %ymm3, %ymm2, %ymm6\nvunpckhpd %ymm3, %ymm2, %ymm7\nvperm2f128 $0x20, %ymm6, %ymm4, %ymm0\nvperm2f128 $0x20, %ymm7, %ymm5, %ymm1\nvperm2f128 $0x31, %ymm6, %ymm4, %ymm2\nvperm2f128 $0x31, %ymm7, %ymm5, %ymm3" if T == f64 else "vunpcklps %xmm1, %xmm0, %xmm4\nvunpckhps %xmm1, %xmm0, %xmm5\nvunpcklps %xmm3, %xmm2, %xmm6\nvunpckhps %xmm3, %xmm2, %xmm7\nvunpcklpd %xmm6, %xmm4, %xmm0\nvunpckhpd %xmm6, %xmm4, %xmm1\nvunpcklpd %xmm7, %xmm5, %xmm2\nvunpckhpd %xmm7, %xmm5, %xmm3";
+                R := "%ymm" if T == f64 else "%xmm";
+                O := "vmulpd" if T == f64 else "vmulps";
+                B := "vbroadcastsd" if T == f64 else "vbroadcastss";
+                _ = builtin.assemble(f"{B} (%[k]), %ymm8\n1:\n{O} (%[a]), {R}8, {R}0\n{O} (%[b]), {R}8, {R}1\n{O} (%[a],%[from]), {R}8, {R}2\n{O} (%[b],%[from]), {R}8, {R}3\n{WAY}\nvmovups {R}0, (%[c])\nvmovups {R}1, (%[d])\nvmovups {R}2, (%[c],%[out])\nvmovups {R}3, (%[d],%[out])\naddq %[on], %[a]\naddq %[on], %[b]\naddq %[to], %[c]\naddq %[to], %[d]\ndecq %[count]\njne 1b\nvzeroupper", .{ .k = times&, .a = from.one, .b = from.two, .from = from.apart * S, .on = from.next * S, .c = out.one, .d = out.two, .out = out.apart * S, .to = out.next * S, .count = count }, Ends, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true });
+                return;
+            }
+        }
+        for block: in 0..count {
+            at := isize.from(block);
+            runs := [from.one + at * from.next, from.two + at * from.next, from.one + (at * from.next + from.apart), from.two + (at * from.next + from.apart)];
+            into := [out.one + at * out.next, out.two + at * out.next, out.one + (at * out.next + out.apart), out.two + (at * out.next + out.apart)];
+            for run: in into, i: in 0.. {
+                for j: in 0..4 { run[j]* = runs[j][i]* * k }
+            }
+        }
+    };
+
+    // out[i] = from[n - 1 - i]
+    backwards := proc(out: [*mut]T, from: [*]T, n: usize) {
+        done: usize = 0;
+        L := 32 / T.size;
+        if builtin.target.arch == .x86_64 {
+            if n >= L and wide(T) {
+                done = n / L * L;
+                WAY := "vshufpd $5, %ymm1, %ymm1, %ymm0" if T == f64 else "vshufps $0x1b, %ymm1, %ymm1, %ymm0";
+                _ = builtin.assemble(f"1:\nvmovups -32(%[from]), %ymm0\nvperm2f128 $1, %ymm0, %ymm0, %ymm1\n{WAY}\nvmovups %ymm0, (%[out])\nsubq $32, %[from]\naddq $32, %[out]\ndecq %[count]\njne 1b\nvzeroupper", .{ .out = out, .from = from + n, .count = n / L }, struct { out: [*mut]T, from: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true });
+            }
+        }
+        for i: in done..n { out[i]* = from[n - 1 - i]* }
+    };
+}
+
+// Says that the `size` bytes at `at` will be read in a while, so that the wait for
+// them is over by then. (Any address will do.)
+soon := proc(at: usize, size: usize) {
+    if builtin.target.arch == .x86_64 {
+        line: usize = 0;
+        while line < size {
+            _ = builtin.assemble("prefetcht0 (%[at])", .{ .at = at + line }, struct { }, .{ });
+            line += 64;
+        }
+    }
+};
+
+// The same for bytes that will be written.
+soon_written := proc(at: usize, size: usize) {
+    if builtin.target.arch == .x86_64 {
+        line: usize = 0;
+        while line < size {
+            _ = builtin.assemble("prefetchw (%[at])", .{ .at = at + line }, struct { }, .{ });
+            line += 64;
+        }
+    }
+};

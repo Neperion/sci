@@ -47,3 +47,16 @@ timed("eigenvalues, symmetric", lambda: np.linalg.eigvalsh(even))
 timed("SVD", lambda: np.linalg.svd(m))
 timed("singular values", lambda: np.linalg.svd(m, compute_uv=False))
 timed("SVD, 1000 by 100", lambda: np.linalg.svd(tall, full_matrices=False))
+for n in (1000, 1024, 1009, 1 << 20):
+    x = random.random(n)
+    z = x + 0j
+    timed(f"FFT, {n}", lambda: np.fft.fft(z))
+    timed(f"FFT, {n}, real numbers", lambda: np.fft.rfft(x))
+z = m + 0j
+half = np.fft.rfft2(m)
+timed("FFT, 1000 by 1000", lambda: np.fft.fft2(z))
+timed("FFT, 1000 by 1000, real", lambda: np.fft.rfft2(m))
+timed("and back", lambda: np.fft.irfft2(half))
+x = random.random(100000)
+for n in (31, 1000):
+    timed(f"convolve, 100000 by {n}", lambda: np.convolve(x, x[:n]))

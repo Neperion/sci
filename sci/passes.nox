@@ -1,0 +1,536 @@
+// The loops of a Fourier transform. (Used inside sci only.)
+//
+// A transform of n = r · s · t... numbers is done in passes, one for each factor
+// (Cooley and Tukey 1965), from one buffer to the other and back, so that the
+// result comes out in order without a step of its own for that (Stockham).
+//
+// The real and the imaginary parts are in runs of their own: each operation is
+// then the same for all items of a register. Every pass goes over as many
+// items at once as the processor's registers hold, and does the same
+// operations on each whatever their width, so that the result has the same bits
+// on every processor.
+
+export { Steps, Turn, factors, Way, pair_up, pair_up_on, run, run_on, turn_each, turn_each_on, turn_rows, turn_rows_on, turn, turn_from, fill_eighth, fill_turns, LARGEST }
+
+std := import("std.nox");
+builtin := import("builtin");
+shuffles := import("shuffles.nox");
+cpu := std.cpu;
+math := std.math;
+Vec := builtin.Vec;
+
+// A prime factor above this isn't done by a pass, whose time grows with it.
+LARGEST := 31;
+
+// The passes of a transform.
+Steps := struct {
+    // the factors of its length, in the order of the passes
+    factor: [64]u8 = [0].repeat(64),
+    count: usize = 0,
+};
+
+// The factors of `n`, or null when one is too large.
+factors := proc(n: usize) -> ?Steps {
+    out: Steps = .{ };
+    left := n;
+    // (4 is faster than twice 2; 8 isn't faster than 4 and 2, with registers for
+    // half of its numbers)
+    for r: usize in [4, 2] {
+        while left % r == 0 {
+            out.factor[out.count] = u8.from(r);
+            out.count += 1;
+            left /= r;
+        }
+    }
+    r: usize = 3;
+    while left > 1 {
+        if r > LARGEST {
+            return null;
+        }
+        while left % r == 0 {
+            out.factor[out.count] = u8.from(r);
+            out.count += 1;
+            left /= r;
+        }
+        r += 2;
+    }
+    return out;
+};
+
+// What each number is multiplied with after a step.
+Way := union {
+    nothing:,
+    same:,                       // the same factor for the whole run
+    each:,                       // one of its own for each
+};
+
+with T: type {
+    // Transforms `lines` signals of `n` numbers: number j of signal k is at
+    // [j * lines + k] of `xr` and `xi`. Those and `yr` and `yi` are used up; the
+    // result is in x when the answer is true, else in y. `w` has the
+    // factors, as `fill_factors` of `fourier.nox` makes them.
+    run := proc(steps: *Steps, n: usize, lines: usize, xr: *mut []T, xi: *mut []T, yr: *mut []T, yi: *mut []T, w: *[]T) -> bool {
+        switch cpu.best() {
+            .common => on: do { return run_on(on, steps, n, lines, xr, xi, yr, yi, w) }
+            .avx2 => on: do { return run_on(on, steps, n, lines, xr, xi, yr, yi, w) }
+            .avx512 => on: do { return run_on(on, steps, n, lines, xr, xi, yr, yi, w) }
+        }
+    };
+
+    // out[r · p + k] = from[k · m + p]
+    gather := proc(out: [*mut]T, from: [*]T, r: usize, m: usize) {
+        if r == 4 {
+            shuffles.fours_together(out, from, m);
+            return;
+        }
+        for p: in 0..m {
+            for k: in 0..r { out[r * p + k]* = from[k * m + p]* }
+        }
+    };
+}
+
+with T: type {
+    // For the long transforms: multiplies row k of `re` and `im`, for each of the
+    // rows of `lines` numbers, with one number of its own, `by_r` and `by_i`, and
+    // with row k of `each_r` and `each_i`.
+    turn_rows := proc(re: *mut []T, im: *mut []T, lines: usize, by_r: *[]T, by_i: *[]T, each_r: *[]T, each_i: *[]T) {
+        switch cpu.best() {
+            .common => on: do { turn_rows_on(on, re, im, lines, by_r, by_i, each_r, each_i) }
+            .avx2 => on: do { turn_rows_on(on, re, im, lines, by_r, by_i, each_r, each_i) }
+            .avx512 => on: do { turn_rows_on(on, re, im, lines, by_r, by_i, each_r, each_i) }
+        }
+    };
+}
+
+with T: type {
+    // Multiplies row k, of `lines` numbers, with number k of the others.
+    turn_each := proc(re: *mut []T, im: *mut []T, lines: usize, by_r: *[]T, by_i: *[]T) {
+        switch cpu.best() {
+            .common => on: do { turn_each_on(on, re, im, lines, by_r, by_i) }
+            .avx2 => on: do { turn_each_on(on, re, im, lines, by_r, by_i) }
+            .avx512 => on: do { turn_each_on(on, re, im, lines, by_r, by_i) }
+        }
+    };
+}
+
+with T: type, level: compl cpu.Level {
+    turn_each_on := proc(on: cpu.On(level), re: *mut []T, im: *mut []T, lines: usize, by_r: *[]T, by_i: *[]T) {
+        if lines == 1 {
+            turn_run(on, .each, re.ptr, im.ptr, by_r.ptr, by_i.ptr, by_r.len);
+            return;
+        }
+        for k: in 0..by_r.len { turn_run(on, .same, re.ptr + k * lines, im.ptr + k * lines, by_r.ptr + k, by_i.ptr + k, lines) }
+    };
+
+    turn_run := proc(_on: cpu.On(level), way: compl Way, re: [*mut]T, im: [*mut]T, by_r: [*]T, by_i: [*]T, n: usize) {
+        L := cpu.On(level).lanes(T);
+        V := Vec(L, T);
+        (c:, s:) = (V.splat(by_r[0]*), V.splat(by_i[0]*));
+        at: usize = 0;
+        while at + L <= n {
+            (x:, y:) = (V.from(re[at..at + L]), V.from(im[at..at + L]));
+            if way == .each { (c, s) = (V.from(by_r[at..at + L]), V.from(by_i[at..at + L])) }
+            (x * c - y * s).store(re[at..at + L]);
+            (x * s + y * c).store(im[at..at + L]);
+            at += L;
+        }
+        while at < n {
+            k: usize = at if way == .each else 0;
+            (x:, y:) = (re[at]*, im[at]*);
+            (re[at]*, im[at]*) = (x * by_r[k]* - y * by_i[k]*, x * by_i[k]* + y * by_r[k]*);
+            at += 1;
+        }
+    };
+}
+
+with T: type {
+    // For the transforms of real numbers, which go two by two as complex ones. Of the
+    // transform z of the even numbers plus i times the odd ones, `a` are some numbers
+    // and `b` those as far from the other end. With e = a + conj(b), d = a - conj(b)
+    // and the factor w = (p, q), a becomes (e + w·d) · `scale` and b
+    // conj(e - w·d) · `scale`: the transform of all of them, and with other
+    // factors the way back. `p` and `q` are one for all or one `each`.
+    pair_up := proc(way: compl Way, ar: *mut []T, ai: *mut []T, br: *mut []T, bi: *mut []T, p: *[]T, q: *[]T, scale: T) {
+        switch cpu.best() {
+            .common => on: do { pair_up_on(on, way, ar, ai, br, bi, p, q, scale) }
+            .avx2 => on: do { pair_up_on(on, way, ar, ai, br, bi, p, q, scale) }
+            .avx512 => on: do { pair_up_on(on, way, ar, ai, br, bi, p, q, scale) }
+        }
+    };
+}
+
+with T: type, level: compl cpu.Level {
+    pair_up_on := proc(on: cpu.On(level), way: compl Way, ar: *mut []T, ai: *mut []T, br: *mut []T, bi: *mut []T, p: *[]T, q: *[]T, scale: T) {
+        L := cpu.On(level).lanes(T);
+        if ar.len >= L { pair_up_wide(on, L, way, ar.ptr, ai.ptr, br.ptr, bi.ptr, p.ptr, q.ptr, scale, ar.len) } else { pair_up_wide(on, 1, way, ar.ptr, ai.ptr, br.ptr, bi.ptr, p.ptr, q.ptr, scale, ar.len) }
+    };
+
+    pair_up_wide := proc.noinline(on: cpu.On(level), L: compl usize, way: compl Way, ar: [*mut]T, ai: [*mut]T, br: [*mut]T, bi: [*mut]T, p: [*]T, q: [*]T, scale: T, n: usize) {
+        V := Vec(L, T);
+        (c:, s:) = (V.splat(p[0]*), V.splat(q[0]*));
+        at: usize = 0;
+        while at + L <= n {
+            (xr:, xi:, yr:, yi:) = (V.from(ar[at..at + L]), V.from(ai[at..at + L]), V.from(br[at..at + L]), V.from(bi[at..at + L]));
+            if way == .each { (c, s) = (V.from(p[at..at + L]), V.from(q[at..at + L])) }
+            (er:, ei:, dr:, di:) = (xr + yr, xi - yi, xr - yr, xi + yi);
+            (tr:, ti:) = (dr * c - di * s, dr * s + di * c);
+            ((er + tr) * scale).store(ar[at..at + L]);
+            ((ei + ti) * scale).store(ai[at..at + L]);
+            ((er - tr) * scale).store(br[at..at + L]);
+            ((ti - ei) * scale).store(bi[at..at + L]);
+            at += L;
+        }
+        // (in place, so that the last ones can't be done together with some before)
+        if L > 1 and at < n { pair_up_wide(on, 1, way, ar + at, ai + at, br + at, bi + at, p + (at if way == .each else 0), q + (at if way == .each else 0), scale, n - at) }
+    };
+
+    turn_rows_on := proc(_on: cpu.On(level), re: *mut []T, im: *mut []T, lines: usize, by_r: *[]T, by_i: *[]T, each_r: *[]T, each_i: *[]T) {
+        L := cpu.On(level).lanes(T);
+        V := Vec(L, T);
+        for k: in 0..by_r.len {
+            at := k * lines;
+            (cr:, ci:) = (V.splat(by_r[k]*), V.splat(by_i[k]*));
+            c: usize = 0;
+            while c + L <= lines {
+                (er:, ei:) = (V.from(each_r[at + c..at + c + L]), V.from(each_i[at + c..at + c + L]));
+                (wr:, wi:) = (cr * er - ci * ei, cr * ei + ci * er);
+                (xr:, xi:) = (V.from(re[at + c..at + c + L]), V.from(im[at + c..at + c + L]));
+                (xr * wr - xi * wi).store(re[at + c..at + c + L]);
+                (xr * wi + xi * wr).store(im[at + c..at + c + L]);
+                c += L;
+            }
+            for i: in at + c..at + lines {
+                (wr:, wi:) = (by_r[k]* * each_r[i]* - by_i[k]* * each_i[i]*, by_r[k]* * each_i[i]* + by_i[k]* * each_r[i]*);
+                (xr:, xi:) = (re[i]*, im[i]*);
+                (re[i]*, im[i]*) = (xr * wr - xi * wi, xr * wi + xi * wr);
+            }
+        }
+    };
+
+    run_on := proc(on: cpu.On(level), steps: *Steps, n: usize, lines: usize, xr0: *mut []T, xi0: *mut []T, yr0: *mut []T, yi0: *mut []T, w: *[]T) -> bool {
+        (xr:, xi:, yr:, yi:) = (xr0.ptr, xi0.ptr, yr0.ptr, yi0.ptr);
+        in_x := true;
+        s := lines;                              // how many come one after the other
+        left := n;
+        next := w.ptr;
+        for i: in 0..steps*.count {
+            r := usize.from(steps*.factor[i]);
+            m := left / r;
+            (wr:, wi:) = (next, next + (r - 1) * m);
+            next += 2 * (r - 1) * m;
+            if s == 1 and m > 1 {
+                // one signal, the first pass: over the m groups instead of within them,
+                // and what belongs together put side by side afterwards
+                step(on, .each, r, xr, xi, m, yr, yi, m, m, wr, wi, m);
+                gather(xr, yr, r, m);
+                gather(xi, yi, r, m);
+                in_x = !in_x;
+                (xr, yr) = (yr, xr);
+                (xi, yi) = (yi, xi);
+            } else {
+                step(on, .nothing, r, xr, xi, s * m, yr, yi, s, s, wr, wi, m);
+                for p: in 1..m {
+                    (from:, to:) = (s * p, r * s * p);
+                    step(on, .same, r, xr + from, xi + from, s * m, yr + to, yi + to, s, s, wr + p, wi + p, m);
+                }
+            }
+            (xr, yr) = (yr, xr);
+            (xi, yi) = (yi, xi);
+            in_x = !in_x;
+            s *= r;
+            left = m;
+        }
+        return in_x;
+    };
+
+    // One step of a pass on `n` signals side by side: the transform of `r` numbers
+    // that are `d` apart in x, whose results go `o` apart to y, times
+    // their factors, which are `e` apart.
+    step := proc(on: cpu.On(level), way: compl Way, r: usize, xr: [*]T, xi: [*]T, d: usize, yr: [*mut]T, yi: [*mut]T, o: usize, n: usize, wr: [*]T, wi: [*]T, e: usize) {
+        L := cpu.On(level).lanes(T);
+        HALF := L / 2 if L > 2 else 1;
+        if n >= L {
+            step_wide(on, L, way, r, xr, xi, d, yr, yi, o, n, wr, wi, e);
+        } else if n >= HALF {
+            step_wide(on, HALF, way, r, xr, xi, d, yr, yi, o, n, wr, wi, e);
+        } else if HALF > 1 {
+            step_wide(on, 1, way, r, xr, xi, d, yr, yi, o, n, wr, wi, e);
+        }
+    };
+
+    step_wide := proc(on: cpu.On(level), L: compl usize, way: compl Way, r: usize, xr: [*]T, xi: [*]T, d: usize, yr: [*mut]T, yi: [*mut]T, o: usize, n: usize, wr: [*]T, wi: [*]T, e: usize) {
+        switch r {
+            2 do { two(on, L, way, xr, xi, d, yr, yi, o, n, wr, wi) }
+            3 do { three(on, L, way, xr, xi, d, yr, yi, o, n, wr, wi, e) }
+            4 do { four(on, L, way, xr, xi, d, yr, yi, o, n, wr, wi, e) }
+            5 do { five(on, L, way, xr, xi, d, yr, yi, o, n, wr, wi, e) }
+            else { odd(on, L, way, r, xr, xi, d, yr, yi, o, n, wr, wi, e) }
+        }
+    };
+
+    two := proc.noinline(_on: cpu.On(level), L: compl usize, way: compl Way, xr: [*]T, xi: [*]T, d: usize, yr: [*mut]T, yi: [*mut]T, o: usize, n: usize, wr: [*]T, wi: [*]T) {
+        V := Vec(L, T);
+        (c1:, s1:) = (V.splat(wr[0]*), V.splat(wi[0]*));
+        q: usize = 0;
+        while q < n {
+            (r0:, r1:) = (V.from(xr[q..q + L]), V.from(xr[q + d..q + d + L]));
+            (j0:, j1:) = (V.from(xi[q..q + L]), V.from(xi[q + d..q + d + L]));
+            if way == .each { (c1, s1) = (V.from(wr[q..q + L]), V.from(wi[q..q + L])) }
+            (r0 + r1).store(yr[q..q + L]);
+            (j0 + j1).store(yi[q..q + L]);
+            times_re(way, r0 - r1, j0 - j1, c1, s1).store(yr[q + o..q + o + L]);
+            times_im(way, r0 - r1, j0 - j1, c1, s1).store(yi[q + o..q + o + L]);
+            q = after(L, q, n);
+        }
+    };
+
+    three := proc.noinline(_on: cpu.On(level), L: compl usize, way: compl Way, xr: [*]T, xi: [*]T, d: usize, yr: [*mut]T, yi: [*mut]T, o: usize, n: usize, wr: [*]T, wi: [*]T, e: usize) {
+        V := Vec(L, T);
+        S := V.splat(0.86602540378443864676);    // sin(2π / 3)
+        (c1:, s1:, c2:, s2:) = (V.splat(wr[0]*), V.splat(wi[0]*), V.splat(wr[e]*), V.splat(wi[e]*));
+        q: usize = 0;
+        while q < n {
+            (r0:, r1:, r2:) = (V.from(xr[q..q + L]), V.from(xr[q + d..q + d + L]), V.from(xr[q + 2 * d..q + 2 * d + L]));
+            (j0:, j1:, j2:) = (V.from(xi[q..q + L]), V.from(xi[q + d..q + d + L]), V.from(xi[q + 2 * d..q + 2 * d + L]));
+            if way == .each { (c1, s1, c2, s2) = (V.from(wr[q..q + L]), V.from(wi[q..q + L]), V.from(wr[q + e..q + e + L]), V.from(wi[q + e..q + e + L])) }
+            (ar:, ai:) = (r1 + r2, j1 + j2);
+            (br:, bi:) = (S * (r1 - r2), S * (j1 - j2));
+            (mr:, mi:) = (r0 - ar * 0.5, j0 - ai * 0.5);
+            (r0 + ar).store(yr[q..q + L]);
+            (j0 + ai).store(yi[q..q + L]);
+            times_re(way, mr + bi, mi - br, c1, s1).store(yr[q + o..q + o + L]);
+            times_im(way, mr + bi, mi - br, c1, s1).store(yi[q + o..q + o + L]);
+            times_re(way, mr - bi, mi + br, c2, s2).store(yr[q + 2 * o..q + 2 * o + L]);
+            times_im(way, mr - bi, mi + br, c2, s2).store(yi[q + 2 * o..q + 2 * o + L]);
+            q = after(L, q, n);
+        }
+    };
+
+    four := proc.noinline(_on: cpu.On(level), L: compl usize, way: compl Way, xr: [*]T, xi: [*]T, d: usize, yr: [*mut]T, yi: [*mut]T, o: usize, n: usize, wr: [*]T, wi: [*]T, e: usize) {
+        V := Vec(L, T);
+        (c1:, s1:, c2:, s2:, c3:, s3:) = (V.splat(wr[0]*), V.splat(wi[0]*), V.splat(wr[e]*), V.splat(wi[e]*), V.splat(wr[2 * e]*), V.splat(wi[2 * e]*));
+        q: usize = 0;
+        while q < n {
+            (r0:, r1:, r2:, r3:) = (V.from(xr[q..q + L]), V.from(xr[q + d..q + d + L]), V.from(xr[q + 2 * d..q + 2 * d + L]), V.from(xr[q + 3 * d..q + 3 * d + L]));
+            (j0:, j1:, j2:, j3:) = (V.from(xi[q..q + L]), V.from(xi[q + d..q + d + L]), V.from(xi[q + 2 * d..q + 2 * d + L]), V.from(xi[q + 3 * d..q + 3 * d + L]));
+            if way == .each {
+                (c1, c2, c3) = (V.from(wr[q..q + L]), V.from(wr[q + e..q + e + L]), V.from(wr[q + 2 * e..q + 2 * e + L]));
+                (s1, s2, s3) = (V.from(wi[q..q + L]), V.from(wi[q + e..q + e + L]), V.from(wi[q + 2 * e..q + 2 * e + L]));
+            }
+            (ar:, ai:, br:, bi:) = (r0 + r2, j0 + j2, r0 - r2, j0 - j2);
+            (cr:, ci:, dr:, di:) = (r1 + r3, j1 + j3, r1 - r3, j1 - j3);
+            (ar + cr).store(yr[q..q + L]);
+            (ai + ci).store(yi[q..q + L]);
+            times_re(way, br + di, bi - dr, c1, s1).store(yr[q + o..q + o + L]);
+            times_im(way, br + di, bi - dr, c1, s1).store(yi[q + o..q + o + L]);
+            times_re(way, ar - cr, ai - ci, c2, s2).store(yr[q + 2 * o..q + 2 * o + L]);
+            times_im(way, ar - cr, ai - ci, c2, s2).store(yi[q + 2 * o..q + 2 * o + L]);
+            times_re(way, br - di, bi + dr, c3, s3).store(yr[q + 3 * o..q + 3 * o + L]);
+            times_im(way, br - di, bi + dr, c3, s3).store(yi[q + 3 * o..q + 3 * o + L]);
+            q = after(L, q, n);
+        }
+    };
+
+    five := proc.noinline(_on: cpu.On(level), L: compl usize, way: compl Way, xr: [*]T, xi: [*]T, d: usize, yr: [*mut]T, yi: [*mut]T, o: usize, n: usize, wr: [*]T, wi: [*]T, e: usize) {
+        V := Vec(L, T);
+        // the cosines and sines of 2π / 5 and 4π / 5
+        (C1:, C2:) = (V.splat(0.30901699437494742410), V.splat(-0.80901699437494742410));
+        (S1:, S2:) = (V.splat(0.95105651629515357212), V.splat(0.58778525229247312917));
+        (c1:, s1:, c2:, s2:) = (V.splat(wr[0]*), V.splat(wi[0]*), V.splat(wr[e]*), V.splat(wi[e]*));
+        (c3:, s3:, c4:, s4:) = (V.splat(wr[2 * e]*), V.splat(wi[2 * e]*), V.splat(wr[3 * e]*), V.splat(wi[3 * e]*));
+        q: usize = 0;
+        while q < n {
+            (r0:, r1:, r2:, r3:, r4:) = (V.from(xr[q..q + L]), V.from(xr[q + d..q + d + L]), V.from(xr[q + 2 * d..q + 2 * d + L]), V.from(xr[q + 3 * d..q + 3 * d + L]), V.from(xr[q + 4 * d..q + 4 * d + L]));
+            (j0:, j1:, j2:, j3:, j4:) = (V.from(xi[q..q + L]), V.from(xi[q + d..q + d + L]), V.from(xi[q + 2 * d..q + 2 * d + L]), V.from(xi[q + 3 * d..q + 3 * d + L]), V.from(xi[q + 4 * d..q + 4 * d + L]));
+            if way == .each {
+                (c1, c2, c3, c4) = (V.from(wr[q..q + L]), V.from(wr[q + e..q + e + L]), V.from(wr[q + 2 * e..q + 2 * e + L]), V.from(wr[q + 3 * e..q + 3 * e + L]));
+                (s1, s2, s3, s4) = (V.from(wi[q..q + L]), V.from(wi[q + e..q + e + L]), V.from(wi[q + 2 * e..q + 2 * e + L]), V.from(wi[q + 3 * e..q + 3 * e + L]));
+            }
+            (ar:, ai:, br:, bi:) = (r1 + r4, j1 + j4, r1 - r4, j1 - j4);
+            (cr:, ci:, dr:, di:) = (r2 + r3, j2 + j3, r2 - r3, j2 - j3);
+            (r0 + ar + cr).store(yr[q..q + L]);
+            (j0 + ai + ci).store(yi[q..q + L]);
+            (pr:, pi:) = (r0 + C1 * ar + C2 * cr, j0 + C1 * ai + C2 * ci);
+            (tr:, ti:) = (S1 * br + S2 * dr, S1 * bi + S2 * di);
+            times_re(way, pr + ti, pi - tr, c1, s1).store(yr[q + o..q + o + L]);
+            times_im(way, pr + ti, pi - tr, c1, s1).store(yi[q + o..q + o + L]);
+            times_re(way, pr - ti, pi + tr, c4, s4).store(yr[q + 4 * o..q + 4 * o + L]);
+            times_im(way, pr - ti, pi + tr, c4, s4).store(yi[q + 4 * o..q + 4 * o + L]);
+            (ur:, ui:) = (r0 + C2 * ar + C1 * cr, j0 + C2 * ai + C1 * ci);
+            (vr:, vi:) = (S2 * br - S1 * dr, S2 * bi - S1 * di);
+            times_re(way, ur + vi, ui - vr, c2, s2).store(yr[q + 2 * o..q + 2 * o + L]);
+            times_im(way, ur + vi, ui - vr, c2, s2).store(yi[q + 2 * o..q + 2 * o + L]);
+            times_re(way, ur - vi, ui + vr, c3, s3).store(yr[q + 3 * o..q + 3 * o + L]);
+            times_im(way, ur - vi, ui + vr, c3, s3).store(yi[q + 3 * o..q + 3 * o + L]);
+            q = after(L, q, n);
+        }
+    };
+
+    // Any odd factor, by the sum itself; the numbers j and r - j share their
+    // cosine and, but for the sign, their sine.
+    odd := proc.noinline(_on: cpu.On(level), L: compl usize, way: compl Way, r: usize, xr: [*]T, xi: [*]T, d: usize, yr: [*mut]T, yi: [*mut]T, o: usize, n: usize, wr: [*]T, wi: [*]T, e: usize) {
+        V := Vec(L, T);
+        H := LARGEST / 2 + 1;
+        half := r / 2;
+        cosines: [LARGEST]V = undefined;
+        sines: [LARGEST]V = undefined;
+        for k: in 0..r {
+            t := turn(k, r);
+            cosines[k] = V.splat(T.from(t.cos));
+            sines[k] = V.splat(T.from(t.sin));
+        }
+        q: usize = 0;
+        while q < n {
+            ar: [H]V = undefined;
+            ai: [H]V = undefined;
+            br: [H]V = undefined;
+            bi: [H]V = undefined;
+            (r0:, j0:) = (V.from(xr[q..q + L]), V.from(xi[q..q + L]));
+            (sum_r:, sum_i:) = (r0, j0);
+            for j: in 1..half + 1 {
+                (one:, two:) = (q + j * d, q + (r - j) * d);
+                (r1:, r2:) = (V.from(xr[one..one + L]), V.from(xr[two..two + L]));
+                (j1:, j2:) = (V.from(xi[one..one + L]), V.from(xi[two..two + L]));
+                (ar[j], ai[j], br[j], bi[j]) = (r1 + r2, j1 + j2, r1 - r2, j1 - j2);
+                sum_r += r1 + r2;
+                sum_i += j1 + j2;
+            }
+            sum_r.store(yr[q..q + L]);
+            sum_i.store(yi[q..q + L]);
+            for k: in 1..half + 1 {
+                (pr:, pi:) = (r0, j0);
+                (tr:, ti:) = (V.splat(0.0), V.splat(0.0));
+                at: usize = 0;
+                for j: in 1..half + 1 {
+                    at += k;
+                    if at >= r { at -= r }
+                    (c:, s:) = (cosines[at], sines[at]);
+                    pr += c * ar[j];
+                    pi += c * ai[j];
+                    tr += s * br[j];
+                    ti += s * bi[j];
+                }
+                (one:, two:) = (k, r - k);
+                (c1:, s1:, c2:, s2:) = (V.splat(wr[(one - 1) * e]*), V.splat(wi[(one - 1) * e]*), V.splat(wr[(two - 1) * e]*), V.splat(wi[(two - 1) * e]*));
+                if way == .each {
+                    (f1:, f2:) = ((one - 1) * e + q, (two - 1) * e + q);
+                    (c1, s1, c2, s2) = (V.from(wr[f1..f1 + L]), V.from(wi[f1..f1 + L]), V.from(wr[f2..f2 + L]), V.from(wi[f2..f2 + L]));
+                }
+                (to1:, to2:) = (q + one * o, q + two * o);
+                times_re(way, pr + ti, pi - tr, c1, s1).store(yr[to1..to1 + L]);
+                times_im(way, pr + ti, pi - tr, c1, s1).store(yi[to1..to1 + L]);
+                times_re(way, pr - ti, pi + tr, c2, s2).store(yr[to2..to2 + L]);
+                times_im(way, pr - ti, pi + tr, c2, s2).store(yi[to2..to2 + L]);
+            }
+            q = after(L, q, n);
+        }
+    };
+}
+
+// Where the run after the one at `at` starts: the last one ends where the
+// items do, and may do some of them again.
+after := proc.inline(L: compl usize, at: usize, n: usize) -> usize {
+    return math.min(at + L, n - L) if at + L < n else n;
+};
+
+with V: type {
+    // The real part of (re + im·i) · (c + s·i), or `re`.
+    times_re := proc.inline(way: compl Way, re: V, im: V, c: V, s: V) -> V {
+        return re if way == .nothing else re * c - im * s;
+    };
+
+    // Its imaginary part, or `im`.
+    times_im := proc.inline(way: compl Way, re: V, im: V, c: V, s: V) -> V {
+        return im if way == .nothing else re * s + im * c;
+    };
+}
+
+// The cosine and the sine of an angle.
+Turn := struct { cos: f64, sin: f64 };
+
+// The cosine and the sine of 2π·k/n, to the last digit, for k below n: worked
+// out from an angle of at most an eighth of a turn, where they are exact.
+turn := proc(k: usize, n: usize) -> Turn {
+    return folded(8 * k, n, proc(at: usize) -> Turn {
+        angle := 2.0 * math.pi * (f64.from(at) / f64.from(8 * n));
+        return .{ .cos = math.cos(angle), .sin = math.sin(angle) };
+    });
+};
+
+// The same from the table of the first eighth of a turn; 4 has to divide `n`.
+turn_from := proc(eighth: *[]Turn, k: usize, n: usize) -> Turn {
+    return folded(8 * k, n, proc(at: usize) -> Turn { return eighth[at / 8]* });
+};
+
+// `at` counts eighths of 1/n of a turn; `first` has to know those of the first eighth
+// of a turn.
+folded := proc.inline(of: usize, n: usize, first: proc(at: usize) -> Turn) -> Turn {
+    at := of;
+    below := at > 4 * n;                         // the other half: the sine is below 0
+    if below { at = 8 * n - at }
+    left := at > 2 * n;                          // the second quarter: the cosine is
+    if left { at = 4 * n - at }
+    steep := at > n;
+    if steep { at = 2 * n - at }
+    t := first(at);
+    (c:, s:) = (t.cos, t.sin);
+    if steep { (c, s) = (s, c) }
+    return .{ .cos = -c if left else c, .sin = -s if below else s };
+};
+
+// The first ones, up to an eighth of a turn: number k is that of k/n. Several
+// at a time, and as exact.
+fill_eighth := proc(out: *mut []Turn, n: usize) {
+    V := Vec(8, f64);
+    at: usize = 0;
+    ones: V = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    while at < out.len {
+        x := 2.0 * math.pi * ((ones + f64.from(at)) / f64.from(n));
+        z := x * x;
+        w := z * z;
+        // (the polynomials that the sine and the cosine of `std.math` are made of)
+        s := x + z * x * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06) + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)));
+        r := z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05)) + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11));
+        h := z * 0.5;
+        one := 1.0 - h;
+        c := one + ((1.0 - one - h) + z * r);
+        for to: in out[at..math.min(at + 8, out.len)], i: in 0.. { to* = .{ .cos = c[i], .sin = s[i] } }
+        at += 8;
+    }
+};
+
+with T: type {
+    // The cosines of 2π·k/n and their sines below 0, for k = 0, `step`, twice that...,
+    // from those of the first eighth of a turn. 4 divides `n`.
+    fill_turns := proc(cosines: *mut []T, sines: *mut []T, step: usize, n: usize, eighth: *[]Turn) {
+        done: usize = 0;
+        k: usize = 0;
+        while done < cosines.len {
+            // which eighth of a turn k is in, and how many are in the same one
+            part := math.min(8 * k / n, 7);
+            count := math.min(((part + 1) * n / 8 - k) / step + 1, cosines.len - done);
+            // a quarter further on, or back from the next one
+            quarter := (part + 1) / 2 * (n / 4);
+            back := part % 2 == 1;
+            from := eighth.ptr + (quarter - k if back else k - quarter);
+            by_ := -isize.from(step) if back else isize.from(step);
+            // e^(ix) for x a quarter further is i times that
+            (cos_c: T, cos_s: T, sin_c: T, sin_s: T) = (0.0, 0.0, 0.0, 0.0);
+            mirror: T = -1.0 if back else 1.0;
+            switch (part + 1) / 2 % 4 {
+                0 do { (cos_c, sin_s) = (1.0, -mirror) }
+                1 do { (cos_s, sin_c) = (-mirror, -1.0) }
+                2 do { (cos_c, sin_s) = (-1.0, mirror) }
+                else { (cos_s, sin_c) = (mirror, 1.0) }
+            }
+            for c: in cosines[done..done + count], s: in sines[done..done + count] {
+                (x:, y:) = (from[0]*.cos, from[0]*.sin);
+                c* = T.from(x) * cos_c + T.from(y) * cos_s;
+                s* = T.from(x) * sin_c + T.from(y) * sin_s;
+                from += by_;
+            }
+            done += count;
+            k += count * step;
+        }
+    };
+}

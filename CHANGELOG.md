@@ -8,7 +8,14 @@
   with the condition of each, for f64 and f32.
 - Eigenvalues and eigenvectors of symmetric matrices, singular values and their
   vectors, and with them the rank and the best answer to any system.
+- Fourier transforms of complex and of real numbers, of any length and along any axis,
+  their frequencies, and `sci.Fourier` for one block after the other.
+- Convolution and correlation in any number of dimensions.
+- The real and the imaginary parts of an array of complex numbers
+  (`std.math.Complex`), without a copy, and such arrays as text.
 - NumPy's `.npy` files, read and written.
 - `cholesky` says `.not_symmetric` when the two halves of the matrix differ.
 - QR of f32 matrices whose columns are almost the same: columns that rounding
   leaves next to nothing of came out at no right angle to the others.
+- A result and an operand of items of two sizes that lie next to each other in memory no
+  longer count as overlapping, and a real overlap is always seen.

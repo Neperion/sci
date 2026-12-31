@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -49,6 +50,7 @@ jobs:
         working-directory: sci
         run: |
           for e in examples/*.nox; do nox run -O safe $e; done
+          for b in bench/*.nox; do nox check $b; done
           sh tests/readme.sh
       - name: Built without a C compiler, for three systems
         if: matrix.os == 'ubuntu-latest'

@@ -1,0 +1,39 @@
+// Arrays of complex numbers (`std.math.Complex`): their real and imaginary parts, and complex
+// numbers made of real ones.
+//
+//   signal.real().sum();                // a view of the real parts: no copy
+//   (try x.to_complex(a)).at([3]).im;   // 0.0
+
+export { }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Complex := std.math.Complex;
+Result := std.Result;
+Error := errors.Error;
+
+with T: type, N: usize {
+    // The real parts of an array, a view: writing to it changes the array.
+    Array(Complex(T), N).real := proc(self: Self) -> Array(T, N) {
+        return half(self, 0);
+    };
+
+    // The imaginary parts, a view.
+    Array(Complex(T), N).imaginary := proc(self: Self) -> Array(T, N) {
+        return half(self, 1);
+    };
+
+    half := proc(m: Array(Complex(T), N), which: isize) -> Array(T, N) {
+        out: Array(T, N) = .{ .data = ([*mut]T).from(m.data) + which, .shape = m.shape, .strides = m.strides };
+        for step: in out.strides mut& { step* *= 2 }
+        return out;
+    };
+
+    // The same numbers as complex ones, whose imaginary parts are 0.
+    Array(T, N).to_complex := proc(self: Self, a: Allocator) -> Result(Error, Array(Complex(T), N)) {
+        return self.map_to(a, Complex(T), proc(x:) -> { return Complex(T){ .re = x } });
+    };
+}

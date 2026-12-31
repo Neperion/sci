@@ -1,7 +1,9 @@
 # The same as speed.nox with Julia: julia -t 1 bench/speed.jl [threads of BLAS]
-using LinearAlgebra, Random, Printf
+# (with the packages FFTW and DSP: ] add FFTW DSP)
+using LinearAlgebra, Random, Printf, FFTW, DSP
 
 BLAS.set_num_threads(isempty(ARGS) ? 1 : parse(Int, ARGS[1]))
+FFTW.set_num_threads(BLAS.get_num_threads())
 
 function timed(f, name)
     f()
@@ -52,6 +54,21 @@ function main()
     timed(() -> svd(m), "SVD")
     timed(() -> svdvals(m), "singular values")
     timed(() -> svd(tall), "SVD, 1000 by 100")
+    for n in (1000, 1024, 1009, 1 << 20)
+        x = rand(n)
+        z = complex(x)
+        timed(() -> fft(z), "FFT, $n")
+        timed(() -> rfft(x), "FFT, $n, real numbers")
+    end
+    z = complex(m)
+    half = rfft(m)
+    timed(() -> fft(z), "FFT, 1000 by 1000")
+    timed(() -> rfft(m), "FFT, 1000 by 1000, real")
+    timed(() -> irfft(half, 1000), "and back")
+    x = rand(100000)
+    for n in (31, 1000)
+        timed(() -> conv(x, x[1:n]), "convolve, 100000 by $n")
+    end
 end
 
 main()

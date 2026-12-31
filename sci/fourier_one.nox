@@ -1,0 +1,108 @@
+// Fourier transforms of one signal after the other, all of one length, without asking
+// for memory: for sound as it plays, or a picture for every frame.
+//
+//   f := try sci.Fourier(f32).new(a, 1024);
+//   defer f mut&.drop(a);
+//   try f mut&.rfft(sound, spectrum);   // 1024 numbers to 513, as often as you like
+//
+// (Signals that are there already are done together: `rows.rfft_axis(a, 1)` is
+// faster than one row after the other.)
+
+export { Fourier }
+
+std := import("std.nox");
+lines := import("fourier_lines.nox");
+errors := import("errors.nox");
+plans := import("plan.nox");
+Complex := std.math.Complex;
+Plan := plans.Plan;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+Kind := lines.Kind;
+
+// The transforms of signals of one length, and room to do one at a time.
+Fourier := proc(T: type) -> type {
+    return struct {
+        // how many numbers a signal has
+        n: usize,
+        plan: Plan(T),
+        // for real numbers: the plan for half as many, where that is possible, and the
+        // factors of `plans.fill_pairs` for each way
+        half: Plan(T),
+        forth: *mut []T,
+        back: *mut []T,
+        room: *mut []T,
+    };
+};
+
+with T: type {
+    // For signals of `n` numbers; `.empty` for none.
+    Fourier(T).new := proc(a: Allocator, n: usize) -> Result(Error, Self) {
+        if n == 0 {
+            return .empty;
+        }
+        plan := try Plan(T).new(a, n);
+        @undo_plan defer plan mut&.drop(a);
+        half := try Plan(T).new(a, n / 2 if n % 2 == 0 else 1);
+        @undo_half defer half mut&.drop(a);
+        count := 2 * (n / 4 + 1);
+        size := lines.room_for(plan&, 1);
+        memory := try a.alloc(T, 2 * count + size);
+        out: Self = .{ .n = n, .plan = plan, .half = half, .forth = memory[..count], .back = memory[count..2 * count], .room = memory };
+        @undo defer a.free(memory);
+        if n % 2 == 0 {
+            try plans.fill_pairs(a, out.forth, n, false);
+            try plans.fill_pairs(a, out.back, n, true);
+        }
+        break @undo;
+        break @undo_half;
+        break @undo_plan;
+        return out;
+    };
+
+    // Frees what `new` made.
+    Fourier(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.plan mut&.drop(a);
+        this*.half mut&.drop(a);
+        a.free(this*.room);
+        this* = undefined;
+    };
+
+    // The transform of `n` complex numbers, to as many: all their frequencies.
+    // `out` may be `from`. `.shape_mismatch` when either is of another length.
+    Fourier(T).fft := proc(this: *mut Self, from: *[]Complex(T), out: *mut []Complex(T)) -> Result(Error) {
+        n := this*.n;
+        return this.go(.forth, floats(out), 2, out.len == n, floats(from), 2, from.len == n, 1.0);
+    };
+
+    // The way back.
+    Fourier(T).ifft := proc(this: *mut Self, from: *[]Complex(T), out: *mut []Complex(T)) -> Result(Error) {
+        n := this*.n;
+        return this.go(.back, floats(out), 2, out.len == n, floats(from), 2, from.len == n, 1.0 / T.from(n));
+    };
+
+    // The transform of `n` real numbers, to n/2 + 1: the frequencies 0 to n/2.
+    Fourier(T).rfft := proc(this: *mut Self, from: *[]T, out: *mut []Complex(T)) -> Result(Error) {
+        n := this*.n;
+        return this.go(.real, floats(out), 2, out.len == n / 2 + 1, ([*mut]T).unconst(from.ptr), 1, from.len == n, 1.0);
+    };
+
+    // The way back, n/2 + 1 numbers to `n` real ones.
+    Fourier(T).irfft := proc(this: *mut Self, from: *[]Complex(T), out: *mut []T) -> Result(Error) {
+        n := this*.n;
+        return this.go(.real_back, out.ptr, 1, out.len == n, floats(from), 2, from.len == n / 2 + 1, 1.0 / T.from(n));
+    };
+
+    Fourier(T).go := proc(this: *mut Self, kind: Kind, out: [*mut]T, out_step: isize, fits: bool, from: [*mut]T, from_step: isize, fits_too: bool, scale: T) -> Result(Error) {
+        if !fits or !fits_too {
+            return .shape_mismatch;
+        }
+        halved := this*.n % 2 == 0 and (kind == .real or kind == .real_back);
+        lines.transform_one(kind, out, out_step, from, from_step, this*.n, (this*.half& if halved else this*.plan&), (this*.back if kind == .real_back else this*.forth), scale, this*.room[2 * this*.forth.len..]);
+        return .ok;
+    };
+
+    // (what is only read isn't written: the transforms take one type for both)
+    floats := proc(z: *[]Complex(T)) -> [*mut]T { return ([*mut]T).unconst(([*]T).from(z.ptr)) };
+}

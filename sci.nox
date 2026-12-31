@@ -6,10 +6,13 @@
 export {
     Array,
     Cholesky,
+    Convolution,
     Error,
+    Fourier,
     Lu,
     Matrix,
     Options,
+    Part,
     Qr,
     Span,
     Svd,
@@ -28,11 +31,18 @@ Cholesky := import("sci/cholesky.nox").Cholesky;
 Qr := import("sci/qr.nox").Qr;
 Svd := import("sci/singular.nox").Svd;
 SymmetricEigen := import("sci/eigen.nox").SymmetricEigen;
+Convolution := import("sci/convolve.nox").Convolution;
+Part := import("sci/convolve.nox").Part;
 Options := import("sci/multiply.nox").Options;
 Error := import("sci/errors.nox").Error;
 npy := import("sci/npy.nox");
+Fourier := import("sci/fourier_one.nox").Fourier;
 
 // what these files declare is methods of `Array`
+import("sci/complex.nox");
+import("sci/convolve.nox");
+import("sci/fourier.nox");
+import("sci/frequencies.nox");
 import("sci/items.nox");
 import("sci/sums.nox");
 import("sci/text.nox");

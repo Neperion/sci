@@ -1,0 +1,542 @@
+// Fourier transforms and convolution: held against the sums that define them, for
+// every length up to some, for long ones and in every layout, and a few answers
+// of NumPy's.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+testing := std.testing;
+expect := testing.expect;
+Allocator := std.mem.Allocator;
+Random := std.random.Random;
+Array := sci.Array;
+Complex := std.math.Complex;
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+Part := sci.Part;
+Error := union { std: std.Error, sci: sci.Error };
+
+epsilon := proc(T: type) -> T { return 0x1p-52 if T == f64 else 0x1p-23 };
+
+noise := proc(T: type, N: compl usize, a: Allocator, g: Random, shape: [N]usize) -> Result(sci.Error, Array(T, N)) {
+    return Array(T, N).build(a, shape, proc(_at:) -> { return g.float(T) * 2.0 - 1.0 });
+};
+
+complex_noise := proc(T: type, N: compl usize, a: Allocator, g: Random, shape: [N]usize) -> Result(sci.Error, Array(Complex(T), N)) {
+    return Array(Complex(T), N).build(a, shape, proc(_at:) -> { return .{ .re = g.float(T) * 2.0 - 1.0, .im = g.float(T) * 2.0 - 1.0 } });
+};
+
+with T: type, N: usize {
+    // How far apart two arrays of complex numbers are, at most; of other shapes, very.
+    apart := proc(x: Array(Complex(T), N), y: Array(Complex(T), N)) -> T {
+        if x.shape != y.shape {
+            return T.inf;
+        }
+        largest: T = 0.0;
+        index: [N]usize = [0].repeat(N);
+        for i: in 0..x.len() {
+            left := i;
+            for axis: in 0..N by -1 {
+                index[axis] = left % x.shape[axis];
+                left /= x.shape[axis];
+            }
+            d := x.at(index).sub(y.at(index)).abs();
+            largest = d if d > largest or d != d else largest;
+        }
+        return largest;
+    };
+
+    // The same for real ones.
+    distance := proc(x: Array(T, N), y: Array(T, N)) -> T {
+        if x.shape != y.shape {
+            return T.inf;
+        }
+        largest: T = 0.0;
+        index: [N]usize = [0].repeat(N);
+        for i: in 0..x.len() {
+            left := i;
+            for axis: in 0..N by -1 {
+                index[axis] = left % x.shape[axis];
+                left /= x.shape[axis];
+            }
+            d := math.abs(x.at(index) - y.at(index));
+            largest = d if d > largest or d != d else largest;
+        }
+        return largest;
+    };
+}
+
+with T: type {
+    // The transform by its definition, or the way back times n.
+    by_sums := proc(a: Allocator, x: Array(Complex(T), 1), sign: f64) -> Result(sci.Error, Array(Complex(T), 1)) {
+        n := x.len();
+        return Vector(Complex(T)).build(a, [n], proc(at:) -> {
+            sum: Complex(f64) = .{ };
+            for j: in 0..n {
+                z := x.at([j]);
+                turn := Complex(f64).polar(1.0, sign * 2.0 * math.pi * f64.from(at[0] * j % n) / f64.from(n));
+                sum = sum.add(turn.mul(.{ .re = z.re, .im = z.im }));
+            }
+            return .{ .re = T.from(sum.re), .im = T.from(sum.im) };
+        });
+    };
+}
+
+lengths := proc(T: type) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(1);
+    g := r mut&.random();
+    lot: [90]usize = undefined;
+    for n: in lot mut&, i: in 0.. { n* = i + 1 }
+    for n: in lot { try one_length(T, a, g, n) }
+    // factors of every kind, primes too large for a pass, and many 2s
+    for n: usize in [97, 121, 128, 243, 256, 296, 343, 480, 899, 961, 1000, 1009, 1024] { try one_length(T, a, g, n) }
+    return .ok;
+};
+
+one_length := proc(T: type, a: Allocator, g: Random, n: usize) -> Result(Error) {
+    close := 8.0 * epsilon(T) * math.sqrt(T.from(n)) * math.log2(T.from(n) + 1.0);
+    x := try complex_noise(T, 1, a, g, [n]);
+    defer x mut&.drop(a);
+    right := try by_sums(a, x, -1.0);
+    defer right mut&.drop(a);
+    made := try x.fft(a);
+    defer made mut&.drop(a);
+    try expect(apart(made, right) <= close);
+    again := try made.ifft(a);
+    defer again mut&.drop(a);
+    try expect(apart(again, x) <= close);
+
+    // of real numbers
+    real := x.real();
+    z := try real.to_complex(a);
+    defer z mut&.drop(a);
+    whole := try z.fft(a);
+    defer whole mut&.drop(a);
+    all := try real.fft(a);
+    defer all mut&.drop(a);
+    try expect(apart(all, whole) <= close);
+    half := try real.rfft(a);
+    defer half mut&.drop(a);
+    try expect(half.shape == [n / 2 + 1]);
+    try expect(apart(half, whole.part(0, 0, n / 2 + 1)) <= close);
+    back := try half.irfft(a, n);
+    defer back mut&.drop(a);
+    try expect(distance(back, real) <= close);
+
+    // with a plan
+    plan := try sci.Fourier(T).new(a, n);
+    defer plan mut&.drop(a);
+    try plan mut&.fft(x.run()?, made.run()?);
+    try expect(apart(made, right) <= close);
+    try plan mut&.ifft(made.run()?, made.run()?);
+    try expect(apart(made, x) <= close);
+    copied := try real.copy(a);
+    defer copied mut&.drop(a);
+    try plan mut&.rfft(copied.run()?, half.run()?);
+    try expect(apart(half, whole.part(0, 0, n / 2 + 1)) <= close);
+    try plan mut&.irfft(half.run()?, back.run()?);
+    try expect(distance(back, real) <= close);
+    return .ok;
+};
+
+test_every_length := proc() -> Result(Error) { return lengths(f64) };
+
+test_every_length_f32 := proc() -> Result(Error) { return lengths(f32) };
+
+c := proc(re: f64, im: f64) -> Complex(f64) { return .{ .re = re, .im = im } };
+
+// The answers NumPy gives.
+test_known := proc() -> Result(Error) {
+    a := testing.allocator;
+    C := Complex(f64);
+    x := try Vector(f64).from(a, [5], [1.0, 2.0, 3.0, 4.0, 5.0]&);
+    defer x mut&.drop(a);
+    z := try x.fft(a);
+    defer z mut&.drop(a);
+    right := try Vector(C).from(a, [5], [c(15.0, 0.0), c(-2.5, 3.4409548011779334), c(-2.5, 0.81229924058226599), c(-2.5, -0.81229924058226599), c(-2.5, -3.4409548011779334)]&);
+    defer right mut&.drop(a);
+    try expect(apart(z, right) < 1e-14);
+    m := try Matrix(f64).from_rows(a, [[1.0, 2.0, 4.0, 8.0], [16.0, 32.0, 64.0, 128.0]]&);
+    defer m mut&.drop(a);
+    w := try m.rfft(a);
+    defer w mut&.drop(a);
+    right_too := try Matrix(C).from_rows(a, [[c(255.0, 0.0), c(-51.0, 102.0), c(-85.0, 0.0)], [c(-225.0, 0.0), c(45.0, -90.0), c(75.0, 0.0)]]&);
+    defer right_too mut&.drop(a);
+    try expect(apart(w, right_too) < 1e-13);
+    return .ok;
+};
+
+// Along each axis of views in every layout, as one signal at a time would be.
+test_axes := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(2);
+    g := r mut&.random();
+    block := try complex_noise(f64, 3, a, g, [11, 40, 18]);
+    defer block mut&.drop(a);
+    views := [
+        block,
+        block.reorder([2, 0, 1]),
+        block.reorder([1, 2, 0]),
+        block.slice([.{ .step = -1 }, .{ .step = 2 }, .{ .from = 3, .step = 3 }]),
+        block.slice([.{ .from = 4, .to = 5 }, .{ }, .{ .step = -1 }]),
+        block.slice([.{ .to = 1 }, .{ .to = 1 }, .{ }]),
+        block.slice([.{ }, .{ .to = 1 }, .{ .to = 2 }]),
+    ];
+    for x: in views {
+        for axis: in 0..3 {
+            made := try x.fft_axis(a, axis);
+            defer made mut&.drop(a);
+            all := try x.real().fft_axis(a, axis);
+            defer all mut&.drop(a);
+            half := try x.real().rfft_axis(a, axis);
+            defer half mut&.drop(a);
+            shape := x.shape;
+            shape[axis] = shape[axis] / 2 + 1;
+            try expect(half.shape == shape);
+            // each signal by itself
+            (one:, two:) = ((axis + 1) % 3, (axis + 2) % 3);
+            for i: in 0..x.shape[one] {
+                for j: in 0..x.shape[two] {
+                    line := proc(m: Array(Complex(f64), 3)) -> Vector(Complex(f64)) {
+                        // (picking the later axis first leaves the other where it was)
+                        if one > two { return m.pick(one, i).pick(two, j) }
+                        return m.pick(two, j).pick(one, i);
+                    };
+                    right := try line(x).fft(a);
+                    defer right mut&.drop(a);
+                    try expect(apart(line(made), right) < 1e-13);
+                    real := try line(x).real().fft(a);
+                    defer real mut&.drop(a);
+                    try expect(apart(line(all), real) < 1e-13);
+                    try expect(apart(line(half), real.part(0, 0, shape[axis])) < 1e-13);
+                }
+            }
+            back := try made.ifft_axis(a, axis);
+            defer back mut&.drop(a);
+            try expect(apart(back, x) < 1e-14);
+            real := try half.irfft_axis(a, axis, x.shape[axis]);
+            defer real mut&.drop(a);
+            try expect(distance(real, x.real()) < 1e-14);
+            // to arrays that exist, in other layouts
+            room := try Array(Complex(f64), 3).full(a, [x.shape[2], x.shape[0], 2 * x.shape[1]], .{ });
+            defer room mut&.drop(a);
+            view := room.slice([.{ .step = -1 }, .{ }, .{ .step = 2 }]).reorder([1, 2, 0]);
+            try x.fft_axis_into(a, view, axis);
+            try expect(apart(view, made) < 1e-13);
+            try view.ifft_axis_into(a, view, axis);
+            try expect(apart(view, x) < 1e-14);
+            try x.real().rfft_axis_into(a, view.part(axis, 0, shape[axis]), axis);
+            try expect(apart(view.part(axis, 0, shape[axis]), half) < 1e-13);
+            try half.irfft_axis_into(a, view.imaginary(), axis);
+            try expect(distance(view.imaginary(), x.real()) < 1e-14);
+        }
+        // along all of them
+        made := try x.fft(a);
+        defer made mut&.drop(a);
+        right := try x.copy(a);
+        defer right mut&.drop(a);
+        for axis: in 0..3 { try right.fft_axis_into(a, right, axis) }
+        try expect(apart(made, right) < 1e-11);
+        try right.assign(x);
+        try right.fft_into(a, right);
+        try expect(apart(made, right) == 0.0);
+        try right.ifft_into(a, right);
+        try expect(apart(right, x) < 1e-14);
+        half := try x.real().rfft(a);
+        defer half mut&.drop(a);
+        real := try x.real().fft(a);
+        defer real mut&.drop(a);
+        z := try x.real().to_complex(a);
+        defer z mut&.drop(a);
+        try z.fft_into(a, z);
+        try expect(apart(real, z) < 1e-11);
+        try expect(apart(half, z.part(2, 0, x.shape[2] / 2 + 1)) < 1e-11);
+        back := try half.irfft(a, x.shape[2]);
+        defer back mut&.drop(a);
+        try expect(distance(back, x.real()) < 1e-14);
+    }
+    return .ok;
+};
+
+// Those too long for the caches go another way: held against the usual one, which
+// numbers that aren't next to each other take, and with any number of threads the
+// same bits.
+long := proc(T: type) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(3);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    shared: sci.Options = .{ .pool = pool };
+    for n: usize in [1 << 15, 40000, 50421] {
+        close := 8.0 * epsilon(T) * math.sqrt(T.from(n)) * 16.0;
+        x := try complex_noise(T, 2, a, g, [n, 2]);
+        defer x mut&.drop(a);
+        right := try x.fft_axis(a, 0);
+        defer right mut&.drop(a);
+        one := try x.column(1).copy(a);
+        defer one mut&.drop(a);
+        made := try one.fft(a);
+        defer made mut&.drop(a);
+        try expect(apart(made, right.column(1)) <= close);
+        again := try one.fft(a, shared);
+        defer again mut&.drop(a);
+        try expect(apart(made, again) == 0.0);
+        try again.ifft_into(a, again);
+        try expect(apart(again, one) <= close);
+
+        // twice as many real numbers
+        both := Vector(T).over(([*mut]T).from(one.data)[0..2 * n], [2 * n]);
+        half := try both.rfft(a);
+        defer half mut&.drop(a);
+        z := try both.to_complex(a);
+        defer z mut&.drop(a);
+        try z.fft_into(a, z);
+        try expect(apart(half, z.part(0, 0, n + 1)) <= close);
+        half_again := try both.rfft(a, shared);
+        defer half_again mut&.drop(a);
+        try expect(apart(half, half_again) == 0.0);
+        back := try half.irfft(a, 2 * n);
+        defer back mut&.drop(a);
+        try expect(distance(back, both) <= close);
+    }
+    return .ok;
+};
+
+test_long := proc() -> Result(Error) { return long(f64) };
+
+test_long_f32 := proc() -> Result(Error) { return long(f32) };
+
+test_threads := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(4);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    shared: sci.Options = .{ .pool = pool };
+    x := try complex_noise(f64, 2, a, g, [300, 210]);
+    defer x mut&.drop(a);
+    alone := try x.fft(a);
+    defer alone mut&.drop(a);
+    together := try x.fft(a, shared);
+    defer together mut&.drop(a);
+    try expect(apart(alone, together) == 0.0);
+    half := try x.real().rfft(a);
+    defer half mut&.drop(a);
+    half_too := try x.real().rfft(a, shared);
+    defer half_too mut&.drop(a);
+    try expect(apart(half, half_too) == 0.0);
+    one := try half.irfft(a, 210);
+    defer one mut&.drop(a);
+    two := try half.irfft(a, 210, shared);
+    defer two mut&.drop(a);
+    try expect(distance(one, two) == 0.0);
+    signal := x.real().reshape(1, [300 * 210]);
+    try testing.expect_error(signal);
+    line := try noise(f64, 1, a, g, [70000]);
+    defer line mut&.drop(a);
+    for m: usize in [40, 700] {
+        weights := try noise(f64, 1, a, g, [m]);
+        defer weights mut&.drop(a);
+        p := try line.convolve(a, weights);
+        defer p mut&.drop(a);
+        q := try line.convolve(a, weights, .{ .pool = pool });
+        defer q mut&.drop(a);
+        try expect(distance(p, q) == 0.0);
+    }
+    return .ok;
+};
+
+test_mistakes := proc() -> Result(Error) {
+    a := testing.allocator;
+    C := Complex(f64);
+    x := try Matrix(C).full(a, [6, 8], .{ .re = 1.0 });
+    defer x mut&.drop(a);
+    fails := proc(r: Result(sci.Error), e: sci.Error) -> Result(std.Error) {
+        switch r {
+            .ok do { return expect(false) }
+            .err => found: do { return expect(found == e) }
+        }
+    };
+    // over a part of itself, or the wrong shape
+    try fails(x.part(0, 0, 3).fft_into(a, x.part(0, 1, 4)), .overlap);
+    try fails(x.part(0, 0, 3).fft_into(a, x.part(0, 0, 4)), .shape_mismatch);
+    try fails(x.real().rfft_into(a, x), .shape_mismatch);
+    try fails(x.real().rfft_into(a, x.part(1, 0, 5)), .overlap);
+    try fails(x.part(1, 0, 5).irfft_axis_into(a, x.real(), 1), .overlap);
+    // 5 frequencies are those of 8 numbers or of 9
+    for n: usize in [0, 7, 10] {
+        made := x.part(1, 0, 5).irfft(a, n);
+        try testing.expect_error(made);
+    }
+    // nothing at all
+    none := try Matrix(C).new(a, [0, 5]);
+    defer none mut&.drop(a);
+    made := try none.fft(a);
+    try expect(made.shape == [0, 5]);
+    half := try none.real().rfft(a);
+    try expect(half.shape == [0, 3]);
+    try testing.expect_error(none.real().rfft_axis(a, 0));
+    all := try none.real().fft_axis(a, 0);
+    try expect(all.shape == [0, 5]);
+    try testing.expect_error(sci.Fourier(f64).new(a, 0));
+    plan := try sci.Fourier(f64).new(a, 8);
+    defer plan mut&.drop(a);
+    numbers: [8]f64 = [0.0].repeat(8);
+    few: [4]C = [.{ }].repeat(4);
+    try fails(plan mut&.rfft(numbers&, few mut&), .shape_mismatch);
+    return .ok;
+};
+
+test_frequencies := proc() -> Result(Error) {
+    a := testing.allocator;
+    same := proc(made: Vector(f64), right: *[]f64) -> Result(std.Error) {
+        try expect(made.len() == right.len);
+        for x: in right, i: in 0.. { try expect(made.at([i]) == x*) }
+        return .ok;
+    };
+    // the answers of NumPy's fftfreq and rfftfreq
+    x := try Vector(f64).fft_frequencies(a, 5, 10.0);
+    defer x mut&.drop(a);
+    try same(x, [0.0, 2.0, 4.0, -4.0, -2.0]&);
+    y := try Vector(f64).fft_frequencies(a, 4, 8.0);
+    defer y mut&.drop(a);
+    try same(y, [0.0, 2.0, -4.0, -2.0]&);
+    z := try Vector(f64).rfft_frequencies(a, 5, 10.0);
+    defer z mut&.drop(a);
+    try same(z, [0.0, 2.0, 4.0]&);
+    middle := try x.fft_shift(a);
+    defer middle mut&.drop(a);
+    try same(middle, [-4.0, -2.0, 0.0, 2.0, 4.0]&);
+    back := try middle.ifft_shift(a);
+    defer back mut&.drop(a);
+    try expect(back.eq(x));
+    m := try Matrix(i32).build(a, [2, 3], proc(at:) -> { return i32.from(at[0] * 3 + at[1]) });
+    defer m mut&.drop(a);
+    moved := try m.fft_shift(a);
+    defer moved mut&.drop(a);
+    right := try Matrix(i32).from_rows(a, [[5, 3, 4], [2, 0, 1]]&);
+    defer right mut&.drop(a);
+    try expect(moved.eq(right));
+    again := try moved.ifft_shift(a);
+    defer again mut&.drop(a);
+    try expect(again.eq(m));
+    return .ok;
+};
+
+test_convolve := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := try Vector(i32).from(a, [5], [1, 2, 3, 4, 5]&);
+    defer x mut&.drop(a);
+    k := try Vector(i32).from(a, [4], [1, 10, 100, 1000]&);
+    defer k mut&.drop(a);
+    // the answers of NumPy's convolve and correlate
+    Case := struct { part: Part, turned: *[]i32, not: *[]i32 };
+    for case: Case in [
+        .{ .part = .whole, .turned = [1, 12, 123, 1234, 2345, 3450, 4500, 5000]&, .not = [1000, 2100, 3210, 4321, 5432, 543, 54, 5]& },
+        .{ .part = .same, .turned = [12, 123, 1234, 2345, 3450]&, .not = [2100, 3210, 4321, 5432, 543]& },
+        .{ .part = .inside, .turned = [1234, 2345]&, .not = [4321, 5432]& },
+    ] {
+        made := try x.convolve(a, k, .{ .part = case.part });
+        defer made mut&.drop(a);
+        try std.testing.expect_equal_slices(made.run()?, case.turned);
+        other := try x.correlate(a, k, .{ .part = case.part });
+        defer other mut&.drop(a);
+        try std.testing.expect_equal_slices(other.run()?, case.not);
+    }
+    try testing.expect_error(k.convolve(a, x, .{ .part = .inside }));
+    none := x.part(0, 0, 0);
+    try testing.expect_error(none.convolve(a, k));
+    return .ok;
+};
+
+// Sums, transforms and blocks of them give the same, in every part.
+sizes := proc(T: type) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(5);
+    g := r mut&.random();
+    pairs: [8][2]usize = [[10, 3], [1000, 7], [7, 900], [600, 600], [3000, 150], [30000, 400], [9000, 4000], [9000, 9]];
+    for pair: in pairs {
+        (n:, m:) = (pair[0], pair[1]);
+        x := try noise(T, 1, a, g, [n]);
+        defer x mut&.drop(a);
+        k := try noise(T, 1, a, g, [m]);
+        defer k mut&.drop(a);
+        for part: Part in [.whole, .same, .inside] {
+            if part == .inside and m > n { continue }
+            exact := try x.convolve(a, k, .{ .part = part, .exact = true });
+            defer exact mut&.drop(a);
+            fast := try x.convolve(a, k, .{ .part = part });
+            defer fast mut&.drop(a);
+            close := 16.0 * epsilon(T) * T.from(math.min(n, m));
+            try expect(distance(exact, fast) <= close);
+            turned := try x.correlate(a, k.slice([.{ .step = -1 }]), .{ .part = part, .exact = true });
+            defer turned mut&.drop(a);
+            try expect(distance(exact, turned) <= close);
+            // some of them by the definition
+            start := 0 if part == .whole else (m - 1) / 2 if part == .same else m - 1;
+            i: usize = 0;
+            while i < exact.len() {
+                sum := 0.0;
+                for j: in 0..m {
+                    if j <= start + i and start + i - j < n { sum += f64.from(x.at([start + i - j])) * f64.from(k.at([j])) }
+                }
+                try expect(math.abs(T.from(sum) - exact.at([i])) <= close);
+                i += 1 + exact.len() / 97;
+            }
+        }
+    }
+    return .ok;
+};
+
+test_convolve_sizes := proc() -> Result(Error) { return sizes(f64) };
+
+test_convolve_sizes_f32 := proc() -> Result(Error) { return sizes(f32) };
+
+test_convolve_pictures := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(6);
+    g := r mut&.random();
+    shapes: [5][2][2]usize = [[[20, 30], [3, 5]], [[70, 60], [40, 50]], [[8, 9], [9, 8]], [[1, 100], [100, 1]], [[12, 9], [4, 4]]];
+    for shape: in shapes {
+        (rows:, columns:) = (shape[1][0], shape[1][1]);
+        x := try noise(f64, 2, a, g, shape[0]);
+        defer x mut&.drop(a);
+        k := try noise(f64, 2, a, g, shape[1]);
+        defer k mut&.drop(a);
+        for part: Part in [.whole, .same, .inside] {
+            if part == .inside and (rows > shape[0][0] or columns > shape[0][1]) { continue }
+            made := try x.convolve(a, k, .{ .part = part });
+            defer made mut&.drop(a);
+            // (views of the same, and the other layout)
+            other := try x.transpose().convolve(a, k.transpose(), .{ .part = part, .exact = true });
+            defer other mut&.drop(a);
+            try expect(distance(made, other.transpose()) < 1e-11);
+            down := 0 if part == .whole else (rows - 1) / 2 if part == .same else rows - 1;
+            right := 0 if part == .whole else (columns - 1) / 2 if part == .same else columns - 1;
+            for i: in 0..made.shape[0] {
+                for j: in 0..made.shape[1] {
+                    sum := 0.0;
+                    for p: in 0..rows {
+                        for q: in 0..columns {
+                            if p <= i + down and q <= j + right and i + down - p < shape[0][0] and j + right - q < shape[0][1] { sum += x.at([i + down - p, j + right - q]) * k.at([p, q]) }
+                        }
+                    }
+                    try expect(math.abs(made.at([i, j]) - sum) < 1e-11);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+test_text := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Matrix(Complex(f64)).from_rows(a, [[c(1.0, -0.5), c(-20.25, 0.0)], [c(0.0, 0.0), c(0.0, 3.0)]]&);
+    defer m mut&.drop(a);
+    buffer: [200]u8;
+    text := f"{m&.fmt()}".write_to(buffer mut&).ok orelse ""&;
+    try expect(text.eq("[[  1.00-0.50i, -20.25+0.00i],\n [  0.00+0.00i,   0.00+3.00i]]"&));
+    return .ok;
+};

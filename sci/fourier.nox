@@ -1,0 +1,326 @@
+// Fourier transforms: which frequencies a signal is made of, and back.
+//
+//   s := try signal.rfft(a);            // of real numbers: the frequencies 0 to n/2
+//   defer s mut&.drop(a);
+//   again := try s.irfft(a, n);
+//
+//   z.fft(a)      z.ifft(a)             // of complex numbers: all of them, and back
+//   image.fft(a)                        // along every axis
+//   table.fft_axis(a, 0)                // along one: down each column
+//
+// Number k of the result is Σ xⱼ · e^(-2πi·jk/n), and the way back divides by n,
+// as everywhere. Any length works and takes n · log n steps, a prime one too.
+
+export { }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+going := import("walk.nox");
+lines := import("fourier_lines.nox");
+long := import("long.nox");
+multiply := import("multiply.nox");
+passes := import("passes.nox");
+Complex := std.math.Complex;
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Kind := lines.Kind;
+Options := multiply.Options;
+Side := lines.Side;
+Walk := going.Walk;
+
+with T: type, N: usize {
+    require(T == f32 or T == f64, "Fourier transforms are for f32 and f64");
+
+    // ------------------------------------------------- complex numbers
+
+    // The transform along every axis: the frequency 0 first, those above it going
+    // up, then those below 0. (`fft_axis` is along one, as `sum_axis` is.)
+    Array(Complex(T), N).fft := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Self) {
+        out := try Self.new(a, self.shape);
+        @undo defer out mut&.drop(a);
+        try every_axis(a, out, self, .forth, options);
+        break @undo;
+        return out;
+    };
+
+    // The way back: x.fft(a) and then .ifft(a) is x, but for the last digits.
+    Array(Complex(T), N).ifft := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Self) {
+        out := try Self.new(a, self.shape);
+        @undo defer out mut&.drop(a);
+        try every_axis(a, out, self, .back, options);
+        break @undo;
+        return out;
+    };
+
+    // `fft` to an array that exists, `self` itself perhaps; `.overlap` when they share
+    // some of their items.
+    Array(Complex(T), N).fft_into := proc(self: Self, a: Allocator, out: Self, options: Options = .{ }) -> Result(Error) {
+        return every_axis(a, out, self, .forth, options);
+    };
+
+    // `ifft` to an array that exists, `self` itself perhaps.
+    Array(Complex(T), N).ifft_into := proc(self: Self, a: Allocator, out: Self, options: Options = .{ }) -> Result(Error) {
+        return every_axis(a, out, self, .back, options);
+    };
+
+    // The transform along one axis: `m.fft_axis(a, 0)` transforms each column of a
+    // matrix, `m.fft_axis(a, 1)` each row.
+    Array(Complex(T), N).fft_axis := proc(self: Self, a: Allocator, axis: usize, options: Options = .{ }) -> Result(Error, Self) {
+        out := try Self.new(a, self.shape);
+        @undo defer out mut&.drop(a);
+        try self.fft_axis_into(a, out, axis, options);
+        break @undo;
+        return out;
+    };
+
+    // The way back from `fft_axis`.
+    Array(Complex(T), N).ifft_axis := proc(self: Self, a: Allocator, axis: usize, options: Options = .{ }) -> Result(Error, Self) {
+        out := try Self.new(a, self.shape);
+        @undo defer out mut&.drop(a);
+        try self.ifft_axis_into(a, out, axis, options);
+        break @undo;
+        return out;
+    };
+
+    // `fft_axis` to an array that exists, `self` itself perhaps.
+    Array(Complex(T), N).fft_axis_into := proc(self: Self, a: Allocator, out: Self, axis: usize, options: Options = .{ }) -> Result(Error) {
+        try may_write(out, self);
+        return along(a, out, self, axis, .forth, 1.0, options);
+    };
+
+    // `ifft_axis` to an array that exists, `self` itself perhaps.
+    Array(Complex(T), N).ifft_axis_into := proc(self: Self, a: Allocator, out: Self, axis: usize, options: Options = .{ }) -> Result(Error) {
+        try may_write(out, self);
+        check_axis(N, axis);
+        return along(a, out, self, axis, .back, 1.0 / T.from(math.max(self.shape[axis], 1)), options);
+    };
+
+    // -------------------------------------------------- real numbers
+
+    // The transform of real numbers along every axis, all frequencies: what a book
+    // calls the transform. The second half along the last axis mirrors the first, so
+    // that `rfft` says as much with half the numbers, in half the time.
+    Array(T, N).fft := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Array(Complex(T), N)) {
+        out := try self.fft_axis(a, N - 1, options);
+        @undo defer out mut&.drop(a);
+        for axis: in 0..N - 1 { try along(a, out, out, axis, .forth, 1.0, options) }
+        break @undo;
+        return out;
+    };
+
+    // The same along one axis.
+    Array(T, N).fft_axis := proc(self: Self, a: Allocator, axis: usize, options: Options = .{ }) -> Result(Error, Array(Complex(T), N)) {
+        check_axis(N, axis);
+        out := try Array(Complex(T), N).new(a, self.shape);
+        @undo defer out mut&.drop(a);
+        n := self.shape[axis];
+        if n > 0 {
+            half := n / 2 + 1;
+            try self.rfft_axis_into(a, out.part(axis, 0, half), axis, options);
+            // number n - k is number k mirrored
+            spans: [N]array.Span = [array.Span{ }].repeat(N);
+            spans[axis] = .{ .from = 1, .to = n - half + 1, .step = -1 };
+            try out.slice(spans).map_into(out.part(axis, half, n), proc(z:) -> { return z.conjugate() });
+        }
+        break @undo;
+        return out;
+    };
+
+    // The transform of real numbers along every axis, with only the frequencies 0
+    // to n/2 along the last one: n/2 + 1 of them.
+    Array(T, N).rfft := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Array(Complex(T), N)) {
+        out := try Array(Complex(T), N).new(a, halved(self.shape, N - 1));
+        @undo defer out mut&.drop(a);
+        try self.rfft_into(a, out, options);
+        break @undo;
+        return out;
+    };
+
+    // `rfft` to an array that exists.
+    Array(T, N).rfft_into := proc(self: Self, a: Allocator, out: Array(Complex(T), N), options: Options = .{ }) -> Result(Error) {
+        try self.rfft_axis_into(a, out, N - 1, options);
+        for axis: in 0..N - 1 { try along(a, out, out, axis, .forth, 1.0, options) }
+        return .ok;
+    };
+
+    // The same along one axis, `m.rfft_axis(a, 0)` for each column of a matrix.
+    Array(T, N).rfft_axis := proc(self: Self, a: Allocator, axis: usize, options: Options = .{ }) -> Result(Error, Array(Complex(T), N)) {
+        check_axis(N, axis);
+        out := try Array(Complex(T), N).new(a, halved(self.shape, axis));
+        @undo defer out mut&.drop(a);
+        try self.rfft_axis_into(a, out, axis, options);
+        break @undo;
+        return out;
+    };
+
+    // `rfft_axis` to an array that exists.
+    Array(T, N).rfft_axis_into := proc(self: Self, a: Allocator, out: Array(Complex(T), N), axis: usize, options: Options = .{ }) -> Result(Error) {
+        check_axis(N, axis);
+        n := self.shape[axis];
+        if n == 0 {
+            return .empty;
+        }
+        if out.shape != halved(self.shape, axis) {
+            return .shape_mismatch;
+        }
+        if going.repeats(out) or going.overlaps(out, self) {
+            return .overlap;
+        }
+        if self.len() == 0 {
+            return .ok;
+        }
+        if long_enough(n, out.strides[axis], self.strides[axis])? => steps: {
+            return each_signal(out, self, axis, proc(to:, from:) -> { return long.transform_real(a, to, from, n, steps, options) });
+        }
+        return lines.transform_lines(a, .real, floats(out), .{ .data = self.data, .strides = self.strides }, self.shape, axis, n, 1.0, options);
+    };
+
+    // The real numbers that `rfft` was given. There were `n` of them along the last
+    // axis, which their transform doesn't tell: 8 and 9 numbers both have 5
+    // frequencies. `.shape_mismatch` when `n` doesn't fit.
+    Array(Complex(T), N).irfft := proc(self: Self, a: Allocator, n: usize, options: Options = .{ }) -> Result(Error, Array(T, N)) {
+        shape := self.shape;
+        shape[N - 1] = n;
+        out := try Array(T, N).new(a, shape);
+        @undo defer out mut&.drop(a);
+        try self.irfft_into(a, out, options);
+        break @undo;
+        return out;
+    };
+
+    // `irfft` to an array that exists, whose shape says how many there were.
+    Array(Complex(T), N).irfft_into := proc(self: Self, a: Allocator, out: Array(T, N), options: Options = .{ }) -> Result(Error) {
+        if N == 1 {
+            return self.irfft_axis_into(a, out, N - 1, options);
+        }
+        room := try Self.new(a, self.shape);
+        defer room mut&.drop(a);
+        source := self;
+        for axis: in 0..N - 1 {
+            try along(a, room, source, axis, .back, 1.0 / T.from(math.max(self.shape[axis], 1)), options);
+            source = room;
+        }
+        return room.irfft_axis_into(a, out, N - 1, options);
+    };
+
+    // The way back from `rfft_axis`, for `n` numbers along the axis.
+    Array(Complex(T), N).irfft_axis := proc(self: Self, a: Allocator, axis: usize, n: usize, options: Options = .{ }) -> Result(Error, Array(T, N)) {
+        check_axis(N, axis);
+        shape := self.shape;
+        shape[axis] = n;
+        out := try Array(T, N).new(a, shape);
+        @undo defer out mut&.drop(a);
+        try self.irfft_axis_into(a, out, axis, options);
+        break @undo;
+        return out;
+    };
+
+    // `irfft_axis` to an array that exists.
+    Array(Complex(T), N).irfft_axis_into := proc(self: Self, a: Allocator, out: Array(T, N), axis: usize, options: Options = .{ }) -> Result(Error) {
+        check_axis(N, axis);
+        n := out.shape[axis];
+        if n == 0 or self.shape != halved(out.shape, axis) {
+            return .shape_mismatch;
+        }
+        if going.repeats(out) or going.overlaps(out, self) {
+            return .overlap;
+        }
+        if out.len() == 0 {
+            return .ok;
+        }
+        scale := 1.0 / T.from(n);
+        if long_enough(n, out.strides[axis], self.strides[axis])? => steps: {
+            return each_signal(out, self, axis, proc(to:, from:) -> { return long.transform_real_back(a, to, from, n, steps, scale, options) });
+        }
+        return lines.transform_lines(a, .real_back, .{ .data = out.data, .strides = out.strides }, floats(self), out.shape, axis, n, scale, options);
+    };
+
+    // ------------------------------------------------------ the work
+
+    every_axis := proc(a: Allocator, out: Array(Complex(T), N), from: Array(Complex(T), N), kind: Kind, options: Options) -> Result(Error) {
+        try may_write(out, from);
+        source := from;
+        for axis: in 0..N by -1 {
+            // (all of it at the end, so that it rounds once)
+            scale: T = 1.0 / T.from(math.max(from.len(), 1)) if kind == .back and axis == 0 else 1.0;
+            try along(a, out, source, axis, kind, scale, options);
+            source = out;
+        }
+        return .ok;
+    };
+
+    // Whether a result may be written there: over all of its own operand, or
+    // beside it.
+    may_write := proc(out: Array(Complex(T), N), from: Array(Complex(T), N)) -> Result(Error) {
+        if out.shape != from.shape {
+            return .shape_mismatch;
+        }
+        if going.repeats(out) or going.overlaps(out, from) and !going.same_items(out, from) {
+            return .overlap;
+        }
+        return .ok;
+    };
+
+    // The transforms of all complex signals along one axis.
+    along := proc(a: Allocator, out: Array(Complex(T), N), from: Array(Complex(T), N), axis: usize, kind: Kind, scale: T, options: Options) -> Result(Error) {
+        check_axis(N, axis);
+        n := out.shape[axis];
+        if out.len() == 0 {
+            return .ok;
+        }
+        if long_enough(2 * n, out.strides[axis], from.strides[axis])? => steps: {
+            return each_signal(out, from, axis, proc(to:, source:) -> { return long.transform(a, to, source, n, steps, kind == .back, scale, options) });
+        }
+        return lines.transform_lines(a, kind, floats(out), floats(from), out.shape, axis, n, scale, options);
+    };
+
+    floats := proc(m: Array(Complex(T), N)) -> Side(T, N) {
+        out: Side(T, N) = .{ .data = ([*mut]T).from(m.data), .strides = m.strides };
+        for step: in out.strides mut& { step* *= 2 }
+        return out;
+    };
+}
+
+with N: usize {
+    // The shape of the transform of so many real numbers.
+    halved := proc(shape: [N]usize, axis: usize) -> [N]usize {
+        out := shape;
+        out[axis] = shape[axis] / 2 + 1;
+        return out;
+    };
+}
+
+with O: type, F: type, N: usize {
+    // Calls `one(to, from)` with the first number of each signal along `axis`, for the
+    // signals that have their numbers next to each other.
+    each_signal := proc(out: Array(O, N), from: Array(F, N), axis: usize, one: proc(to: [*mut]O, from: [*mut]F) -> Result(Error)) -> Result(Error) {
+        shape := out.shape;
+        shape[axis] = 1;
+        w := Walk(2, N).new(shape, [out.strides, from.strides]);
+        while w mut&.next() {
+            for i: in 0..w.n { try one(out.data + w.at[0] + isize.from(i) * w.step[0], from.data + w.at[1] + isize.from(i) * w.step[1]) }
+        }
+        return .ok;
+    };
+}
+
+// The passes for half of `n` numbers when they are too many for the caches, next to
+// each other, and can be done the way that is for that (long.nox).
+long_enough := proc(n: usize, step_out: isize, step_from: isize) -> ?passes.Steps {
+    if n / 2 < long.LONG or n % 2 != 0 or step_out != 1 or step_from != 1 {
+        return null;
+    }
+    return passes.factors(n / 2);
+};
+
+check_axis := proc(N: usize, axis: usize) {
+    if array.checked() and axis >= N {
+        std.panic("the array has no such axis");
+    }
+};

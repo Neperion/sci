@@ -1,0 +1,81 @@
+// The sums of a convolution along one row. (Used inside sci only.)
+
+export { weigh, weigh_on }
+
+std := import("std.nox");
+builtin := import("builtin");
+cpu := std.cpu;
+Vec := builtin.Vec;
+
+with T: type {
+    // out[i] += Σⱼ weights[j] · x[i + j], j going up; `x` has an item for each. The
+    // same bits on every processor: each sum is made in the same order.
+    weigh := proc(out: *mut []T, x: [*]T, weights: *[]T) {
+        if T == f32 or T == f64 {
+            switch cpu.best() {
+                .common => on: do { weigh_on(on, out, x, weights) }
+                .avx2 => on: do { weigh_on(on, out, x, weights) }
+                .avx512 => on: do { weigh_on(on, out, x, weights) }
+            }
+        } else {
+            for w: in weights, j: in 0.. {
+                for to: in out, from: in x[j..j + out.len] { to* += w* * from* }
+            }
+        }
+    };
+}
+
+with T: type, level: compl cpu.Level {
+    weigh_on := proc(on: cpu.On(level), out: *mut []T, x: [*]T, weights: *[]T) {
+        L := cpu.On(level).lanes(T);
+        n := out.len;
+        i: usize = 0;
+        // (as many registers as keep both multipliers busy)
+        while i + 8 * L <= n {
+            weigh_wide(on, L, 8, out.ptr + i, x + i, weights);
+            i += 8 * L;
+        }
+        while i + L <= n {
+            weigh_wide(on, L, 1, out.ptr + i, x + i, weights);
+            i += L;
+        }
+        while i < n {
+            weigh_wide(on, 1, 1, out.ptr + i, x + i, weights);
+            i += 1;
+        }
+    };
+
+    // The next `many` registers of L items.
+    weigh_wide := proc.noinline(_on: cpu.On(level), L: compl usize, many: compl usize, out: [*mut]T, x: [*]T, weights: *[]T) {
+        V := Vec(L, T);
+        s0 := V.from(out[0..L]);
+        if many == 1 {
+            for w: in weights, j: in 0.. { s0 += V.splat(w*) * V.from(x[j..j + L]) }
+            s0.store(out[0..L]);
+            return;
+        } else {
+            (s1:, s2:, s3:) = (V.from(out[L..2 * L]), V.from(out[2 * L..3 * L]), V.from(out[3 * L..4 * L]));
+            (s4:, s5:, s6:, s7:) = (V.from(out[4 * L..5 * L]), V.from(out[5 * L..6 * L]), V.from(out[6 * L..7 * L]), V.from(out[7 * L..8 * L]));
+            for w: in weights, j: in 0.. {
+                k := V.splat(w*);
+                at := x + j;
+                s0 += k * V.from(at[0..L]);
+                s1 += k * V.from(at[L..2 * L]);
+                s2 += k * V.from(at[2 * L..3 * L]);
+                s3 += k * V.from(at[3 * L..4 * L]);
+                s4 += k * V.from(at[4 * L..5 * L]);
+                s5 += k * V.from(at[5 * L..6 * L]);
+                s6 += k * V.from(at[6 * L..7 * L]);
+                s7 += k * V.from(at[7 * L..8 * L]);
+            }
+            s0.store(out[0..L]);
+            s1.store(out[L..2 * L]);
+            s2.store(out[2 * L..3 * L]);
+            s3.store(out[3 * L..4 * L]);
+            s4.store(out[4 * L..5 * L]);
+            s5.store(out[5 * L..6 * L]);
+            s6.store(out[6 * L..7 * L]);
+            s7.store(out[7 * L..8 * L]);
+        }
+    };
+}
