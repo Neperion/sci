@@ -1,0 +1,28 @@
+# The reader of .npy files, given damaged ones for longer than CI does: such
+# a file comes from anywhere, and must be an error, never a crash.
+name: Fuzz
+on:
+  schedule:
+    - cron: '20 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sci
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - name: Build Nox
+        run: cd nox && sh bootstrap/build.sh
+      - name: Damaged files, for two minutes
+        working-directory: sci
+        run: ../nox/bin/nox test -O safe --fuzz=120s tests/npy_test.nox
