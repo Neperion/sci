@@ -116,10 +116,10 @@ least_degree := proc(a: Allocator, p: *Pattern, stages: *[]u32) -> Result(Error,
             many += 1;
             done += 1;
         } else if d > most {
-            // they go with the last of them
+            // they all go with the first of them
             g.weight[i]* = 0;
             g.with_[i]* = dense;
-            dense = u32.from(i);
+            if dense == NONE { dense = u32.from(i) }
             done += 1;
         } else {
             g mut&.link(i);

@@ -301,6 +301,46 @@ with T: type {
     };
 }
 
+// Many of the unknowns have nearly all others as neighbours: a few of them, or nearly all.
+test_many_neighbours := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(29);
+    random := r mut&.random();
+    for go: in 0..60 {
+        n := 100 + random.below(usize, 200);
+        // (each symmetric one is positive definite)
+        (is_symmetric:, share:) = (go % 2 == 0, random.float(f64));
+        wide := random.below(usize, 12);
+        list: std.List(Entry(f64)) = .{ };
+        defer list mut&.drop(a);
+        put := proc(i: usize, j: usize, x: f64) -> Result(sci.Error) {
+            try list mut&.append(a, .{ .row = i, .column = j, .item = x });
+            return .ok;
+        };
+        for i: in 0..n {
+            try put(i, i, 2.0 * f64.from(n));
+            for j: in 0..i {
+                chance := 0.95 if j % 20 < wide and go % 3 > 0 else (0.02 if go % 3 > 0 else share);
+                if random.float(f64) >= chance { continue }
+                x := random.float(f64) - 0.5;
+                try put(i, j, x);
+                try put(j, i, x if is_symmetric else 0.25 - x);
+            }
+        }
+        m := try Sparse(f64).from_entries(a, [n, n], list.elems);
+        defer m mut&.drop(a);
+        f := try m.factor(a);
+        defer f mut&.drop(a);
+        try expect_equal(f.is_definite, is_symmetric);
+        b := try Vector(f64).build(a, [n], proc(_:) -> { return random.float(f64) });
+        defer b mut&.drop(a);
+        x := try f.solve(a, b);
+        defer x mut&.drop(a);
+        try expect(amiss(m, x, b) <= 8.0);
+    }
+    return .ok;
+};
+
 // Other numbers at the same places, and at others.
 test_renew := proc() -> Result(Error) {
     a := testing.allocator;
