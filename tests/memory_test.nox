@@ -200,6 +200,13 @@ test_memory_runs_out := proc() -> Result(Error) {
         });
     }
     try run_short(proc(l:) -> {
+        e := try m.eigen(l);
+        e mut&.drop(l);
+        x := try m.eigenvalues(l);
+        x mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
         z := try m.rfft(l);
         defer z mut&.drop(l);
         y := try z.irfft(l, 90);

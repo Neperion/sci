@@ -44,6 +44,8 @@ timed("least squares, 1000 by 100", lambda: np.linalg.lstsq(tall, v))
 even = m + m.T
 timed("eigen, symmetric", lambda: np.linalg.eigh(even))
 timed("eigenvalues, symmetric", lambda: np.linalg.eigvalsh(even))
+timed("eigen", lambda: np.linalg.eig(m))
+timed("eigenvalues", lambda: np.linalg.eigvals(m))
 timed("SVD", lambda: np.linalg.svd(m))
 timed("singular values", lambda: np.linalg.svd(m, compute_uv=False))
 timed("SVD, 1000 by 100", lambda: np.linalg.svd(tall, full_matrices=False))

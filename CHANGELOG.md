@@ -6,6 +6,7 @@
   printing.
 - Products of matrices, LU, Cholesky, QR, least squares, inverse, determinant,
   with the condition of each, for f64 and f32.
+- Eigenvalues and eigenvectors of any square matrix, as complex numbers.
 - Eigenvalues and eigenvectors of symmetric matrices, singular values and their
   vectors, and with them the rank and the best answer to any system.
 - Fourier transforms of complex and of real numbers, of any length and along any axis,

@@ -1,0 +1,436 @@
+// The Schur form of a small matrix: Q · that · Qᵀ is the matrix, Q turns without
+// stretching, and what is left has nothing below its diagonal but the pairs of numbers
+// that belong to two complex eigenvalues. `schur.nox` takes larger ones apart into
+// these. (Used inside sci only.)
+//
+// The matrix comes with one row of numbers below its diagonal (`hessenberg.nox`). Three
+// numbers there that shouldn't be are chased down and out of it, again and again,
+// started so that the last rows come loose (Francis 1961).
+
+export { Pair, Shifts, Square, first_column, least_of, is_nothing, largest, reflect, reflect_columns, reflect_rows, shifts_of, small, small_on, standard, turn_columns, turn_two_rows }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+cpu := std.cpu;
+math := std.math;
+Matrix := array.Matrix;
+Result := std.Result;
+Error := errors.Error;
+Vec := builtin.Vec;
+epsilon := import("condition.nox").epsilon;
+
+// What is nothing whatever is beside it, in a matrix of about 1.
+least_of := proc(T: type, n: usize) -> T {
+    return (0x1p-1022 if T == f64 else 0x1p-126) * (T.from(n) / epsilon(T));
+};
+
+// Rows of a matrix that lie in memory one after the other, `step` items apart.
+Square := proc(T: type) -> type {
+    return struct { items: *mut []T, step: usize };
+};
+
+// Two eigenvalues: of a pair, or two real ones side by side.
+Pair := proc(T: type) -> type {
+    return struct {
+        // the diagonal of the block, and what is beside it
+        a: T,
+        b: T,
+        c: T,
+        d: T,
+        // the turn that made it
+        cosine: T = 1.0,
+        sine: T = 0.0,
+    };
+};
+
+with T: type {
+    Square(T).of := proc(m: Matrix(T)) -> Self {
+        (n:, step:) = (m.shape[0], usize.from(m.strides[0]));
+        length := (n - 1) * step + m.shape[1] if n > 0 else 0;
+        return .{ .items = m.data[0..length], .step = step };
+    };
+
+    Square(T).at := proc.inline(self: Self, i: usize, j: usize) -> *mut T {
+        return self.items[i * self.step + j];
+    };
+
+    Square(T).row := proc.inline(self: Self, i: usize, from: usize, to: usize) -> *mut []T {
+        return self.items[i * self.step + from..i * self.step + to];
+    };
+
+    // The part from (i, j) on.
+    Square(T).from := proc(self: Self, i: usize, j: usize) -> Self {
+        return .{ .items = self.items[math.min(i * self.step + j, self.items.len)..], .step = self.step };
+    };
+
+    // The reflection I − t·v·vᵀ, v = (1, second, third), that leaves only the first of
+    // these three numbers. The answer: what that becomes, t, second and third.
+    reflect := proc(x: T, y: T, z: T) -> (T, T, T, T) {
+        rest := y * y + z * z;
+        if x * x + rest < (0x1p-900 if T == f64 else 0x1p-90) {
+            // the squares may have been too small for any digit
+            if x == 0.0 and y == 0.0 and z == 0.0 {
+                return (x, 0.0, 0.0, 0.0);
+            }
+            up: T = 0x1p600 if T == f64 else 0x1p100;
+            (length:, t:, second:, third:) = reflect(x * up, y * up, z * up);
+            return (length / up, t, second, third);
+        }
+        if rest == 0.0 {
+            return (x, 0.0, 0.0, 0.0);
+        }
+        length := math.sqrt(x * x + rest);
+        if x > 0.0 { length = -length }
+        apart := x - length;
+        return (length, -apart / length, y / apart, z / apart);
+    };
+
+    // That reflection for three rows, of `count` rows from row `i` on.
+    reflect_rows := proc.inline(h: Square(T), i: usize, count: usize, from: usize, to: usize, t: T, second: T, third: T) {
+        if from >= to {
+            return;
+        }
+        L := 64 / T.size;
+        V := Vec(L, T);
+        n := to - from;
+        (t2:, t3:) = (t * second, t * third);
+        (x:, y:) = (h.row(i, from, to), h.row(i + 1, from, to));
+        at: usize = 0;
+        if count == 3 {
+            z := h.row(i + 2, from, to);
+            while at + L <= n {
+                (p:, q:, r:) = (V.from(x[at..at + L]), V.from(y[at..at + L]), V.from(z[at..at + L]));
+                sum := p + q * second + r * third;
+                (p - sum * t).store(x[at..at + L]);
+                (q - sum * t2).store(y[at..at + L]);
+                (r - sum * t3).store(z[at..at + L]);
+                at += L;
+            }
+            for p: in x[at..], q: in y[at..], r: in z[at..] {
+                sum := p* + q* * second + r* * third;
+                p* -= sum * t;
+                q* -= sum * t2;
+                r* -= sum * t3;
+            }
+        } else {
+            while at + L <= n {
+                (p:, q:) = (V.from(x[at..at + L]), V.from(y[at..at + L]));
+                sum := p + q * second;
+                (p - sum * t).store(x[at..at + L]);
+                (q - sum * t2).store(y[at..at + L]);
+                at += L;
+            }
+            for p: in x[at..], q: in y[at..] {
+                sum := p* + q* * second;
+                p* -= sum * t;
+                q* -= sum * t2;
+            }
+        }
+    };
+
+    // The same for columns, from column `j` on, in the rows from..to.
+    reflect_columns := proc.inline(h: Square(T), j: usize, count: usize, from: usize, to: usize, t: T, second: T, third: T) {
+        (t2:, t3:) = (t * second, t * third);
+        if count == 3 {
+            for i: in from..to {
+                x := h.row(i, j, j + 3);
+                sum := x[0]* + x[1]* * second + x[2]* * third;
+                x[0]* -= sum * t;
+                x[1]* -= sum * t2;
+                x[2]* -= sum * t3;
+            }
+        } else {
+            for i: in from..to {
+                x := h.row(i, j, j + 2);
+                sum := x[0]* + x[1]* * second;
+                x[0]* -= sum * t;
+                x[1]* -= sum * t2;
+            }
+        }
+    };
+
+    // Turns two rows that follow each other: x becomes c·x + s·y, and y c·y − s·x.
+    turn_two_rows := proc.inline(h: Square(T), i: usize, from: usize, to: usize, c: T, s: T) {
+        if from >= to {
+            return;
+        }
+        L := 64 / T.size;
+        V := Vec(L, T);
+        n := to - from;
+        (x:, y:) = (h.row(i, from, to), h.row(i + 1, from, to));
+        at: usize = 0;
+        while at + L <= n {
+            (p:, q:) = (V.from(x[at..at + L]), V.from(y[at..at + L]));
+            (p * c + q * s).store(x[at..at + L]);
+            (q * c - p * s).store(y[at..at + L]);
+            at += L;
+        }
+        for p: in x[at..], q: in y[at..] { (p*, q*) = (c * p* + s * q*, c * q* - s * p*) }
+    };
+
+    // The same for two columns.
+    turn_columns := proc.inline(h: Square(T), j: usize, from: usize, to: usize, c: T, s: T) {
+        for i: in from..to {
+            x := h.row(i, j, j + 2);
+            (p:, q:) = (x[0]*, x[1]*);
+            x[0]* = c * p + s * q;
+            x[1]* = c * q - s * p;
+        }
+    };
+
+    // Turns a block of two rows and columns so that it has two real eigenvalues on its
+    // diagonal and nothing below, or two complex ones, twice the same number on its
+    // diagonal and two of different signs beside it. (As LAPACK's `dlanv2` does; its
+    // cases are those where a digit could be lost.)
+    standard := proc(a: T, b: T, c: T, d: T) -> Pair(T) {
+        if c == 0.0 {
+            return .{ .a = a, .b = b, .c = c, .d = d };
+        }
+        if b == 0.0 {
+            return .{ .a = d, .b = -c, .c = 0.0, .d = a, .cosine = 0.0, .sine = 1.0 };
+        }
+        apart := a - d;
+        if apart == 0.0 and (b < 0.0) != (c < 0.0) {
+            return .{ .a = a, .b = b, .c = c, .d = d };
+        }
+        half := apart / 2.0;
+        (large:, small:) = (math.max(math.abs(b), math.abs(c)), math.min(math.abs(b), math.abs(c)));
+        if (b < 0.0) != (c < 0.0) { small = -small }
+        scale := math.max(math.abs(half), large);
+        root := half / scale * half + large / scale * small;
+        if root >= 4.0 * epsilon(T) {
+            // real ones, well apart
+            z := half + math.copysign(math.sqrt(scale) * math.sqrt(root), half);
+            length := math.hypot(c, z);
+            return .{ .a = d + z, .b = b - c, .c = 0.0, .d = d - large / z * small, .cosine = z / length, .sine = c / length };
+        }
+        // complex ones, or real ones that are almost the same: first the same number twice
+        // on the diagonal
+        both := b + c;
+        if math.max(math.abs(both), math.abs(apart)) < (0x1p-900 if T == f64 else 0x1p-90) {
+            // (the smallest numbers there are have hardly any digits)
+            up: T = 0x1p600 if T == f64 else 0x1p100;
+            both *= up;
+            apart *= up;
+        }
+        length := math.hypot(both, apart);
+        cosine := math.sqrt(0.5 * (1.0 + math.abs(both) / length));
+        sine := -(0.5 * apart / (length * cosine)) * math.copysign(T.from(1.0), both);
+        (p:, q:, r:, s:) = (a * cosine + b * sine, b * cosine - a * sine, c * cosine + d * sine, d * cosine - c * sine);
+        (a2:, b2:, c2:, d2:) = (p * cosine + r * sine, q * cosine + s * sine, r * cosine - p * sine, s * cosine - q * sine);
+        middle := 0.5 * (a2 + d2);
+        out := Pair(T){ .a = middle, .b = b2, .c = c2, .d = middle, .cosine = cosine, .sine = sine };
+        if c2 != 0.0 {
+            if b2 == 0.0 {
+                out.b = -c2;
+                out.c = 0.0;
+                out.cosine = -sine;
+                out.sine = cosine;
+            } else if (b2 < 0.0) == (c2 < 0.0) {
+                // real after all
+                (root_b:, root_c:) = (math.sqrt(math.abs(b2)), math.sqrt(math.abs(c2)));
+                p := math.copysign(root_b * root_c, c2);
+                size := 1.0 / math.sqrt(math.abs(b2 + c2));
+                (c1:, s1:) = (root_b * size, root_c * size);
+                out.a = middle + p;
+                out.d = middle - p;
+                out.b = b2 - c2;
+                out.c = 0.0;
+                out.cosine = cosine * c1 - sine * s1;
+                out.sine = cosine * s1 + sine * c1;
+            }
+        }
+        return out;
+    };
+
+    // Whether the number to the left of the diagonal in row k is nothing beside those
+    // around it (Ahues and Tisseur 1997).
+    is_nothing := proc.inline(h: Square(T), k: usize, n: usize, least: T) -> bool {
+        beside := math.abs(h.at(k, k - 1)*);
+        if beside <= least {
+            return true;
+        }
+        (before:, here:) = (h.at(k - 1, k - 1)*, h.at(k, k)*);
+        around := math.abs(before) + math.abs(here);
+        if around == 0.0 {
+            if k >= 2 { around += math.abs(h.at(k - 1, k - 2)*) }
+            if k + 1 < n { around += math.abs(h.at(k + 1, k)*) }
+        }
+        if beside > epsilon(T) * around {
+            return false;
+        }
+        above := math.abs(h.at(k - 1, k)*);
+        (ab:, ba:) = (math.max(beside, above), math.min(beside, above));
+        apart := math.abs(before - here);
+        (aa:, bb:) = (math.max(math.abs(here), apart), math.min(math.abs(here), apart));
+        sum := aa + ab;
+        return ba * (ab / sum) <= math.max(least, epsilon(T) * (bb * (aa / sum)));
+    };
+
+    // The largest number in the rows and columns from..to.
+    largest := proc(h: Square(T), from: usize, to: usize) -> T {
+        most: T = 0.0;
+        for i: in from..to {
+            for x: in h.row(i, math.max(i, from + 1) - 1, to) { most = math.max(most, math.abs(x*)) }
+        }
+        return most;
+    };
+
+    // The Schur form of the first `n` rows and columns of `h`, whose turns are done to
+    // the first `wide` columns of `q` too. Without `whole`, only the eigenvalues are
+    // right afterwards, on the diagonal and beside it.
+    small := proc(h: Square(T), n: usize, q: Square(T), wide: usize, whole: bool) -> Result(Error) {
+        done := false;
+        switch cpu.best() {
+            .common => on: do { done = small_on(on, h, n, q, wide, whole) }
+            .avx2 => on: do { done = small_on(on, h, n, q, wide, whole) }
+            .avx512 => on: do { done = small_on(on, h, n, q, wide, whole) }
+        }
+        if !done {
+            return .no_convergence;
+        }
+        return .ok;
+    };
+}
+
+with T: type, level: compl cpu.Level {
+    small_on := proc(_on: cpu.On(level), h: Square(T), n: usize, q: Square(T), wide: usize, whole: bool) -> bool {
+        least := least_of(T, n);
+        end := n;                                // the rows that are left
+        rounds: usize = 0;
+        bar := least;                            // what is nothing whatever is around it
+        while end > 0 {
+            // the rows at the end that nothing joins to those above
+            first := end - 1;
+            while first > 0 and !is_nothing(h, first, end, bar) { first -= 1 }
+            if first > 0 { h.at(first, first - 1)* = 0.0 }
+            if first + 1 >= end {
+                end = first;
+                rounds = 0;
+                bar = least;
+                continue;
+            }
+            (low:, high:) = (usize.from(0), n) if whole else (first, end);
+            if first + 2 >= end {
+                made := standard(h.at(first, first)*, h.at(first, first + 1)*, h.at(first + 1, first)*, h.at(first + 1, first + 1)*);
+                h.at(first, first)* = made.a;
+                h.at(first, first + 1)* = made.b;
+                h.at(first + 1, first)* = made.c;
+                h.at(first + 1, first + 1)* = made.d;
+                if whole {
+                    turn_two_rows(h, first, end, high, made.cosine, made.sine);
+                    turn_columns(h, first, low, first, made.cosine, made.sine);
+                }
+                if wide > 0 { turn_two_rows(q, first, 0, wide, made.cosine, made.sine) }
+                end = first;
+                rounds = 0;
+                bar = least;
+                continue;
+            }
+            rounds += 1;
+            // (An eigenvalue that is there several times comes out as several around it, as
+            // far away as a root of the last digit, and each round moves them by as much:
+            // it ends when one of them happens to fit. Of the few such blocks one in ten
+            // needs 100 rounds, and none ever needed 400.)
+            if rounds > 1000 {
+                return false;
+            }
+            if rounds == 20 or rounds == 60 or rounds == 120 {
+                // By now what is left beside a small diagonal may be nothing but the last
+                // digit of the largest number in these rows, or a few of them.
+                bar = math.max(least, largest(h, first, end) * epsilon(T) * (1.0 if rounds == 20 else 4.0 if rounds == 60 else 16.0));
+            }
+            // Two numbers near the last eigenvalues, by their sum and product: of the
+            // last two rows and columns, or others when that leads nowhere.
+            (a:, b:, c:, d:) = (h.at(end - 2, end - 2)*, h.at(end - 2, end - 1)*, h.at(end - 1, end - 2)*, h.at(end - 1, end - 1)*);
+            if rounds % 10 == 0 {
+                at := end - 1 if rounds % 20 == 10 else first + 1;
+                size := math.abs(h.at(at, at - 1)*) + (math.abs(h.at(end - 2, end - 3)*) if at == end - 1 else math.abs(h.at(first + 2, first + 1)*));
+                a = 0.75 * size + h.at(end - 1 if at == end - 1 else first, end - 1 if at == end - 1 else first)*;
+                (b, c, d) = (-0.4375 * size, size, a);
+            }
+            shifts := shifts_of(a, b, c, d);
+            // where to begin: below two small numbers in a row the ones above aren't
+            // touched
+            start := end - 3;
+            (x: T, y: T, z: T) = (0.0, 0.0, 0.0);
+            while true {
+                (x, y, z) = first_column(h, start, shifts);
+                size := math.abs(x) + math.abs(y) + math.abs(z);
+                (x, y, z) = (x / size, y / size, z / size) if size > 0.0 else (T.from(1.0), T.from(0.0), T.from(0.0));
+                if start == first {
+                    break;
+                }
+                (before:, here:, after:) = (h.at(start - 1, start - 1)*, h.at(start, start)*, h.at(start + 1, start + 1)*);
+                if math.abs(h.at(start, start - 1)*) * (math.abs(y) + math.abs(z)) <= epsilon(T) * math.abs(x) * (math.abs(before) + math.abs(here) + math.abs(after)) {
+                    break;
+                }
+                start -= 1;
+            }
+            for k: in start..end - 1 {
+                count := math.min(3, end - k);
+                if k > start {
+                    x = h.at(k, k - 1)*;
+                    y = h.at(k + 1, k - 1)*;
+                    z = h.at(k + 2, k - 1)* if count == 3 else 0.0;
+                }
+                (length:, t:, second:, third:) = reflect(x, y, z);
+                if k > start {
+                    h.at(k, k - 1)* = length;
+                    h.at(k + 1, k - 1)* = 0.0;
+                    if count == 3 { h.at(k + 2, k - 1)* = 0.0 }
+                } else if start > first {
+                    h.at(k, k - 1)* *= 1.0 - t;
+                }
+                if t == 0.0 { continue }
+                reflect_rows(h, k, count, k, high, t, second, third);
+                reflect_columns(h, k, count, low, math.min(k + 4, end), t, second, third);
+                if wide > 0 { reflect_rows(q, k, count, 0, wide, t, second, third) }
+            }
+        }
+        return true;
+    };
+}
+
+// Two numbers that are eigenvalues of a block of two: complex ones, or real ones.
+Shifts := proc(T: type) -> type {
+    return struct { real: [2]T, imaginary: [2]T };
+};
+
+with T: type {
+    // The eigenvalues of a block; of two real ones, twice the one closer to `d`.
+    shifts_of := proc(a: T, b: T, c: T, d: T) -> Shifts(T) {
+        size := math.abs(a) + math.abs(b) + math.abs(c) + math.abs(d);
+        if size == 0.0 {
+            return .{ .real = [0.0, 0.0], .imaginary = [0.0, 0.0] };
+        }
+        (p:, q:, r:, s:) = (a / size, b / size, c / size, d / size);
+        middle := (p + s) / 2.0;
+        square := (p - middle) * (s - middle) - q * r;
+        root := math.sqrt(math.abs(square));
+        if square >= 0.0 {
+            return .{ .real = [middle * size, middle * size], .imaginary = [root * size, -root * size] };
+        }
+        (one:, two:) = (middle + root, middle - root);
+        near := (one if math.abs(one - s) <= math.abs(two - s) else two) * size;
+        return .{ .real = [near, near], .imaginary = [0.0, 0.0] };
+    };
+
+    // A multiple of the first column of (h − one shift)(h − the other), from row k on:
+    // only three of its numbers aren't 0.
+    first_column := proc.inline(h: Square(T), k: usize, shifts: Shifts(T)) -> (T, T, T) {
+        (here:, below:) = (h.at(k, k)*, h.at(k + 1, k)*);
+        size := math.abs(here - shifts.real[1]) + math.abs(shifts.imaginary[1]) + math.abs(below);
+        if size == 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        part := below / size;
+        return (
+            part * h.at(k, k + 1)* + (here - shifts.real[0]) * ((here - shifts.real[1]) / size) - shifts.imaginary[0] * (shifts.imaginary[1] / size),
+            part * (here + h.at(k + 1, k + 1)* - shifts.real[0] - shifts.real[1]),
+            part * h.at(k + 2, k + 1)*,
+        );
+    };
+}

@@ -18,6 +18,7 @@ mistakes. This is what came out:
 | solve with a Hilbert matrix of 15, right answer all 1 | error | -922 to 702 | -1739 to 1321 | |
 | symmetric eigenvalues of (1 2, 3 4) | error | those of (1 3, 3 4) | right, the slow way | |
 | the same with a NaN above the diagonal | error | -0.85, 5.85 | error | |
+| eigenvalues of (1 2, 3 4), then of (0 -1, 1 0) | complex, complex | complex, complex | real, complex | |
 | a column plus a row | error | 3 by 3 | 3 by 3 with `.+` | |
 | 8 numbers plus 5 | error | error | error | reads past the end |
 | 0.1 added ten million times (f32), by row | 1000000.0 | 1000000.0 | 1088000 | 1087937 |
@@ -196,6 +197,46 @@ ten kinds of matrices: noise, all equal, numbers that double with each row until
 ends, values that come twice. The vectors are at right angles to within a few last
 digits times the number of rows in every one.
 
+### Eigenvalues of any matrix are complex
+
+A matrix that turns the plane leaves no direction as it is: its eigenvalues are ±i. In
+Julia the type of `eigvals(m)` depends on the numbers in `m`, `Float64` one day and
+`ComplexF64` the next. Here `m.eigen(a)` and `m.eigenvalues(a)` always give complex
+numbers, and `eigen_symmetric` real ones, because the caller knows that it is symmetric.
+
+They are sorted by their real and then by their imaginary parts, as in Julia: NumPy and
+SciPy give them in the order in which they were found. A vector has the length 1, and
+its first large item is a real number above 0, so that two programs get the same one.
+
+How it works:
+
+- **Rows and columns are weighed against each other first**, and what is a triangle already
+  is put aside. It is a gain nearly always: of 1954 matrices of numbers between 1e-15 and
+  1e15, in 66 of 100 the worst eigenvalue came out more than a hundred times as
+  precise with LAPACK's routines, and in 4 of 100 that much less. The harm is known for matrices
+  in which rounding errors stand where zeros should be. The weights go by the
+  lengths of rows and columns rather than by sums (James, Langou and Lowery
+  2014), and MATLAB's example of the harm comes out right (`test_hard`).
+- **Many chases follow each other closely**, and what they do together is written down in
+  one small matrix, so that nearly all the work is products of matrices. The end of the
+  matrix is solved on the side in each round, which finds eigenvalues long before the
+  numbers below the diagonal have vanished (Braman, Byers and Mathias 2002). LAPACK
+  works like this too, from 75 rows on.
+- **The vectors come from the triangle in blocks**, in real numbers also for complex
+  ones, and are multiplied at the end.
+
+Such an iteration may go round in circles, or stop at a wrong answer. Five faults were
+found by some forty million small matrices of a few whole numbers, of many equal
+eigenvalues, or with their transpose their negative, and fifty thousand large ones, held
+against sums that have to be right. Two of them: the smallest floats have hardly any
+digits, and a reflection made of them doesn't keep lengths; and an eigenvalue that is there
+several times is moved by every round as far as its copies are apart, so that it takes
+luck to find it, and patience. (The longest search took 250 rounds. After 1000 it is an
+error.) Those matrices are now in `tests/eigen_any_test.nox`.
+
+A matrix may have fewer directions than rows. As in the other libraries, some of the
+vectors are then the same but for rounding; `m.eigen(a)` doesn't say so.
+
 ### Fourier transforms without a planner
 
 FFTW, which Julia and most Fortran programs use, tries out many ways of doing a
@@ -343,6 +384,8 @@ One thread:
 | least squares, 1000 by 100 | 2.1 | 3.7 | 2.2 | |
 | eigenvalues and vectors, symmetric | 183 | 181 | 231 | |
 | eigenvalues alone, symmetric | 99 | 93 | 88 | |
+| eigenvalues and vectors, any matrix | 735 | 765 | 770 | |
+| eigenvalues alone, any matrix | 437 | 529 | 538 | |
 | singular values and vectors | 439 | 479 | 467 | |
 | singular values alone | 291 | 285 | 287 | |
 | singular values and vectors, 1000 by 100 | 5.2 | 5.7 | 5.4 | |
@@ -400,6 +443,8 @@ Four threads:
 | least squares, 1000 by 100 | 2.1 | 6.4 | 4.6 |
 | eigenvalues and vectors, symmetric | 122 | 87 | 162 |
 | eigenvalues alone, symmetric | 79 | 50 | 44 |
+| eigenvalues and vectors, any matrix | 486 | 605 | 596 |
+| eigenvalues alone, any matrix | 314 | 441 | 447 |
 | singular values and vectors | 298 | 300 | 270 |
 | singular values alone | 222 | 191 | 185 |
 | singular values and vectors, 1000 by 100 | 5.1 | 12.7 | 11.3 |
@@ -430,7 +475,8 @@ What is slower than it should be:
 
 ## What isn't there
 
-- eigenvalues of matrices that aren't symmetric: next
+- of a matrix that isn't symmetric: its Schur form, how much each eigenvalue hangs on the
+  digits of the matrix, eigenvalues between two matrices
 - distributions and tests, ranks, weights for each number, histograms of two
   variables, statistics that leave out NaNs
 - matrices of complex numbers beyond the Fourier transform: products, solving
