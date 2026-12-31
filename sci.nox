@@ -13,6 +13,8 @@ export {
     Histogram,
     Lu,
     Matrix,
+    Ode,
+    OdeOptions,
     Options,
     Part,
     Qr,
@@ -21,6 +23,8 @@ export {
     SymmetricEigen,
     Vector,
     npy,
+    ode_error,
+    solve_ode,
 }
 
 array := import("sci/array.nox");
@@ -39,6 +43,10 @@ Convolution := import("sci/convolve.nox").Convolution;
 Part := import("sci/convolve.nox").Part;
 Options := import("sci/multiply.nox").Options;
 Error := import("sci/errors.nox").Error;
+Ode := import("sci/ode.nox").Ode;
+OdeOptions := import("sci/ode.nox").OdeOptions;
+ode_error := import("sci/ode.nox").ode_error;
+solve_ode := import("sci/ode.nox").solve_ode;
 npy := import("sci/npy.nox");
 Fourier := import("sci/fourier_one.nox").Fourier;
 

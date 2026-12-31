@@ -42,3 +42,14 @@ say("1, 2, NaN, 9 between 0 and 4", lambda: np.histogram([1, 2, np.nan, 9], 4, (
 waves = np.sin(np.arange(1000.0))
 say("correlation with 0.1 everywhere", lambda: np.corrcoef(np.full(1000, 0.1), waves)[0, 1])
 say("covariance of 1000 days, 3 sensors", lambda: np.cov(np.outer(waves, [0, 1, 2])).shape)
+# (with SciPy)
+from scipy.integrate import solve_ivp
+
+def ode(f, start, end, **options):
+    s = solve_ivp(f, (0, end), start, **options)
+    return f"{s.y[0, -1]:.6g}" + ("" if s.success else f", success is False: {s.message}")
+
+say("spring after 100 turns, 1", lambda: ode(lambda t, y: [y[1], -y[0]], [1, 0], 200 * np.pi))
+say("1e-9 dying away, 6.738e-12", lambda: ode(lambda t, y: -y, [1e-9], 5))
+say("y' = y² until 2, ends at 1", lambda: ode(lambda t, y: y**2, [1], 2))
+say("relay by a stiff method, 0", lambda: ode(lambda t, y: [y[1], -1 if y[0] > 0 else 1], [0, 1], 40, method="Radau", rtol=1e-6, atol=1e-6))

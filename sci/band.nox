@@ -1,0 +1,294 @@
+// Systems of equations whose matrix has nothing but zeros away from its diagonal, with
+// real or with complex numbers: what the steps for stiff differential equations solve.
+// (Used inside sci only.)
+//
+// (Elimination with exchanged rows, as in LAPACK's `gbtrf`, but row by row.)
+
+export { Band, factor_on, solve_on }
+
+std := import("std.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+cpu := std.cpu;
+math := std.math;
+Vec := builtin.Vec;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+
+// A square matrix of `n` rows, with `below` lines of numbers below the diagonal and `above`
+// lines above it; the exchanges of rows add as many above as there are below.
+Band := struct {
+    n: usize = 0,
+    below: usize = 0,
+    above: usize = 0,
+    // number j of row i is at `i * step + j + shift`
+    step: usize = 0,
+    shift: usize = 0,
+    re: *mut []f64 = []mut&,
+    // of complex numbers, the imaginary parts
+    im: *mut []f64 = []mut&,
+    swaps: *mut []usize = []mut&,
+};
+
+Band.new := proc(a: Allocator, n: usize, below: usize, above: usize, is_complex: bool) -> Result(Error, Self) {
+    width := 2 * below + above + 1;
+    out: Self = .{ .n = n, .below = below, .above = above, .step = n };
+    size := n * n;
+    if width < n {
+        (out.step, out.shift, size) = (width - 1, below, n * width);
+    }
+    out.swaps = try a.alloc(usize, n);
+    @undo defer a.free(out.swaps);
+    memory := try a.alloc(f64, 2 * size if is_complex else size);
+    (out.re, out.im) = (memory[..size], memory[size..]);
+    break @undo;
+    return out;
+};
+
+Band.drop := proc(self: *mut Self, a: Allocator) {
+    // (an empty one, as `.{ }` makes, has no memory to give back)
+    if self*.n > 0 {
+        a.free(self*.swaps);
+        // (one piece of memory for both)
+        a.free(self*.re.ptr[0..self*.re.len + self*.im.len]);
+    }
+    self* = .{ };
+};
+
+Band.place := proc.inline(self: Self, i: usize, j: usize) -> usize {
+    return i * self.step + j + self.shift;
+};
+
+// Whether there is room for all numbers of each row.
+Band.is_full := proc.inline(self: Self) -> bool { return self.step == self.n };
+
+// Makes every number 0.
+Band.clear := proc(self: Self) {
+    for x: in self.re { x* = 0.0 }
+    for x: in self.im { x* = 0.0 }
+};
+
+// Takes the matrix apart, in its place. False when there is no solution, or it isn't one
+// of numbers.
+Band.factor := proc(self: Self) -> bool {
+    if self.n < 8 {
+        return factor_on(cpu.common, self);
+    }
+    switch cpu.best() {
+        .common => on: do { return factor_on(on, self) }
+        .avx2 => on: do { return factor_on(on, self) }
+        .avx512 => on: do { return factor_on(on, self) }
+    }
+};
+
+with level: compl cpu.Level {
+    factor_on := proc(on: cpu.On(level), self: Band) -> bool {
+        n := self.n;
+        is_complex := self.im.len > 0;
+        (re:, im:) = (self.re.ptr, self.im.ptr);
+        reach: usize = 0;                        // the last column a row above has numbers in
+        for k: in 0..n {
+            here := self.place(k, k);
+            last := math.min(n - 1, k + self.below);
+            // the largest number of the column is what the rest is divided by
+            (best:, most:) = (k, 0.0);
+            for i: in k..last + 1 {
+                at := self.place(i, k);
+                size := math.abs(re[at]*);
+                if is_complex { size += math.abs(im[at]*) }
+                if size > most { (best, most) = (i, size) }
+            }
+            self.swaps[k]* = best;
+            if !(most > 0.0 and most < f64.inf) {
+                return false;
+            }
+            reach = math.max(reach, math.min(n - 1, best + self.above));
+            count := reach - k;
+            if best != k {
+                // (in a full matrix also what the rows were made with: `solve` goes by rows there)
+                left := k if self.is_full() else 0;
+                (p:, q:, all:) = (here - left, self.place(best, k) - left, left + count + 1);
+                for j: in 0..all { (re[p + j]*, re[q + j]*) = (re[q + j]*, re[p + j]*) }
+                if is_complex {
+                    for j: in 0..all { (im[p + j]*, im[q + j]*) = (im[q + j]*, im[p + j]*) }
+                }
+            }
+            if is_complex {
+                // one over it, by its larger part first
+                (x:, y:) = (re[here]*, im[here]*);
+                (p: f64, q: f64) = (0.0, 0.0);
+                if math.abs(x) >= math.abs(y) {
+                    r := y / x;
+                    p = 1.0 / (x + y * r);
+                    q = -r * p;
+                } else {
+                    r := x / y;
+                    q = -1.0 / (y + x * r);
+                    p = -r * q;
+                }
+                (re[here]*, im[here]*) = (p, q);
+                for i: in k + 1..last + 1 {
+                    at := self.place(i, k);
+                    (u:, v:) = (re[at]*, im[at]*);
+                    if u == 0.0 and v == 0.0 { continue }
+                    (c:, s:) = (u * p - v * q, u * q + v * p);
+                    (re[at]*, im[at]*) = (c, s);
+                    take_complex(on, re + at + 1, im + at + 1, re + here + 1, im + here + 1, c, s, count);
+                }
+            } else {
+                p := 1.0 / re[here]*;
+                re[here]* = p;
+                for i: in k + 1..last + 1 {
+                    at := self.place(i, k);
+                    if re[at]* == 0.0 { continue }
+                    c := re[at]* * p;
+                    re[at]* = c;
+                    take(on, re + at + 1, re + here + 1, c, count);
+                }
+            }
+        }
+        return true;
+    };
+
+    // y - c · x takes the place of y.
+    take := proc.inline(_on: cpu.On(level), y: [*mut]f64, x: [*]f64, c: f64, n: usize) {
+        L := cpu.On(level).lanes(f64);
+        V := Vec(L, f64);
+        each := V.splat(c);
+        at: usize = 0;
+        while at + L <= n {
+            (V.from(y[at..at + L]) - each * V.from(x[at..at + L])).store(y[at..at + L]);
+            at += L;
+        }
+        while at < n {
+            y[at]* -= c * x[at]*;
+            at += 1;
+        }
+    };
+
+    take_complex := proc.inline(_on: cpu.On(level), yr: [*mut]f64, yi: [*mut]f64, xr: [*]f64, xi: [*]f64, c: f64, s: f64, n: usize) {
+        L := cpu.On(level).lanes(f64);
+        V := Vec(L, f64);
+        (cc:, ss:) = (V.splat(c), V.splat(s));
+        at: usize = 0;
+        while at + L <= n {
+            (p:, q:) = (V.from(xr[at..at + L]), V.from(xi[at..at + L]));
+            (V.from(yr[at..at + L]) - (cc * p - ss * q)).store(yr[at..at + L]);
+            (V.from(yi[at..at + L]) - (cc * q + ss * p)).store(yi[at..at + L]);
+            at += L;
+        }
+        while at < n {
+            (p:, q:) = (xr[at]*, xi[at]*);
+            yr[at]* -= c * p - s * q;
+            yi[at]* -= c * q + s * p;
+            at += 1;
+        }
+    };
+}
+
+// Puts the solution in the place of the right side `b`, or of `b` + i·`c`.
+Band.solve := proc(self: Self, b: *mut []f64, c: *mut []f64) {
+    if self.below + self.above < 16 {
+        solve_on(cpu.common, self, b, c);
+        return;
+    }
+    switch cpu.best() {
+        .common => on: do { solve_on(on, self, b, c) }
+        .avx2 => on: do { solve_on(on, self, b, c) }
+        .avx512 => on: do { solve_on(on, self, b, c) }
+    }
+};
+
+with level: compl cpu.Level {
+    solve_on := proc(on: cpu.On(level), self: Band, b: *mut []f64, c: *mut []f64) {
+        n := self.n;
+        (re:, im:) = (self.re.ptr, self.im.ptr);
+        is_complex := self.im.len > 0;
+        if self.is_full() {
+            for p: in self.swaps, k: in 0.. {
+                if p* != k { std.mem.swap(b[k], b[p*]) }
+                if p* != k and is_complex { std.mem.swap(c[k], c[p*]) }
+            }
+            for i: in 1..n {
+                at := self.place(i, 0);
+                if is_complex {
+                    (x:, y:) = dot_complex(on, re + at, im + at, b.ptr, c.ptr, i);
+                    b[i]* -= x;
+                    c[i]* -= y;
+                } else { b[i]* -= dot(on, re + at, b.ptr, i) }
+            }
+        } else {
+            for k: in 0..n {
+                p := self.swaps[k]*;
+                last := math.min(n - 1, k + self.below);
+                if p != k { std.mem.swap(b[k], b[p]) }
+                x := b[k]*;
+                if is_complex {
+                    if p != k { std.mem.swap(c[k], c[p]) }
+                    y := c[k]*;
+                    for i: in k + 1..last + 1 {
+                        at := self.place(i, k);
+                        b[i]* -= re[at]* * x - im[at]* * y;
+                        c[i]* -= re[at]* * y + im[at]* * x;
+                    }
+                } else {
+                    for i: in k + 1..last + 1 { b[i]* -= re[self.place(i, k)]* * x }
+                }
+            }
+        }
+        for k: in 0..n by -1 {
+            count := math.min(n - 1, k + self.above + self.below) - k;
+            at := self.place(k, k);
+            if is_complex {
+                (u:, v:) = dot_complex(on, re + at + 1, im + at + 1, b.ptr + k + 1, c.ptr + k + 1, count);
+                (x:, y:) = (b[k]* - u, c[k]* - v);
+                (p:, q:) = (re[at]*, im[at]*);
+                (b[k]*, c[k]*) = (x * p - y * q, x * q + y * p);
+            } else { b[k]* = (b[k]* - dot(on, re + at + 1, b.ptr + k + 1, count)) * re[at]* }
+        }
+    };
+
+    dot := proc.inline(_on: cpu.On(level), x: [*]f64, y: [*]f64, n: usize) -> f64 {
+        L := cpu.On(level).lanes(f64);
+        V := Vec(L, f64);
+        at: usize = 0;
+        sum := 0.0;
+        if n >= 16 {
+            sums := V.splat(0.0);
+            while at + L <= n {
+                sums += V.from(x[at..at + L]) * V.from(y[at..at + L]);
+                at += L;
+            }
+            sum = sums.sum();
+        }
+        while at < n {
+            sum += x[at]* * y[at]*;
+            at += 1;
+        }
+        return sum;
+    };
+
+    dot_complex := proc.inline(_on: cpu.On(level), xr: [*]f64, xi: [*]f64, yr: [*]f64, yi: [*]f64, n: usize) -> (f64, f64) {
+        L := cpu.On(level).lanes(f64);
+        V := Vec(L, f64);
+        at: usize = 0;
+        (re:, im:) = (0.0, 0.0);
+        if n >= 16 {
+            (res:, ims:) = (V.splat(0.0), V.splat(0.0));
+            while at + L <= n {
+                (a:, b:, p:, q:) = (V.from(xr[at..at + L]), V.from(xi[at..at + L]), V.from(yr[at..at + L]), V.from(yi[at..at + L]));
+                res += a * p - b * q;
+                ims += a * q + b * p;
+                at += L;
+            }
+            (re, im) = (res.sum(), ims.sum());
+        }
+        while at < n {
+            re += xr[at]* * yr[at]* - xi[at]* * yi[at]*;
+            im += xr[at]* * yi[at]* + xi[at]* * yr[at]*;
+            at += 1;
+        }
+        return (re, im);
+    };
+}

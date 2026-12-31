@@ -1,0 +1,465 @@
+// Steps for stiff differential equations, whose rates would drive back at once what is a
+// little off the answer: the method of Radau IIA with 5 stages, of order 9, as Hairer and
+// Wanner take it apart (Stiff differential equations solved by Radau methods, 1999).
+// (Used inside sci only.)
+//
+// Each step solves a system of 5 · n equations by turns that take a real system of n
+// equations and two complex ones, whose matrices stay as they are for several steps where
+// possible.
+
+export { Inside, Stiff, Tried }
+
+std := import("std.nox");
+band := import("band.nox");
+errors := import("errors.nox");
+slopes := import("ode_slopes.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Band := band.Band;
+Slopes := slopes.Slopes;
+Result := std.Result;
+Error := errors.Error;
+
+STAGES := 5;
+// When the stages are, as parts of the step.
+WHEN: [STAGES]f64 = [0.05710419611451768, 0.2768430136381238, 0.5835904323689168, 0.8602401356562195, 1.0];
+// The way each stage goes from the start of the step is a mix of 5 ways that don't
+// disturb each other: these are the mixes, and how to get back.
+FROM_WAYS: [STAGES][STAGES]f64 = [
+    [0.013576867344947943, -0.011478515255229515, 0.01401985889287541, -0.010242047817908826, -0.04767387729029572],
+    [0.0016179004017190875, -0.007668830749180163, -0.024708578426518527, 0.05017286451737106, 0.09433181918161143],
+    [0.07915785334744721, 0.01939846399882895, -0.08180035370375117, -0.23053953404341795, -0.1027030453801259],
+    [0.41225608268046143, 0.40760117128019907, -0.19968242788680252, 0.37789390224886127, -0.46674413033249434],
+    [1.0, 1.0, 0.0, 1.0, 0.0],
+];
+TO_WAYS: [STAGES][STAGES]f64 = [
+    [27.697693775684087, 12.783337911304406, 3.20848938671343, -0.9514904122489162, 0.7415504960259897],
+    [-33.041880213519, -17.376953479063566, -0.17212906325400557, -0.09916977798254265, 0.5312281158383066],
+    [8.611443979875292, -9.699991409528808, -1.9147286396968743, -2.41869200608494, 1.0474634879353375],
+    [5.344186437834912, 4.593615567759161, -3.0363603234594243, 1.050660190231459, -0.27277861186429625],
+    [-3.748059807439805, 3.984965736343885, 1.0444156416080188, -1.1840985681379486, 0.44991777015678036],
+];
+// The first way grows alone, by this much; the others in pairs, as complex numbers.
+GAMMA := 6.2867047517292765;
+PAIRS: [2](f64, f64) = [(5.70095329867179, -3.2102656003085497), (3.655694325463572, -6.543736899360077)];
+// The step without what a method of order 5 would do, as a mix of the stages.
+APART: [STAGES]f64 = [-27.78093394406464, 3.641478498049213, -1.2525477211691187, 0.5920031671845428, -0.2];
+LEFT_ALONE := 1.4744419479497828;
+LEFT_PAIRS: [2](f64, f64) = [(-0.04878464243773994, 1.120871335964703), (-0.4384363315371514, -0.0155992082891)];
+// The way through the start and all stages as a polynomial: what the stages say about its
+// fifth power, and about the fourth, for the first and for the last five of the six places.
+// (Divided differences.)
+FIFTH: [STAGES]f64 = [199.88739542347738, -127.022853068795, 92.102833136133196, -64.167375490815573, 25.2];
+FOURTH: [2][STAGES]f64 = [
+    [-188.47298639439499, 91.857463624317189, -38.352500923815027, 8.9680236938928102, 0.0],
+    [11.414409029082396, -35.165389444477809, 53.750332212318169, -55.199351796922763, 25.2],
+];
+// At most so many turns until the stages fit each other.
+TURNS := 12;
+
+// The rates at a time, for the numbers there.
+Rates := proc(t: f64, y: *[]f64, rates: *mut []f64);
+
+// Whether the numbers inside of a step will be asked for: no, not yet, or yes.
+Inside := union { no:, maybe:, needed: };
+
+// What came of a step: whether it may stay, and the size of the next one, or of the
+// same once more. `inside` is the size at which the numbers inside of a step would be as
+// exact as those at its end.
+Tried := struct { is_good: bool, next: f64, inside: f64 = f64.inf };
+
+Stiff := struct {
+    n: usize = 0,
+    slopes: Slopes = .{ },
+    // the three systems, taken apart for steps of the size `made_for` (with its sign), 0 for none
+    alone: Band = .{ },
+    pairs: [2]Band = [.{ }, .{ }],
+    made_for: f64 = 0.0,
+    // the slopes are those at the start of this step; how fast the turns went the last time
+    is_fresh: bool = false,
+    pace: f64 = 1.0,
+    // each has a row for every stage: how far it is from the start, the same as a mix of
+    // ways, and the rates
+    ways_out: *mut []f64 = []mut&,
+    mixed: *mut []f64 = []mut&,
+    rates: *mut []f64 = []mut&,
+    // the last step that was taken: its size (0 for none), how far off it was, and its `ways_out`
+    size: f64 = 0.0,
+    off: f64 = 1.0,
+    before: *mut []f64 = []mut&,
+    room: *mut []f64 = []mut&,
+    memory: *mut []f64 = []mut&,
+};
+
+Stiff.new := proc(a: Allocator, n: usize) -> Result(Error, Self) {
+    out: Self = .{ .n = n };
+    @undo defer out mut&.drop(a);
+    out.slopes = try Slopes.new(a, n);
+    out.memory = try a.alloc(f64, (4 * STAGES + 8) * n);
+    for x: in out.memory { x* = 0.0 }
+    size := STAGES * n;
+    (out.ways_out, out.mixed, out.rates, out.before) = (out.memory[..size], out.memory[size..2 * size], out.memory[2 * size..3 * size], out.memory[3 * size..4 * size]);
+    out.room = out.memory[4 * size..];
+    break @undo;
+    return out;
+};
+
+Stiff.drop := proc(self: *mut Self, a: Allocator) {
+    self*.slopes mut&.drop(a);
+    self*.alone mut&.drop(a);
+    for p: in self*.pairs mut& { p.drop(a) }
+    if self*.memory.len > 0 { a.free(self*.memory) }
+    self* = .{ };
+};
+
+// What came before doesn't matter any more: the numbers were changed.
+Stiff.forget := proc(self: *mut Self) {
+    (self*.size, self*.is_fresh, self*.pace) = (0.0, false, 1.0);
+};
+
+// Makes the systems for steps of the size `h`. False when they have no solution.
+Stiff.prepare := proc(self: *mut Self, a: Allocator, h: f64) -> Result(Error, bool) {
+    s := self*.slopes&;
+    if self*.alone.n != self*.n or self*.alone.below != s*.below or self*.alone.above != s*.above {
+        self*.alone mut&.drop(a);
+        for p: in self*.pairs mut& { p.drop(a) }
+        self*.alone = try Band.new(a, self*.n, s*.below, s*.above, false);
+        for p: in self*.pairs mut& { p* = try Band.new(a, self*.n, s*.below, s*.above, true) }
+    }
+    self*.made_for = 0.0;
+    fill(self*.alone, s*, GAMMA / h, 0.0);
+    if !self*.alone.factor() {
+        return false;
+    }
+    for p: in self*.pairs&, k: in 0.. {
+        (re:, im:) = PAIRS[k];
+        fill(p*, s*, re / h, im / h);
+        if !p*.factor() {
+            return false;
+        }
+    }
+    self*.made_for = h;
+    return true;
+};
+
+// m = re + i·im on the diagonal, less the slopes.
+fill := proc(m: Band, s: Slopes, re: f64, im: f64) {
+    m.clear();
+    for j: in 0..s.n {
+        q := usize.from(s.place[j]*);
+        for at: in s.starts[j]*..s.starts[j + 1]* { m.re[m.place(usize.from(s.place[s.rows.elems[at]*]*), q)]* = -s.values.elems[at]* }
+        m.re[m.place(q, q)]* += re;
+        if im != 0.0 { m.im[m.place(q, q)]* = im }
+    }
+};
+
+// Solves one of the systems for `b` (and `c`), whose numbers are in the order of the equations.
+Stiff.solve := proc(self: *mut Self, m: Band, b: *mut []f64, c: *mut []f64) {
+    n := self*.n;
+    place := self*.slopes.place;
+    (p:, q:) = (self*.room[..n], self*.room[n..2 * n]);
+    for x: in b, to: in place { p[to*]* = x* }
+    for x: in c, to: in place { q[to*]* = x* }
+    m.solve(p, q);
+    for x: in b, to: in place { x* = p[to*]* }
+    for x: in c, to: in place { x* = q[to*]* }
+};
+
+// The weight of each stage for the way from the start to a part `x` of the step: the one
+// polynomial through all of them and the start.
+weights_at := proc(x: f64) -> [STAGES]f64 {
+    out: [STAGES]f64 = [0.0].repeat(STAGES);
+    for i: in 0..STAGES {
+        w := x / WHEN[i];
+        for j: in 0..STAGES {
+            if j != i { w *= (x - WHEN[j]) / (WHEN[i] - WHEN[j]) }
+        }
+        out[i] = w;
+    }
+    return out;
+};
+
+// out = from + the stages of the last step at a part `x` of it.
+Stiff.inside := proc(self: *Self, x: f64, from: *[]f64, out: *mut []f64) {
+    n := self*.n;
+    weights := weights_at(x);
+    for i: in 0..n {
+        sum := 0.0;
+        for k: in 0..STAGES { sum += weights[k] * self*.before[k * n + i]* }
+        out[i]* = from[i]* + sum;
+    }
+};
+
+// to = the rows of `from` mixed.
+mix := proc(table: *[STAGES][STAGES]f64, to: *mut []f64, from: *[]f64, n: usize) {
+    for k: in 0..STAGES {
+        w := table*[k];
+        (r0:, r1:, r2:, r3:, r4:) = (from[..n], from[n..2 * n], from[2 * n..3 * n], from[3 * n..4 * n], from[4 * n..5 * n]);
+        for x: in to[k * n..(k + 1) * n], p0: in r0, p1: in r1, p2: in r2, p3: in r3, p4: in r4 { x* = w[0] * p0* + w[1] * p1* + w[2] * p2* + w[3] * p3* + w[4] * p4* }
+    }
+};
+
+// How far the numbers inside of the step may be off, for what is `allowed`. The way there is
+// a polynomial of degree 5, so what is missing is a sixth power: about as much less than the
+// fifth as that is less than the fourth.
+Stiff.inside_off := proc(self: *Self, z: *[]f64, allowed: *[]f64) -> f64 {
+    n := self*.n;
+    // the largest of `x · (x - WHEN[0]) · … · (x - WHEN[4])` for x from 0 to 1
+    MOST := 1.147e-3;
+    (squares:, products:, worst:) = (0.0, 0.0, 0.0);
+    typical := f64.inf;
+    for round: in 0..2 {
+        for i: in 0..n {
+            (p:, q:, r:) = (0.0, 0.0, 0.0);
+            for k: in 0..STAGES {
+                x := z[k * n + i]*;
+                p += FIFTH[k] * x;
+                q += FOURTH[0][k] * x;
+                r += FOURTH[1][k] * x;
+            }
+            if p == 0.0 { continue }
+            fifth := math.abs(p) / allowed[i]*;
+            fourth := math.max(math.abs(q), math.abs(r)) / allowed[i]*;
+            if round == 0 {
+                squares += fifth * fifth;
+                products += fifth * fourth;
+            } else {
+                // (a fourth power may be 0 by chance: then the other numbers say how much less)
+                worst = math.max(worst, MOST * fifth * math.min(fifth / fourth, 2.0 * typical));
+            }
+        }
+        typical = squares / products;
+    }
+    return worst;
+};
+
+// How far off the numbers at the end of the step are, for what is `allowed`.
+//
+// The way through the stages obeys the equation at each of them, and in between it is off by
+// `d · (x - WHEN[0]) · … · (x - WHEN[4])`. At the start, x = 0, that is known without asking for rates
+// once more: `defect`. What it does until the end, where the slopes are J, is
+// `h · ∫ (x - WHEN[0]) · … · exp(h·J·(1 - x)) dx · d`: hardly anything for small h·J (its fourth power),
+// so that the method is one of order 9, and much more for large ones, where that order isn't
+// reached. This is that integral as a sum over the three systems, right to 5% up to h·J = 3.
+Stiff.truly_off := proc(self: *mut Self, h: f64, defect: *[]f64, z: *[]f64, allowed: *[]f64) -> f64 {
+    n := self*.n;
+    (sum:, re:, im:) = (self*.room[4 * n..5 * n], self*.room[5 * n..6 * n], self*.room[6 * n..7 * n]);
+    alone := self*.room[7 * n..];
+    std.mem.copy(alone, defect);
+    self.solve(self*.alone, alone, []mut&);
+    for s: in sum, r: in alone { s* = LEFT_ALONE * r* }
+    for m: in self*.pairs&, k: in 0.. {
+        std.mem.copy(re, defect);
+        for i: in im { i* = 0.0 }
+        self.solve(m*, re, im);
+        for s: in sum, r: in re, i: in im { s* += 2.0 * (LEFT_PAIRS[k].0 * r* - LEFT_PAIRS[k].1 * i*) }
+    }
+    // (Once more through the first: that makes it right for what is driven back fast too, where
+    // `defect` holds mostly what the numbers at the start were off.)
+    self.solve(self*.alone, sum, []mut&);
+    for s: in sum { s* *= GAMMA / h }
+    out := largest_part(sum, allowed);
+    // and what the slopes don't say: how much of the tenth power there is
+    for i: in 0..n {
+        (p:, q:, r:) = (0.0, 0.0, 0.0);
+        for k: in 0..STAGES {
+            x := z[k * n + i]*;
+            p += FIFTH[k] * x;
+            q += FOURTH[0][k] * x;
+            r += FOURTH[1][k] * x;
+        }
+        if p == 0.0 { continue }
+        less := math.min(math.abs(p) / math.max(math.abs(q), math.abs(r)), 1.0);
+        out = math.max(out, 4e-4 * less * less * less * less * GAMMA * math.abs(alone[i]*) / allowed[i]*);
+    }
+    return out;
+};
+
+// Tries one step of the size `h` from `y` at `t`; `now` are the rates `just_after`, and `is_near` says
+// that they may jump close by. `last` is the time of
+// what is at its end, `allowed` how far each number may be off, `new` where it leads. The numbers
+// inside of the step may be off by the part `strict` of that; `inside` says whether it matters.
+Stiff.step := proc(
+    self: *mut Self,
+    a: Allocator,
+    rates: Rates,
+    just_after: f64,
+    is_near: bool,
+    t: f64,
+    h: f64,
+    last: f64,
+    y: *[]f64,
+    now: *[]f64,
+    sizes: *[]f64,
+    allowed: *[]f64,
+    enough: f64,
+    strict: f64,
+    inside: Inside,
+    new: *mut []f64,
+    asked: *mut usize,
+) -> Result(Error, Tried) {
+    n := self*.n;
+    if !self*.slopes.is_known or !self*.is_fresh and self*.pace > 0.001 {
+        asked* += try self*.slopes mut&.measure_both(a, rates, just_after, y, now, sizes) if is_near or self*.size == 0.0 else try self*.slopes mut&.measure(a, rates, just_after, y, now, sizes);
+        self*.is_fresh = true;
+        self*.made_for = 0.0;
+        // (What a turn leaves to do isn't known then. Slopes that are far too large, measured over
+        // a jump, make every turn a small one, as if it were done.)
+        self*.pace = 1.0;
+    }
+    // (their last digits don't matter: the turns only get a little slower)
+    if math.abs(self*.made_for - h) > 1e-3 * math.abs(h) {
+        if !(try self.prepare(a, h)) {
+            return .{ .is_good = false, .next = math.abs(h) / 2.0 };
+        }
+    }
+
+    // where the last step would have gone on to
+    z := self*.ways_out;
+    if self*.size == 0.0 {
+        for x: in z { x* = 0.0 }
+    } else {
+        end := self*.before[(STAGES - 1) * n..];
+        for k: in 0..STAGES {
+            w := weights_at(1.0 + WHEN[k] * h / self*.size);
+            for i: in 0..n {
+                sum := 0.0;
+                for j: in 0..STAGES { sum += w[j] * self*.before[j * n + i]* }
+                z[k * n + i]* = sum - end[i]*;
+            }
+        }
+    }
+    w := self*.mixed;
+    mix(TO_WAYS&, w, z, n);
+
+    (length_before:, pace:, left:) = (0.0, self*.pace, 0.0);
+    turn: usize = 0;
+    is_done := false;
+    while turn < TURNS {
+        // the rates of the stages as they are now, and what is missing
+        for k: in 0..STAGES {
+            for x: in new, p: in y, q: in z[k * n..(k + 1) * n] { x* = p* + q* }
+            rates(last if k == STAGES - 1 else t + WHEN[k] * h, new, self*.rates[k * n..(k + 1) * n]);
+        }
+        asked* += STAGES;
+        turn += 1;
+        r := z;                                  // (made anew below)
+        mix(TO_WAYS&, r, self*.rates, n);
+        for x: in r[..n], p: in w[..n] { x* -= GAMMA / h * p* }
+        self.solve(self*.alone, r[..n], []mut&);
+        for m: in self*.pairs&, k: in 0.. {
+            (re:, im:) = (PAIRS[k].0 / h, PAIRS[k].1 / h);
+            (first:, second:) = ((1 + 2 * k) * n, (2 + 2 * k) * n);
+            for x: in r[first..first + n], u: in r[second..second + n], p: in w[first..first + n], q: in w[second..second + n] {
+                x* -= re * p* - im * q*;
+                u* -= re * q* + im * p*;
+            }
+            self.solve(m*, r[first..first + n], r[second..second + n]);
+        }
+        length := 0.0;
+        for k: in 0..STAGES { length = math.max(length, largest_part(r[k * n..(k + 1) * n], allowed)) }
+        if !(length < f64.inf) {
+            break;
+        }
+        for x: in w, d: in r { x* += d* }
+        mix(FROM_WAYS&, z, w, n);
+        if turn > 1 {
+            ratio := length / length_before;
+            pace = ratio if turn == 2 else math.max(ratio, math.sqrt(pace * ratio));
+            if pace >= 0.99 {
+                break;
+            }
+            left = pace / (1.0 - pace) * length;
+            // whether the turns that are left can be enough
+            if left * math.pow(pace, f64.from(TURNS - turn)) > enough and left > enough {
+                break;
+            }
+        } else {
+            left = length * math.max(pace, 1e-3) if pace < 1.0 else f64.inf;
+        }
+        length_before = length;
+        // (a first turn that came from far away makes the second one look small)
+        if (left <= enough and (length <= 1.0 or turn > 2)) or length == 0.0 {
+            is_done = true;
+            break;
+        }
+    }
+    self*.pace = pace if turn > 1 else self*.pace;
+    if !is_done {
+        // with the slopes of here, then with a shorter step
+        self*.pace = 1.0;
+        if self*.is_fresh {
+            return .{ .is_good = false, .next = math.abs(h) / 2.0 };
+        }
+        return .{ .is_good = false, .next = math.abs(h) };
+    }
+
+    // how far off
+    for x: in new, p: in y, q: in z[4 * n..] { x* = p* + q* }
+    off := self*.room[2 * n..3 * n];
+    mixed := self*.room[3 * n..4 * n];
+    for i: in 0..n {
+        sum := 0.0;
+        for k: in 0..STAGES { sum += APART[k] * z[k * n + i]* }
+        mixed[i]* = sum / h;
+        off[i]* = now[i]* + mixed[i]*;
+    }
+    truly := self.truly_off(h, off, z, allowed) / strict;
+    self.solve(self*.alone, off, []mut&);
+    worst := largest_part(off, allowed);
+    if worst >= 1.0 and self*.size == 0.0 {
+        // (once more: at the start of something that dies away fast it is too large)
+        for x: in off, p: in y { x* += p* }
+        rates(t, off, self*.rates[..n]);
+        asked* += 1;
+        for x: in off, p: in self*.rates[..n], q: in mixed { x* = p* + q* }
+        self.solve(self*.alone, off, []mut&);
+        worst = largest_part(off, allowed);
+    }
+    if !(worst < f64.inf) {
+        return .{ .is_good = false, .next = math.abs(h) / 10.0 };
+    }
+    // (To the 0.75, as if it were of the same order as the other; five times, since it is a guess.)
+    worst = math.max(worst, math.pow(5.0 * truly, 0.75));
+    worst = math.max(worst, 1e-10);
+    // (a step that took many turns shouldn't have been longer)
+    careful := math.min(0.9, 0.9 * f64.from(1 + 2 * TURNS) / f64.from(turn + 2 * TURNS));
+    factor := math.min(8.0, math.max(0.125, careful * math.pow(worst, -1.0 / 6.0)));
+    if worst >= 1.0 {
+        return .{ .is_good = false, .next = math.abs(h) * (math.min(factor, 0.9) if self*.size != 0.0 else 0.1) };
+    }
+    good_inside := f64.inf;
+    if inside != .no {
+        part := self.inside_off(z, allowed) / strict;
+        good_inside = math.abs(h) * math.min(8.0, 0.8 * math.pow(math.max(part, 1e-10), -1.0 / 6.0));
+        if part > 2.0 and inside == .needed {
+            return .{ .is_good = false, .next = math.max(good_inside, 0.05 * math.abs(h)), .inside = good_inside };
+        }
+    }
+    if self*.size != 0.0 {
+        // (Gustafsson 1991: the steps so far say how the next one will be)
+        trend := careful * math.abs(h / self*.size) * math.pow(self*.off / (worst * worst), 1.0 / 6.0);
+        factor = math.min(factor, math.max(0.125, trend));
+    }
+    self*.size = h;
+    self*.off = math.max(worst, 0.01);
+    self*.is_fresh = false;
+    std.mem.copy(self*.before, z);
+    // the systems are good for about the same size
+    if factor >= 1.0 and factor <= 1.2 { factor = 1.0 }
+    return .{ .is_good = true, .next = math.abs(h) * factor, .inside = good_inside };
+};
+
+// The most that a number is off, for what is allowed; infinite where one isn't a number.
+largest_part := proc(off: *[]f64, allowed: *[]f64) -> f64 {
+    out := 0.0;
+    for x: in off, ok: in allowed {
+        if x* == 0.0 { continue }
+        part := math.abs(x*) / ok*;
+        if !(part < f64.inf) {
+            return f64.inf;
+        }
+        out = math.max(out, part);
+    }
+    return out;
+};

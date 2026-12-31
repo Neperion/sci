@@ -1,0 +1,99 @@
+// Which rates change with which numbers, and how much, found by asking for the rates.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+Slopes := import("../sci/ode_slopes.nox").Slopes;
+
+// Heat in a square: each place gives some to its four neighbours, all of them as warm to begin
+// with, so that a difference stays as it is when both are moved alike.
+SIDE := 40;
+square := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+    for i: in 0..SIDE {
+        for j: in 0..SIDE {
+            at := i * SIDE + j;
+            r[at]* = 0.0;
+            for near: in neighbours(at) {
+                if near? => k: { r[at]* += (y[k]* - y[at]*) * f64.from(1 + k % 5) }
+            }
+            // (and this one comes in only once `y[0]` isn't 0 any more)
+            r[at]* += y[0]* * y[(at * 37 + 5) % y.len]*;
+        }
+    }
+};
+
+neighbours := proc(at: usize) -> [4]?usize {
+    (i:, j:) = (at / SIDE, at % SIDE);
+    out: [4]?usize = [null, null, null, null];
+    if i > 0 { out[0] = at - SIDE }
+    if i + 1 < SIDE { out[1] = at + SIDE }
+    if j > 0 { out[2] = at - 1 }
+    if j + 1 < SIDE { out[3] = at + 1 }
+    return out;
+};
+
+// How rate `i` of the square changes with number `j`.
+slope := proc(y: *[]f64, i: usize, j: usize) -> f64 {
+    out := 0.0;
+    for near: in neighbours(i) {
+        if near? => k: {
+            if k == j { out += f64.from(1 + k % 5) }
+            if i == j { out -= f64.from(1 + k % 5) }
+        }
+    }
+    other := (i * 37 + 5) % y.len;
+    if other == j { out += y[0]* }
+    if j == 0 { out += y[other]* }
+    return out;
+};
+
+test_square := proc() -> Result(sci.Error) {
+    a := std.testing.allocator;
+    N := SIDE * SIDE;
+    s := try Slopes.new(a, N);
+    defer s mut&.drop(a);
+    (now: [N]f64, sizes: [N]f64) = ([0.0].repeat(N), [1.0].repeat(N));
+    y: [N]f64 = [1.0].repeat(N);
+    y[0] = 0.0;
+    // the second time there are more slopes than it knows of; the third time none are new
+    for turn: in 0..3 {
+        square(0.0, y&, now mut&);
+        asked := try s mut&.measure(a, square, 0.0, y&, now&, sizes&);
+        assert(asked < ([150, 400, 60][turn]));
+        for j: in 0..N {
+            column: [N]f64 = [0.0].repeat(N);
+            for at: in s.starts[j]*..s.starts[j + 1]* {
+                i := s.rows.elems[at]*;
+                assert(at == s.starts[j]* or s.rows.elems[at - 1]* < i);
+                column[i] = s.values.elems[at]*;
+            }
+            for i: in 0..N { assert(std.math.abs(column[i] - slope(y&, i, j)) < 1e-6) }
+        }
+        y[0] = 0.5;
+    }
+    return .ok;
+};
+
+// Where every rate has to do with every number it gives that up soon.
+test_all := proc() -> Result(sci.Error) {
+    a := std.testing.allocator;
+    N := 500;
+    mean := proc(_t: f64, y: *[]f64, r: *mut []f64) {
+        sum := 0.0;
+        for x: in y, k: in 0.. { sum += x* * f64.from(k % 7) }
+        for x: in r, k: in 0.. { x* = sum * f64.from(k % 3 + 1) }
+    };
+    s := try Slopes.new(a, N);
+    defer s mut&.drop(a);
+    (now: [N]f64, sizes: [N]f64) = ([0.0].repeat(N), [1.0].repeat(N));
+    y: [N]f64 = [1.0].repeat(N);
+    mean(0.0, y&, now mut&);
+    asked := try s mut&.measure(a, mean, 0.0, y&, now&, sizes&);
+    assert(asked <= N + N / 4);
+    for j: in 0..N {
+        for at: in s.starts[j]*..s.starts[j + 1]* {
+            i := s.rows.elems[at]*;
+            assert(std.math.abs(s.values.elems[at]* - f64.from((j % 7) * (i % 3 + 1))) < 1e-4);
+        }
+    }
+    return .ok;
+};

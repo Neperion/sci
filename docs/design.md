@@ -29,6 +29,17 @@ mistakes. This is what came out:
 | a product written over a part of its own operand | error | right | **wrong** | not checked |
 | a part of an array copied onto itself, one further | error | right | right | not checked |
 
+And with differential equations (SciPy's `solve_ivp`, Julia's DifferentialEquations.jl, and in
+Fortran DOP853 and RADAU by Hairer and Wanner), with the tolerance that is there when none
+is given. Fortran has none; it got SciPy's:
+
+| | right | sci | SciPy | Julia | Fortran |
+|---|---|---|---|---|---|
+| a spring after 100 turns | 1 | 1.000000007 | 0.975 | 1.024 | 0.955 |
+| 1e-9 of something that dies away, after 5 | 6.738e-12 | 6.738e-12 | 1.2e-9 | 9.4e-11 | 4.9e-12 |
+| y' = y², which ends at 1, asked for at 2 | none | error | 4.8e14, and a flag | 5.4e15, and a flag | 3.1e14, and a flag |
+| a relay by a method for stiff equations, to 1e-6 | 0 | -0.000005 | **848114** | -0.006 | **-948** |
+
 NumPy does the last two right with a copy it doesn't mention. sci says that the
 memory is shared and leaves the copy to the program.
 
@@ -353,6 +364,72 @@ Numbers beyond the ends, and NaNs, vanish in NumPy and in Julia. Here
 came in. NumPy's `argsort` leaves that open unless it is asked for `kind="stable"`,
 and small arrays hide it.
 
+### Differential equations: one call, which finds out the rest
+
+`sci.solve_ode(a, start, times, rates)` is all that most programs need. SciPy has six
+methods to choose from, Julia more than a hundred, and the usual advice is to try one and to
+take another if it is slow. What a user would choose is found out here, on the way:
+
+- **The method.** Equations are stiff when something in them is driven back at once, as in
+  chemistry, circuits and heat: the usual methods then take millions of tiny steps. sci
+  has one method for each kind, of the highest order that pays: Verner's of order 8 with 13
+  stages, and Radau IIA with 5 stages, of order 9. It begins with the first, and
+  changes when what would be driven back is faster than the steps can be, or much faster than the
+  answer itself moves; and it changes back. LSODA does this too, from Adams' methods to BDF.
+  (Fourteen methods were compared on ten of the usual test problems: these need the
+  fewest rates from about three digits on.)
+- **Which number depends on which.** A stiff method needs to know how each rate changes with
+  each number. For a tube with 1000 numbers SciPy asks for the rates a thousand times
+  in each round, unless it is told which depend on which. Here halves of the numbers are moved, then
+  quarters, and so on: 78 questions, once, and 133 for 100,000 numbers. After that six are
+  enough, and the numbers are put in an order in which the systems to solve are narrow.
+- **The first step, all others, and how many.** There is no limit to the number of steps.
+- **Where the rates jump.** See below.
+
+**The tolerance is 1e-8, for each number, by its own size.** The others take 1e-3 when nothing
+is said: a spring is off by 2% after a hundred turns, and few programs say anything. They
+also have a second, absolute tolerance, 1e-6: whatever is smaller than that isn't
+computed at all. Here a number is held to a part of the largest that it has been lately (each step
+forgets a tenth), so that a trace of 1e-9 is as exact as a ton, and one that goes through 0
+doesn't ask for the impossible. The largest error of all numbers counts, not their mean: in
+a mean of a thousand numbers one may be off by thirty times what was asked for.
+
+**What was asked for is the error of a step, and `ode_error` says that of the answer.** No
+solver can promise the second one: it depends on the equation. Most don't mention it.
+`ode_error(a, answer, times, rates)` solves once more, a hundred times as exact, and gives the
+difference for every number at every time.
+
+**The error of a stiff step is guessed anew.** The usual way, from RADAU, takes a method of
+lower order beside it. That tells much for loose tolerances, and too little where the method
+falls short of its order, which stiff equations make it do: compared with steps that were cut into
+many, some were off by up to 700 times what was allowed. The way through the stages obeys the
+equation at each of them; by how much it fails to at the beginning of the step says how far
+off the end is, once it went through the same systems that the step is solved with. That costs
+no rates, and the answers became 20 to 1000 times as exact with the same work.
+
+**Jumps are found.** Rates that jump, because a lamp is lit or a number crosses a line, are
+the rule outside of textbooks. A step across the jump is wrong in a way that its error
+doesn't always show, and that is how a relay gets to 848114. When steps fail one after the other
+sci looks for a jump, by halves, down to the last float. If the time makes it, a step ends there and
+the next one begins behind it. If a number crossing a line does, it goes up to the line and over it
+in a tiny step. On 2000 random systems with 3420 crossings, compared with the same solved
+piece by piece, one was missed: a number that was over the line only for a moment inside a
+step. If the numbers can't leave the line any more, as a box that friction stops, it is an
+error, `.endless`: the equation has no answer there that a computer can step along. (Who
+knows the times of the jumps gives them as `.jumps`, which costs nothing.)
+
+**What happens in between is seen.** `Ode.until(a, end, rates, crossing)` stops where something
+becomes 0: a ball hits the ground, a tank is empty. SciPy and Julia look for a change of sign
+from step to step (Julia at ten places inside), and steps are long: what goes below 0 and comes
+back is missed. Here there are seven places in each step and a search where the value came near 0
+and went away again. It stops at the time itself, the numbers may be changed there, and it goes
+on: SciPy's answer to a bouncing ball is a loop around `solve_ivp`. The ball that bounces less
+and less, and would do so without end before it rests, is `.endless` too instead of falling
+through the floor.
+
+**Failing is an error.** An equation whose answer ends, as y' = y², gives `.too_steep`. SciPy and
+Julia return numbers of 1e14 with a flag beside them that has to be read.
+
 ## Speed
 
 The machine is a cloud server (Xeon at 2.1 GHz with AVX-512, 4 processors), the
@@ -457,6 +534,25 @@ which the others don't compute.
 
 `bench/speed.nox`, `speed.py`, `speed.jl` and `speed.f90` make these tables.
 
+Differential equations, milliseconds until 4 digits are right / until 8 are, and how often
+the rates were asked for. Of SciPy's and of Julia's methods it is the fastest one of each
+column:
+
+| | sci | SciPy | Julia | Fortran |
+|---|---|---|---|---|
+| a satellite of earth and moon, 4 numbers | 0.037 / 0.098 | 4.4 / 9.5 | 0.110 / 0.229 | 0.035 / 0.098 |
+| | 905 / 2355 | 1059 / 2319 | 1003 / 2095 | 952 / 2785 |
+| seven stars, 28 numbers | 0.35 / 0.79 | 13.4 / 34.7 | 0.22 / 0.53 | 0.34 / 0.90 |
+| | 1490 / 3146 | 1485 / 3665 | 1222 / 2994 | 1491 / 3934 |
+| a chemical clock, 3 numbers, stiff | 0.66 / 0.96 | 17.3 / 85.9 | 0.51 / 1.52 | 0.45 / 1.11 |
+| | 7150 / 10238 | 4699 / 22601 | 4450 / 10020 | 4770 / 12430 |
+| a tube, 1000 numbers, stiff | 14.1 / 25.1 | 12.8 / 90.5 | 9.7 / 36.7 | 7.8 / 18.9 |
+| | 1083 / 1425 | 277 / 1851 | 588 / 1102 | 409 / 970 |
+
+SciPy, Julia and Fortran were told which method to take, and which numbers of the tube depend on
+which. sci found out both. (SciPy doesn't count the rates that the slopes take.) `bench/equations.nox`, `equations.py`, `equations.jl` and
+`equations.f90` make this table.
+
 What is slower than it should be:
 
 - **Solving with threads** gains little below 2000 equations: the columns that
@@ -470,6 +566,8 @@ What is slower than it should be:
 - **Running sums** cost up to four times a plain one: that is the price of their
   digits.
 - **Small products** (24 to 100 rows) take up to 1.6 times as long.
+- **Stiff equations to a few digits** take up to twice as long as with RADAU, which goes
+  down to an order of 5 for them.
 - **On Arm** the 16 byte registers are used without FMA, which its processors
   have.
 
@@ -484,5 +582,10 @@ What is slower than it should be:
 - convolution that mirrors or repeats the signal beyond its ends: it counts as 0
 - only some of the eigenvalues, or of the singular values
 - sparse and banded matrices, and systems solved step by step
+- differential equations with conditions that hold all the time (a pendulum in x and y), with
+  delays, with noise, or that keep an energy for millions of turns; stiff ones of tens of
+  thousands of numbers that all depend on many others
+- a pulse of the rates that is far shorter than a step while nothing else happens isn't seen,
+  here as elsewhere: `.jumps` or `.longest` tell of it
 - graphics cards: a package of its own later, on top of `gpu`
 - `.npz`, several arrays in one file
