@@ -243,7 +243,8 @@ test_no_minimum := proc() -> Result(Error) {
     try expect_error(sci.minimize(a, [1.0, 2.0]&, valley, .{ .least = [0.0, 3.0]&, .most = [0.0, 2.0]& }), .not_finite);
     none := try sci.minimize(a, []&, proc(_x:) -> { return 4.0 });
     defer none mut&.drop(a);
-    try expect(none.value == 4.0);
+    try expect(none.value == 4.0 and none.asked == 1);
+    try expect_error(sci.minimize(a, []&, proc(_x:) -> { return f64.nan }), .not_finite);
     return .ok;
 };
 
