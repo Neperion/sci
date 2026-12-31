@@ -130,6 +130,43 @@ test_memory_runs_out := proc() -> Result(Error) {
         x mut&.drop(l);
         return .ok;
     });
+    try run_short(proc(l:) -> {
+        x := try m.standard_deviation_axis(l, 0);
+        x mut&.drop(l);
+        y := try m.median_axis(l, 1);
+        y mut&.drop(l);
+        z := try m.running_sum(l, 0);
+        z mut&.drop(l);
+        w := try m.differences(l, 0);
+        w mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        x := try m.covariance(l);
+        x mut&.drop(l);
+        y := try m.correlation(l);
+        y mut&.drop(l);
+        return .ok;
+    });
+    try run_short(proc(l:) -> {
+        h := try m.histogram(l, 20);
+        h mut&.drop(l);
+        x := try m.quantiles(l, [0.1, 0.5]&);
+        x mut&.drop(l);
+        return .ok;
+    });
+    long := try Vector(f64).build(a, [20000], proc(_at:) -> { return g.float(f64) });
+    defer long mut&.drop(a);
+    try run_short(proc(l:) -> {
+        _ = try long.median(l);
+        order := try long.order(l);
+        defer order mut&.drop(l);
+        x := try long.take(l, 0, order.run()?);
+        x mut&.drop(l);
+        y := try long.sorted(l);
+        y mut&.drop(l);
+        return .ok;
+    });
     // (a length of each kind: one with a large prime factor, a long one)
     for n: usize in [90, 89, 1 << 16] {
         x := try Vector(f64).full(a, [n], 0.5);

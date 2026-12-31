@@ -1,0 +1,362 @@
+// The number in the middle, and others that a share of the numbers is below.
+//
+//   try x.median(a)
+//   try x.quantile(a, 0.95)             // 95 of 100 are below it
+//   try m.median_axis(a, 0)             // of each column
+//
+// Between two numbers it is as far as the share says (type 7 of Hyndman and Fan 1996),
+// as in NumPy, Julia, R and spreadsheets. Nothing is sorted: a sample of the numbers
+// tells between which two the answer is, and only those there are looked at
+// again (after Floyd and Rivest 1975).
+
+export { }
+
+std := import("std.nox");
+array := import("array.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+ordering := import("ordering.nox");
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Walk := import("walk.nox").Walk;
+
+// Up to so many numbers are copied and searched as they are.
+FEW := 8192;
+// How many are drawn from more than that.
+DRAWN := 2048;
+// Numbers of a view are looked at in pieces of this many.
+PIECE := 512;
+// How many columns are gathered at once.
+LINES := 16;
+// More shares than this at once are looked up in a sorted copy.
+MANY := 8;
+
+with T: type {
+    // Puts the number that sorting would put at `k` there, no larger ones before
+    // it and no smaller ones after it. No NaNs, please.
+    select := proc(items: *mut []T, k: usize) {
+        (low: usize, high: usize) = (0, items.len);
+        tries: usize = 0;
+        while high - low > 24 {
+            tries += 1;
+            if tries > 64 { break }                  // (never seen: sorted below)
+            some := items[low..high];
+            // a number near the one looked for: the middle of three, or of three such
+            n := some.len;
+            pivot := middle(some[0]*, some[n / 2]*, some[n - 1]*);
+            if n > 128 {
+                e := n / 8;
+                pivot = middle(middle(some[0]*, some[e]*, some[2 * e]*), middle(some[3 * e]*, some[4 * e]*, some[5 * e]*), middle(some[6 * e]*, some[7 * e]*, some[n - 1]*));
+            }
+            below := move_below(some, pivot, false);
+            if k < low + below {
+                high = low + below;
+                continue;
+            }
+            // (those equal to it: all at once, however many)
+            up_to := below + move_below(some[below..], pivot, true);
+            if k < low + up_to {
+                return;
+            }
+            low += up_to;
+        }
+        std.sort.sort(items[low..high]);
+    };
+
+    // Puts those below `pivot`, or those up to it, before the others, and
+    // returns how many there are. Every number is moved whether it has to be or not:
+    // the processor has nothing to guess.
+    move_below := proc(items: *mut []T, pivot: T, equal_too: compl bool) -> usize {
+        count: usize = 0;
+        for item: in items {
+            x := item*;
+            item* = items[count]*;
+            items[count]* = x;
+            count += usize.from(x <= pivot if equal_too else x < pivot);
+        }
+        return count;
+    };
+
+    middle := proc(a: T, b: T, c: T) -> T { return math.max(math.min(a, b), math.min(math.max(a, b), c)) };
+
+    // The answer from the number at `k` of those sorted, the next one, and how far it is
+    // on the way to that. (Two that are equal are the answer, infinities too.)
+    between := proc(low: T, high: T, part: T) -> T {
+        if part == 0.0 or low == high {
+            return low;
+        }
+        way := high - low;
+        return low + part * way if math.abs(way) < T.inf else low * (1.0 - part) + high * part;
+    };
+
+    // The quantile of numbers that may be put in another order.
+    quantile_of := proc(items: *mut []T, share: f64) -> T {
+        for x: in items {
+            if x* != x* {
+                return T.nan;
+            }
+        }
+        (k:, part:) = place(items.len, share);
+        select(items, k);
+        if part == 0.0 {
+            return items[k]*;
+        }
+        next := T.inf;
+        for x: in items[k + 1..] { next = math.min(next, x*) }
+        return between(items[k]*, next, T.from(part));
+    };
+}
+
+// Which number of `n` sorted ones it is, and how far it is on the way to the next.
+place := proc(n: usize, share: f64) -> (usize, f64) {
+    at := math.clamp(share, 0.0, 1.0) * f64.from(n - 1);
+    k := math.min(usize.from(math.floor(at)), n - 1);
+    return (k, at - f64.from(k));
+};
+
+check_share := proc(share: f64) {
+    if array.checked() and !(share >= 0.0 and share <= 1.0) {
+        std.panic("a quantile is asked for with a share between 0 and 1");
+    }
+};
+
+// How many numbers of a pass are where.
+Counts := struct { below: usize = 0, low: usize = 0, inside: usize = 0, high: usize = 0, above: usize = 0 };
+
+with T: type {
+    // Counts the numbers below `low`, equal to it, between it and `high`, equal to
+    // that and above, and keeps those between while there is room.
+    sift := proc(x: *[]T, low: T, high: T, kept: *mut []T, counts: *mut Counts) {
+        at := counts*.inside;
+        if at + x.len > kept.len {
+            // (more than expected: counted all the same, for the next try)
+            for item: in x { at += usize.from(item* > low and item* < high) }
+        } else {
+            for item: in x {
+                kept[at]* = item*;
+                at += usize.from(item* > low and item* < high);
+            }
+        }
+        counts*.inside = at;
+        (below: usize, equal: usize, top: usize, above: usize) = (0, 0, 0, 0);
+        for item: in x {
+            below += usize.from(item* < low);
+            equal += usize.from(item* == low);
+            top += usize.from(item* == high);
+            above += usize.from(item* > high);
+        }
+        counts*.below += below;
+        counts*.low += equal;
+        counts*.high += top;
+        counts*.above += above;
+    };
+}
+
+with T: type, N: usize {
+    require(T.is.float(), "quantiles are for arrays of floats");
+
+    // The number that half of them are below and half above; of an even count, halfway
+    // between the two in the middle. `.empty` when there are none. A NaN anywhere is
+    // the answer.
+    Array(T, N).median := proc(self: Self, a: Allocator) -> Result(Error, T) {
+        return self.quantile(a, 0.5);
+    };
+
+    // The number that `share` of them are below: 0 for the smallest, 0.5 for the median,
+    // 1 for the largest.
+    Array(T, N).quantile := proc(self: Self, a: Allocator, share: f64) -> Result(Error, T) {
+        check_share(share);
+        n := self.len();
+        if n == 0 {
+            return .empty;
+        }
+        if n > FEW { return search(self, a, share) }
+        items := try a.alloc(T, n);
+        defer a.free(items);
+        gather(self, items);
+        return quantile_of(items, share);
+    };
+
+    // One for each share, which may come in any order.
+    Array(T, N).quantiles := proc(self: Self, a: Allocator, shares: *[]f64) -> Result(Error, Array(T, 1)) {
+        out := try Array(T, 1).new(a, [shares.len]);
+        @undo defer out mut&.drop(a);
+        if shares.len <= MANY {
+            for share: in shares, i: in 0.. { out.set([i], try self.quantile(a, share*)) }
+            break @undo;
+            return out;
+        }
+        n := self.len();
+        if n == 0 {
+            return .empty;
+        }
+        items := try a.alloc(T, n);
+        defer a.free(items);
+        gather(self, items);
+        nan := false;
+        for x: in items { nan = nan or x* != x* }
+        if !nan { ordering.sort_run(items) }
+        for share: in shares, i: in 0.. {
+            check_share(share*);
+            (k:, part:) = place(n, share*);
+            out.set([i], T.nan if nan else between(items[k]*, items[math.min(k + 1, n - 1)]*, T.from(part)));
+        }
+        break @undo;
+        return out;
+    };
+
+    // The medians along `axis`: of a matrix, `median_axis(a, 0)` is that of each
+    // column. `.empty` when the axis has no numbers.
+    Array(T, N).median_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Array(T, N - 1)) {
+        return self.quantile_axis(a, axis, 0.5);
+    };
+
+    // The quantiles along `axis`, as `quantile`.
+    Array(T, N).quantile_axis := proc(self: Self, a: Allocator, axis: usize, share: f64) -> Result(Error, Array(T, N - 1)) {
+        if array.checked() and axis >= N {
+            std.panic("the array has no such axis");
+        }
+        check_share(share);
+        n := self.shape[axis];
+        if n == 0 {
+            return .empty;
+        }
+        rest := self.pick(axis, 0);
+        out := try Array(T, N - 1).new(a, rest.shape);
+        @undo defer out mut&.drop(a);
+        room := try a.alloc(T, n * LINES);
+        defer a.free(room);
+        w := Walk(2, N - 1).new(rest.shape, [rest.strides, out.strides]);
+        step := self.strides[axis];
+        while w mut&.next() {
+            for first: in 0..w.n by LINES {
+                lines := math.min(LINES, w.n - first);
+                from := self.data + w.at[0] + isize.from(first) * w.step[0];
+                if math.abs(step) <= math.abs(w.step[0]) {
+                    for line: in 0..lines {
+                        for x: in room[line * n..(line + 1) * n], j: in 0.. { x* = (from + isize.from(line) * w.step[0] + isize.from(j) * step)[0]* }
+                    }
+                } else {
+                    for j: in 0..n {
+                        row := from + isize.from(j) * step;
+                        for line: in 0..lines { room[line * n + j]* = (row + isize.from(line) * w.step[0])[0]* }
+                    }
+                }
+                for line: in 0..lines { (out.data + w.at[1] + isize.from(first + line) * w.step[1])[0]* = quantile_of(room[line * n..(line + 1) * n], share) }
+            }
+        }
+        break @undo;
+        return out;
+    };
+
+    // Every number, to a run of as many, in the order of the memory.
+    gather := proc(m: Array(T, N), items: *mut []T) {
+        at: usize = 0;
+        w := Walk(1, N).new(m.shape, [m.strides]);
+        while w mut&.next() {
+            from := m.data + w.at[0];
+            for x: in items[at..at + w.n], i: in 0.. { x* = (from + isize.from(i) * w.step[0])[0]* }
+            at += w.n;
+        }
+    };
+
+    // The quantile of many numbers, without a copy of them all.
+    search := proc(m: Array(T, N), a: Allocator, share: f64) -> Result(Error, T) {
+        n := m.len();
+        (k:, part:) = place(n, share);
+        // (drawn at random, always the same ones: no pattern in the numbers fits them)
+        generator := std.random.Xoshiro256.new(n);
+        random := generator mut&.random();
+        drawn := try a.alloc(T, DRAWN);
+        defer a.free(drawn);
+        for x: in drawn {
+            i := random.below(usize, n);
+            at: isize = 0;
+            for axis: in 0..N by -1 {
+                at += isize.from(i % m.shape[axis]) * m.strides[axis];
+                i /= m.shape[axis];
+            }
+            x* = (m.data + at)[0]*;
+            if x* != x* {
+                return T.nan;
+            }
+        }
+        std.sort.sort(drawn);
+        // the sample's own place for it is off by about this much
+        center := f64.from(k) / f64.from(n) * f64.from(DRAWN);
+        margin := 4.0 * math.sqrt(center * (1.0 - f64.from(k) / f64.from(n))) + 4.0;
+        kept := try a.alloc(T, usize.from(margin * 4.0 / f64.from(DRAWN) * f64.from(n)) + 2 * PIECE);
+        defer a.free(kept);
+        while true {
+            (first:, last:) = (center - margin, center + margin);
+            low := drawn[usize.from(first)]* if first > 0.0 else -T.inf;
+            high := drawn[usize.from(last)]* if last < f64.from(DRAWN - 1) else T.inf;
+            counts: Counts = .{ };
+            pass(m, low, high, kept, counts mut&);
+            if low == high { counts.high = 0 }       // (counted twice)
+            seen := counts.below + counts.low + counts.inside + counts.high + counts.above;
+            if seen != n {
+                return T.nan;
+            }
+            if counts.inside > kept.len - PIECE {
+                return whole(m, a, share);
+            }
+            // where the numbers at k and k + 1 are
+            next := k + 1 if part != 0.0 else k;
+            if k < counts.below or next >= n - counts.above {
+                // (once in thousands of times)
+                margin *= 4.0;
+                if margin > f64.from(DRAWN) { return whole(m, a, share) }
+                continue;
+            }
+            inside := kept[..counts.inside];
+            at_k := counts.below + counts.low;
+            if k >= at_k and k - at_k < inside.len { select(inside, k - at_k) }
+            find := proc(i: usize) -> T {
+                if i < at_k { return low }
+                if i - at_k >= inside.len { return high }
+                if i == k { return inside[i - at_k]* }
+                least := T.inf;
+                for x: in inside[(k + 1 - at_k if k >= at_k else 0)..] { least = math.min(least, x*) }
+                return least;
+            };
+            one := find(k);
+            return one if next == k else between(one, find(next), T.from(part));
+        }
+    };
+
+    // The same with a copy of all of them.
+    whole := proc(m: Array(T, N), a: Allocator, share: f64) -> Result(Error, T) {
+        items := try a.alloc(T, m.len());
+        defer a.free(items);
+        gather(m, items);
+        return quantile_of(items, share);
+    };
+
+    // `sift` for every number.
+    pass := proc(m: Array(T, N), low: T, high: T, kept: *mut []T, counts: *mut Counts) {
+        near: [PIECE]T = undefined;
+        filled: usize = 0;
+        w := Walk(1, N).new(m.shape, [m.strides]);
+        while w mut&.next() {
+            from := m.data + w.at[0];
+            if w.step[0] == 1 and w.n >= PIECE {
+                for at: in 0..w.n by PIECE { sift(from[at..math.min(at + PIECE, w.n)], low, high, kept, counts) }
+                continue;
+            }
+            for i: in 0..w.n {
+                near[filled] = (from + isize.from(i) * w.step[0])[0]*;
+                filled += 1;
+                if filled == PIECE {
+                    sift(near&, low, high, kept, counts);
+                    filled = 0;
+                }
+            }
+        }
+        sift(near&[..filled], low, high, kept, counts);
+    };
+}

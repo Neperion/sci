@@ -33,9 +33,11 @@ main := proc() -> Result(union { std: std.Error, sci: sci.Error }) {
     pool := try Pool.start(a, .{ });
     defer pool.stop();
     try run(a, .{ });
+    try run_statistics(a, .{ });
     println("");
     println(f"with {pool*&.thread_count() + 1} threads");
     try run_large(a, .{ .pool = pool });
+    try run_statistics(a, .{ .pool = pool });
     return .ok;
 };
 
@@ -222,5 +224,95 @@ run_large := proc(a: Allocator, options: Options) -> Result(sci.Error) {
             return .ok;
         });
     }
+    return .ok;
+};
+
+run_statistics := proc(a: Allocator, options: Options) -> Result(sci.Error) {
+    generator := std.random.Xoshiro256.new(1);
+    random := generator mut&.random();
+    m := try Matrix(f64).build(a, [1000, 1000], proc(_at:) -> { return random.float(f64) });
+    defer m mut&.drop(a);
+    println("");
+    try timed("covariance of 1000"&, proc() -> {
+        y := try m.covariance(a, .sample, .{ .pool = options.pool });
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("correlation of 1000"&, proc() -> {
+        y := try m.correlation(a, .{ .pool = options.pool });
+        y mut&.drop(a);
+        return .ok;
+    });
+    if options.pool != null {
+        return .ok;                    // (the others are one thread's work)
+    }
+    o := try m.map(a, proc(x:) -> { return x * 0.5 });
+    defer o mut&.drop(a);
+    t := 0.0;
+    numbers := try m.reshape(1, [1_000_000]);
+    others := try o.reshape(1, [1_000_000]);
+    try timed("variance"&, proc() -> {
+        t += numbers.variance()?;
+        return .ok;
+    });
+    try timed("variance of each column"&, proc() -> {
+        y := try m.variance_axis(a, 0);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("variance of each row"&, proc() -> {
+        y := try m.variance_axis(a, 1);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("median"&, proc() -> {
+        t += try numbers.median(a);
+        return .ok;
+    });
+    try timed("three quantiles"&, proc() -> {
+        y := try numbers.quantiles(a, [0.05, 0.5, 0.95]&);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("median of each column"&, proc() -> {
+        y := try m.median_axis(a, 0);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("median of each row"&, proc() -> {
+        y := try m.median_axis(a, 1);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("correlation of two"&, proc() -> {
+        t += try numbers.correlation(others);
+        return .ok;
+    });
+    try timed("histogram of 100 bins"&, proc() -> {
+        y := try numbers.histogram(a, 100);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("running sum"&, proc() -> {
+        y := try numbers.running_sum(a, 0);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("running sum of each column"&, proc() -> {
+        y := try m.running_sum(a, 0);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("sorted"&, proc() -> {
+        y := try numbers.sorted(a);
+        y mut&.drop(a);
+        return .ok;
+    });
+    try timed("the order to sort by"&, proc() -> {
+        y := try numbers.order(a);
+        y mut&.drop(a);
+        return .ok;
+    });
+    println(f"({t#.3})");
     return .ok;
 };

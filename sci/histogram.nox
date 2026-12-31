@@ -1,0 +1,140 @@
+// How many numbers there are of each size: `x.histogram(a, 20)` counts them in 20 bins of
+// one width between the smallest and the largest.
+
+export { Histogram, Range }
+
+std := import("std.nox");
+array := import("array.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Walk := import("walk.nox").Walk;
+
+// How many numbers are in each bin. A bin starts at its edge and goes up to the next,
+// which isn't in it; the last one has its end too.
+Histogram := proc(T: type) -> type {
+    return struct {
+        counts: Array(usize, 1),
+        // one more than the counts
+        edges: Array(T, 1),
+        // the numbers that no bin is for
+        below: usize = 0,
+        above: usize = 0,
+        nan: usize = 0,
+    };
+};
+
+// From where to where the bins go; null for the smallest and for the largest number.
+Range := proc(T: type) -> type {
+    return struct { from: ?T = null, to: ?T = null };
+};
+
+with T: type {
+    // Frees the counts and the edges.
+    Histogram(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.counts mut&.drop(a);
+        this*.edges mut&.drop(a);
+    };
+}
+
+// Numbers looked at in one go.
+PIECE := 512;
+
+with T: type, N: usize {
+    require(T.is.float(), "histograms are for arrays of floats");
+
+    // Counts the numbers in `bins` bins of one width. `.empty` without a bin, or when the
+    // range is to come from the numbers and there are none (NaNs don't count),
+    // `.not_finite` when an end of it is infinite.
+    Array(T, N).histogram := proc(self: Self, a: Allocator, bins: usize, range: Range(T) = .{ }) -> Result(Error, Histogram(T)) {
+        if bins == 0 {
+            return .empty;
+        }
+        (low: ?T, high: ?T) = (range.from, range.to);
+        if low == null or high == null {
+            (least: T, most: T) = (T.inf, -T.inf);
+            any := false;
+            each_piece(self, proc(x: *[]T) {
+                for item: in x {
+                    least = item* if item* < least else least;
+                    most = item* if item* > most else most;
+                    any = any or item* == item*;
+                }
+            });
+            if !any {
+                return .empty;
+            }
+            low = low? orelse least;
+            high = high? orelse most;
+        }
+        (from:, to:) = (low?, high?);
+        if !(math.abs(from) < T.inf and math.abs(to) < T.inf) {
+            return .not_finite;
+        }
+        if from == to {
+            // (all the same: a bin around them, as wide as 1)
+            from -= 0.5;
+            to += 0.5;
+        }
+        if from > to {
+            (from, to) = (to, from);
+        }
+        counts := try Array(usize, 1).full(a, [bins], 0);
+        @undo defer counts mut&.drop(a);
+        borders := try Array(T, 1).evenly(a, from, to, bins + 1);
+        @undo_edges defer borders mut&.drop(a);
+        // (four counts for each bin, taken in turn: one that was just written isn't read)
+        turns := try a.alloc(usize, 4 * bins);
+        defer a.free(turns);
+        for n: in turns { n* = 0 }
+        edges := borders.run()?;
+        scale := T.from(bins) / (to - from);
+        (below: usize, above: usize, nan: usize) = (0, 0, 0);
+        last := T.from(bins - 1);
+        each_piece(self, proc(x: *[]T) {
+            for item: in x, i: in 0.. {
+                v := item*;
+                if v >= from and v <= to {
+                    bin := usize.from(math.min((v - from) * scale, last));
+                    // (rounding may have put it one off: the edges decide)
+                    if v < edges[bin]* { bin -= 1 }
+                    if bin + 1 < bins and v >= edges[bin + 1]* { bin += 1 }
+                    turns[4 * bin + i % 4]* += 1;
+                } else {
+                    below += usize.from(v < from);
+                    above += usize.from(v > to);
+                    nan += usize.from(v != v);
+                }
+            }
+        });
+        for n: in counts.run()?, bin: in 0.. {
+            for turn: in turns[4 * bin..4 * bin + 4] { n* += turn* }
+        }
+        break @undo_edges;
+        break @undo;
+        return .{ .counts = counts, .edges = borders, .below = below, .above = above, .nan = nan };
+    };
+
+    // Calls `f` with all numbers, some at a time.
+    each_piece := proc(m: Array(T, N), f: proc(x: *[]T)) {
+        near: [PIECE]T = undefined;
+        w := Walk(1, N).new(m.shape, [m.strides]);
+        while w mut&.next() {
+            from := m.data + w.at[0];
+            for at: in 0..w.n by PIECE {
+                count := math.min(PIECE, w.n - at);
+                if w.step[0] == 1 {
+                    f(from[at..at + count]);
+                } else {
+                    for x: in near mut&[..count], i: in 0.. { x* = (from + isize.from(at + i) * w.step[0])[0]* }
+                    f(near&[..count]);
+                }
+            }
+        }
+    };
+}

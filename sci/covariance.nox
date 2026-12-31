@@ -1,0 +1,202 @@
+// How two things move together: covariance and correlation, of two vectors or of all
+// columns of a table with each other.
+//
+//   try heights.correlation(weights)
+//   try table.covariance(a)             // a row for each thing measured, a column for
+//                                       // each measure: columns by columns
+
+export { Pair, pair_on }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+multiply := import("multiply.nox");
+spread := import("spread.nox");
+builtin := import("builtin");
+sum_run := import("sums.nox").sum_run;
+row_of := array.row_of;
+total := spread.total;
+cpu := std.cpu;
+math := std.math;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Matrix := array.Matrix;
+Of := spread.Of;
+Vec := builtin.Vec;
+Options := multiply.Options;
+Result := std.Result;
+Error := errors.Error;
+
+with T: type {
+    // The mean of the products of both distances to their means: above 0 when large
+    // ones come with large ones. `.empty` when there are too few numbers.
+    Array(T, 1).covariance := proc(self: Self, other: Array(T, 1), of: Of = .sample) -> Result(Error, T) {
+        found := try pair_of(self, other, usize.from(2 if of == .sample else 1));
+        return found.xy / T.from(self.len() - (1 if of == .sample else 0));
+    };
+
+    // The covariance divided by both standard deviations: 1 when one is a straight line
+    // of the other, 0 when it says nothing of it, -1 when it falls as the other rises.
+    // `.constant` when all numbers of one are the same.
+    Array(T, 1).correlation := proc(self: Self, other: Array(T, 1)) -> Result(Error, T) {
+        found := try pair_of(self, other, 2);
+        if still(self.len(), found.x, found.xx) or still(self.len(), found.y, found.yy) {
+            return .constant;
+        }
+        // (rounding may make it a little more than 1)
+        return math.clamp(found.xy / math.sqrt(found.xx) / math.sqrt(found.yy), -1.0, 1.0);
+    };
+
+    pair_of := proc(x: Array(T, 1), y: Array(T, 1), least: usize) -> Result(Error, Pair(T)) {
+        if x.shape != y.shape {
+            return .shape_mismatch;
+        }
+        if x.len() < least {
+            return .empty;
+        }
+        return pair_moments(x, y);
+    };
+
+    // Whether numbers are all the same, but for what rounding makes of them: `squares` is
+    // the sum of the squares of their distances to their mean.
+    still := proc(n: usize, mean: T, squares: T) -> bool {
+        noise := 4.0 * mean * (0x1p-52 if T == f64 else 0x1p-23);
+        return squares <= T.from(n) * noise * noise;
+    };
+
+    // Both means, and the sums of the products of the distances to them.
+    pair_moments := proc(x: Array(T, 1), y: Array(T, 1)) -> Pair(T) {
+        n := x.len();
+        if n > BLOCK {
+            half := (n / BLOCK + 1) / 2 * BLOCK;
+            return pair_moments(x.part(0, 0, half), y.part(0, 0, half)).join(pair_moments(x.part(0, half, n), y.part(0, half, n)));
+        }
+        near_x: [BLOCK]T = undefined;
+        near_y: [BLOCK]T = undefined;
+        for to: in near_x mut&[..n], other: in near_y mut&[..n], i: in 0.. {
+            to* = (x.data + isize.from(i) * x.strides[0])[0]*;
+            other* = (y.data + isize.from(i) * y.strides[0])[0]*;
+        }
+        switch cpu.best() {
+            .common => on: do { return pair_on(on, near_x&[..n], near_y&[..n]) }
+            .avx2 => on: do { return pair_on(on, near_x&[..n], near_y&[..n]) }
+            .avx512 => on: do { return pair_on(on, near_x&[..n], near_y&[..n]) }
+        }
+    };
+}
+
+// As many pairs have one mean taken off.
+BLOCK := 256;
+
+// The means of `n` pairs, and the sums of the squares and of the products of their
+// distances to them.
+Pair := proc(T: type) -> type {
+    return struct { n: T, x: T, y: T, xx: T, yy: T, xy: T };
+};
+
+with T: type {
+    // Those of both together.
+    Pair(T).join := proc(self: Self, other: Self) -> Self {
+        n := self.n + other.n;
+        (dx:, dy:) = (other.x - self.x, other.y - self.y);
+        share := other.n / n;
+        k := share * self.n;
+        return .{ .n = n, .x = self.x + dx * share, .y = self.y + dy * share, .xx = self.xx + other.xx + dx * dx * k, .yy = self.yy + other.yy + dy * dy * k, .xy = self.xy + other.xy + dx * dy * k };
+    };
+}
+
+with T: type, level: compl cpu.Level {
+    // Up to BLOCK pairs, with as many sums side by side on every processor.
+    pair_on := proc(_on: cpu.On(level), x: *[]T, y: *[]T) -> Pair(T) {
+        L := 64 / T.size;
+        V := Vec(L, T);
+        n := T.from(x.len);
+        (mean_x:, mean_y:) = (sum_run(x.ptr, 1, x.len) / n, sum_run(y.ptr, 1, y.len) / n);
+        (mx:, my:) = (V.splat(mean_x), V.splat(mean_y));
+        (sx:, sy:, xx:, yy:, xy:) = (V.splat(0.0), V.splat(0.0), V.splat(0.0), V.splat(0.0), V.splat(0.0));
+        at: usize = 0;
+        while at + L <= x.len {
+            (dx:, dy:) = (V.from(x[at..at + L]) - mx, V.from(y[at..at + L]) - my);
+            sx += dx;
+            sy += dy;
+            xx += dx * dx;
+            yy += dy * dy;
+            xy += dx * dy;
+            at += L;
+        }
+        (rest_x:, rest_y:) = (total(([L]T).from(sx)), total(([L]T).from(sy)));
+        (xx_all:, yy_all:, xy_all:) = (total(([L]T).from(xx)), total(([L]T).from(yy)), total(([L]T).from(xy)));
+        for p: in x[at..], q: in y[at..] {
+            (dx:, dy:) = (p* - mean_x, q* - mean_y);
+            rest_x += dx;
+            rest_y += dy;
+            xx_all += dx * dx;
+            yy_all += dy * dy;
+            xy_all += dx * dy;
+        }
+        // (the means were rounded, as in `moments_on`)
+        (off_x:, off_y:) = (rest_x / n, rest_y / n);
+        return .{ .n = n, .x = mean_x + off_x, .y = mean_y + off_y, .xx = math.max(xx_all - rest_x * off_x, 0.0), .yy = math.max(yy_all - rest_y * off_y, 0.0), .xy = xy_all - rest_x * off_y };
+    };
+}
+
+with T: type {
+    // The covariances of the columns of a table with each other, whose rows are what was
+    // measured: item (i, j) is that of columns i and j, and the variances are on the
+    // diagonal. (NumPy's `cov` takes rows for the measures: transpose its tables.)
+    // `.empty` when there are too few rows.
+    Array(T, 2).covariance := proc(self: Self, a: Allocator, of: Of = .sample, options: Options = .{ }) -> Result(Error, Self) {
+        n := self.shape[0];
+        if n < (2 if of == .sample else 1) {
+            return .empty;
+        }
+        means := try self.mean_axis(a, 0);
+        defer means mut&.drop(a);
+        return centered_products(a, self, means, T.from(n - (1 if of == .sample else 0)), options);
+    };
+
+    // The correlations of the columns with each other, 1 on the diagonal. `.constant`
+    // when all numbers of a column are the same.
+    Array(T, 2).correlation := proc(self: Self, a: Allocator, options: Options = .{ }) -> Result(Error, Self) {
+        n := self.shape[0];
+        if n < 2 {
+            return .empty;
+        }
+        means := try self.mean_axis(a, 0);
+        defer means mut&.drop(a);
+        out := try centered_products(a, self, means, 1.0, options);
+        @undo defer out mut&.drop(a);
+        columns := self.shape[1];
+        sizes := try a.alloc(T, columns);
+        defer a.free(sizes);
+        for size: in sizes, j: in 0.. {
+            squares := out.at([j, j]);
+            if still(n, means.at([j]), squares) {
+                return .constant;
+            }
+            size* = 1.0 / math.sqrt(squares);
+        }
+        for i: in 0..columns {
+            row := row_of(out, i);
+            for x: in row, size: in sizes { x* = math.clamp(x* * sizes[i]* * size*, -1.0, 1.0) }
+            row[i]* = 1.0;
+        }
+        break @undo;
+        return out;
+    };
+
+    // The products of the columns with their means taken off, divided by `count`.
+    centered_products := proc(a: Allocator, m: Array(T, 2), means: Array(T, 1), count: T, options: Options) -> Result(Error, Matrix(T)) {
+        (n:, columns:) = (m.shape[0], m.shape[1]);
+        apart := try Matrix(T).new(a, [n, columns]);
+        defer apart mut&.drop(a);
+        try m.sub_into(apart, try means.repeat(0, n));
+        out := try Matrix(T).full(a, [columns, columns], 0.0);
+        @undo defer out mut&.drop(a);
+        try multiply.add_below(a, out, 1.0 / count, apart.transpose(), apart, options);
+        // (`add_below` leaves something above the diagonal too)
+        for i: in 0..columns { try out.row(i).part(0, i + 1, columns).assign(out.column(i).part(0, i + 1, columns)) }
+        break @undo;
+        return out;
+    };
+}

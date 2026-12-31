@@ -1,0 +1,153 @@
+// Sums as they grow, and steps from one number to the next.
+
+export { grow_on }
+
+std := import("std.nox");
+array := import("array.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+cpu := std.cpu;
+math := std.math;
+Vec := builtin.Vec;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Walk := import("walk.nox").Walk;
+
+// As many lines are added up side by side, row by row, when the rows are what lies
+// together in memory.
+WIDE := 64;
+
+with T: type, N: usize {
+    require(T.is.number(), "running sums are for arrays of numbers");
+
+    // The sum of each item and all those before it along `axis`. What rounding takes away
+    // is kept and given back, so that the millionth is as exact as the first.
+    Array(T, N).running_sum := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Self) {
+        if array.checked() and axis >= N {
+            std.panic("the array has no such axis");
+        }
+        out := try Self.new(a, self.shape);
+        shape := self.shape;
+        shape[axis] = math.min(shape[axis], 1);
+        (step:, step_out:) = (self.strides[axis], out.strides[axis]);
+        w := Walk(2, N).new(shape, [self.strides, out.strides]);
+        while w mut&.next() {
+            from := self.data + w.at[0];
+            to := out.data + w.at[1];
+            if w.n == 1 or math.abs(step_out) <= math.abs(w.step[1]) {
+                for i: in 0..w.n { grow(to + isize.from(i) * w.step[1], step_out, from + isize.from(i) * w.step[0], step, self.shape[axis]) }
+            } else {
+                for i: in 0..w.n by WIDE {
+                    grow_rows(to + isize.from(i) * w.step[1], step_out, w.step[1], from + isize.from(i) * w.step[0], step, w.step[0], self.shape[axis], math.min(WIDE, w.n - i));
+                }
+            }
+        }
+        return out;
+    };
+
+    // Each item along `axis` minus the one before it: one fewer. `.empty` when
+    // there are none.
+    Array(T, N).differences := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Self) {
+        if array.checked() and axis >= N {
+            std.panic("the array has no such axis");
+        }
+        n := self.shape[axis];
+        if n == 0 {
+            return .empty;
+        }
+        return self.part(axis, 1, n).sub(a, self.part(axis, 0, n - 1));
+    };
+}
+
+// What sums are kept in: f64 for smaller floats, which is exact enough by itself. The
+// digits that an f32 loses would be too many for another f32 after a few million.
+Wide := proc(T: type) -> type { return f64 if T.is.float() and T.size < 8 else T };
+
+with T: type, W: type {
+    // One more is added to a sum.
+    more := proc.inline(sum: *mut W, lost: *mut W, x: T) -> T {
+        if T.is.float() and T.size >= 8 {
+            // (Knuth: what `next` lost, whichever of the two is the larger one)
+            next := sum* + x;
+            part := next - sum*;
+            lost* += sum* - (next - part) + (x - part);
+            sum* = next;
+            out := next + lost*;
+            // (past an infinity nothing is lost any more)
+            return next if out != out else out;
+        } else {
+            sum* += W.from(x);
+            return T.from(sum*);
+        }
+    };
+}
+
+with T: type {
+    grow := proc(out: [*mut]T, step_out: isize, from: [*]T, step: isize, n: usize) {
+        (sum: Wide(T), lost: Wide(T)) = (0, 0);
+        if step == 1 and step_out == 1 {
+            for y: in out[0..n], x: in from[0..n] { y* = more(sum mut&, lost mut&, x*) }
+            return;
+        }
+        for i: in 0..n {
+            j := isize.from(i);
+            (out + j * step_out)[0]* = more(sum mut&, lost mut&, (from + j * step)[0]*);
+        }
+    };
+
+    // As many as `count` lines, whose items are `row` and `row_out` apart.
+    grow_rows := proc(out: [*mut]T, row_out: isize, step_out: isize, from: [*]T, row: isize, step: isize, n: usize, count: usize) {
+        if T == f64 {
+            if step == 1 and step_out == 1 and count == WIDE {
+                done := false;
+                switch cpu.best() {
+                    .common => on: do { done = grow_on(on, out, row_out, from, row, n) }
+                    .avx2 => on: do { done = grow_on(on, out, row_out, from, row, n) }
+                    .avx512 => on: do { done = grow_on(on, out, row_out, from, row, n) }
+                }
+                if done {
+                    return;
+                }
+            }
+        }
+        sums: [WIDE]Wide(T) = [0].repeat(WIDE);
+        lost: [WIDE]Wide(T) = [0].repeat(WIDE);
+        for j: in 0..n {
+            x := from + isize.from(j) * row;
+            y := out + isize.from(j) * row_out;
+            for sum: in sums mut&[..count], left: in lost mut&[..count], i: in 0.. {
+                k := isize.from(i);
+                (y + k * step_out)[0]* = more(sum, left, (x + k * step)[0]*);
+            }
+        }
+    };
+}
+
+with level: compl cpu.Level {
+    // The same for WIDE lines whose rows lie together. False when there was an infinity
+    // or a NaN, after which a sum here isn't right.
+    grow_on := proc(_on: cpu.On(level), out: [*mut]f64, row_out: isize, from: [*]f64, row: isize, n: usize) -> bool {
+        sums: [WIDE]f64 = [0.0].repeat(WIDE);
+        lost: [WIDE]f64 = [0.0].repeat(WIDE);
+        for j: in 0..n {
+            x := (from + isize.from(j) * row)[0..WIDE];
+            y := (out + isize.from(j) * row_out)[0..WIDE];
+            for at: in 0..WIDE by 8 {
+                (sum:, item:) = (Vec(8, f64).from(sums&[at..at + 8]), Vec(8, f64).from(x[at..at + 8]));
+                next := sum + item;
+                part := next - sum;
+                left := Vec(8, f64).from(lost&[at..at + 8]) + (sum - (next - part) + (item - part));
+                next.store(sums mut&[at..at + 8]);
+                left.store(lost mut&[at..at + 8]);
+                (next + left).store(y[at..at + 8]);
+            }
+        }
+        for sum: in sums {
+            if !(math.abs(sum) < f64.inf) { return false }
+        }
+        return true;
+    };
+}

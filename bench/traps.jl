@@ -29,3 +29,13 @@ say(() -> (mul!(view(m, 1:200, 1:200), from, copy(from)); view(m, 1:200, 1:200) 
 using FFTW
 x = [1.0, 2, 3, 4, 5]
 say(() -> irfft(rfft(x)), "irfft of rfft of 5 numbers")
+# (with the package StatsBase)
+using Statistics, StatsBase
+say(() -> var([4, 7, 13, 16] .+ 1e9), "variance of 4, 7, 13, 16 + 1e9")
+say(() -> cumsum(fill(0.1f0, 10_000_000))[end], "running sum of 1e7 f32 of 0.1")
+steps = [0.1, 0.2, 0.3, 0.3, 0.6, 0.7, 1.0]
+say(() -> fit(Histogram, steps, 0:0.1:1).weights, ".1 .2 .3 .3 .6 .7 1, by tenths")
+say(() -> fit(Histogram, [1, 2, NaN, 9], 0:1:4).weights, "1, 2, NaN, 9 between 0 and 4")
+waves = sin.(0:999)
+say(() -> cor(fill(0.1, 1000), waves), "correlation with 0.1 everywhere")
+say(() -> string(size(cov(waves * [0 1 2]))), "covariance of 1000 days, 3 sensors")

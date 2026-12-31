@@ -76,6 +76,10 @@ with the program above as `program.nox`.
 | find the frequencies of a signal, or of a picture | `x.rfft(a)` and back with `irfft(a, n)`, `z.fft(a)` and `ifft` for complex numbers, `fft_axis` along one axis, `rfft_frequencies` | [tones](examples/tones.nox) |
 | the same for sound as it comes in | `sci.Fourier(f32).new(a, 1024)`, then its `rfft` for each block, without new memory | [tones](examples/tones.nox) |
 | smooth, sharpen, look for a pattern | `x.convolve(a, weights)`, `x.correlate(a, weights)` | [tones](examples/tones.nox) |
+| say how numbers are spread | `x.variance()`, `x.standard_deviation()`, `x.median(a)`, `x.quantile(a, 0.95)`, `x.histogram(a, 20)`, and `variance_axis`, `median_axis` for each column or row | [measurements](examples/measurements.nox) |
+| see what goes together | `m.correlation(a)`, `m.covariance(a)` for all columns of a table, `x.correlation(y)` for two | [measurements](examples/measurements.nox) |
+| sort, and pick by place | `x.sorted(a)`, `x.order(a)`, `m.take(a, 0, places)` | [measurements](examples/measurements.nox) |
+| sum up as it grows, take differences | `x.running_sum(a, 0)`, `x.differences(a, 0)` | [measurements](examples/measurements.nox) |
 | compute with complex numbers | `std.math.Complex(f64)`, and of an array of them `z.real()`, `z.imaginary()`, without a copy | [tones](examples/tones.nox) |
 | share arrays with Python | `npy.load`, `npy.save` | [numpy_files](examples/numpy_files.nox) |
 
@@ -102,9 +106,8 @@ Build programs that compute with `-O fast`.
 
 ## What isn't there yet
 
-Statistics come next, then the eigenvalues of matrices that aren't symmetric. There are
-no systems of equations with complex numbers, no sparse matrices and nothing on the
-graphics card.
+The eigenvalues of matrices that aren't symmetric come next. There are no systems of
+equations with complex numbers, no sparse matrices and nothing on the graphics card.
 [The whole list](docs/design.md#what-isnt-there), and what is slower than it
 should be.
 

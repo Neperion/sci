@@ -1,6 +1,6 @@
 # The same as speed.nox with Julia: julia -t 1 bench/speed.jl [threads of BLAS]
-# (with the packages FFTW and DSP: ] add FFTW DSP)
-using LinearAlgebra, Random, Printf, FFTW, DSP
+# (with the packages FFTW, DSP and StatsBase: ] add FFTW DSP StatsBase)
+using LinearAlgebra, Random, Printf, Statistics, FFTW, DSP, StatsBase
 
 BLAS.set_num_threads(isempty(ARGS) ? 1 : parse(Int, ARGS[1]))
 FFTW.set_num_threads(BLAS.get_num_threads())
@@ -69,6 +69,23 @@ function main()
     for n in (31, 1000)
         timed(() -> conv(x, x[1:n]), "convolve, 100000 by $n")
     end
+    println()
+    x, y = vec(m), vec(o)
+    timed(() -> var(x), "variance")
+    timed(() -> var(m, dims = 2), "variance of each column")
+    timed(() -> var(m, dims = 1), "variance of each row")
+    timed(() -> median(x), "median")
+    timed(() -> quantile(x, [0.05, 0.5, 0.95]), "three quantiles")
+    timed(() -> median(m, dims = 2), "median of each column")
+    timed(() -> median(m, dims = 1), "median of each row")
+    timed(() -> cor(x, y), "correlation of two")
+    timed(() -> cov(m), "covariance of 1000")
+    timed(() -> cor(m), "correlation of 1000")
+    timed(() -> fit(Histogram, x, 0:0.01:1), "histogram of 100 bins")
+    timed(() -> cumsum(x), "running sum")
+    timed(() -> cumsum(m, dims = 2), "running sum of each column")
+    timed(() -> sort(x), "sorted")
+    timed(() -> sortperm(x), "the order to sort by")
 end
 
 main()

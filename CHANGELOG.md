@@ -11,6 +11,9 @@
 - Fourier transforms of complex and of real numbers, of any length and along any axis,
   their frequencies, and `sci.Fourier` for one block after the other.
 - Convolution and correlation in any number of dimensions.
+- Variance, standard deviation, median and quantiles, of all numbers or along an axis.
+- Covariance and correlation of two rows of numbers and of all columns of a matrix.
+- Histograms, sorted numbers and the order that sorts them, running sums, differences.
 - The real and the imaginary parts of an array of complex numbers
   (`std.math.Complex`), without a copy, and such arrays as text.
 - NumPy's `.npy` files, read and written.

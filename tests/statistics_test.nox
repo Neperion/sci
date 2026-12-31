@@ -1,0 +1,411 @@
+// Means, spreads, quantiles, correlations and histograms: held against plain loops
+// over numbers in every layout, and a few answers of NumPy's.
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+math := std.math;
+testing := std.testing;
+expect := testing.expect;
+Allocator := std.mem.Allocator;
+Array := sci.Array;
+Matrix := sci.Matrix;
+Vector := sci.Vector;
+Error := union { std: std.Error, sci: sci.Error };
+
+near := proc(x: f64, y: f64, close: f64) -> bool { return math.abs(x - y) <= close * math.max(math.abs(y), 1.0) };
+
+// Three dimensions of noise around `around`, seen in several ways.
+noise := proc(T: type, a: Allocator, seed: u64, around: T, shape: [3]usize) -> Result(sci.Error, Array(T, 3)) {
+    r := std.random.Xoshiro256.new(seed);
+    g := r mut&.random();
+    return Array(T, 3).build(a, shape, proc(_at:) -> { return around + g.float(T) - 0.5 });
+};
+
+with T: type {
+    views_of := proc(m: Array(T, 3)) -> [5]Array(T, 3) {
+        return [
+            m,
+            m.reorder([2, 0, 1]),
+            m.slice([.{ .step = -1 }, .{ .step = 2 }, .{ .from = 3, .step = 3 }]),
+            m.slice([.{ .to = 1 }, .{ }, .{ .step = -1 }]).reorder([1, 2, 0]),
+            m.slice([.{ }, .{ .from = 1, .to = 2 }, .{ .to = 2 }]),
+        ];
+    };
+
+    // The mean and the variance by their definitions, in two loops.
+    plain := proc(x: Array(T, 1)) -> (f64, f64) {
+        n := f64.from(x.len());
+        sum := 0.0;
+        for i: in 0..x.len() { sum += f64.from(x.at([i])) }
+        squares := 0.0;
+        for i: in 0..x.len() {
+            d := f64.from(x.at([i])) - sum / n;
+            squares += d * d;
+        }
+        return (sum / n, squares / (n - 1.0));
+    };
+}
+
+spreads := proc(T: type, close: f64, around: T) -> Result(Error) {
+    a := testing.allocator;
+    m := try noise(T, a, 1, around, [9, 70, 610]);
+    defer m mut&.drop(a);
+    for x: in views_of(m) {
+        all := try x.copy(a);
+        defer all mut&.drop(a);
+        line := Vector(T).over(all.run()?, [all.len()]);
+        (_, right:) = plain(line);
+        n := f64.from(x.len());
+        try expect(near(f64.from(x.variance()?), right, close));
+        try expect(near(f64.from(x.variance(.population)?), right * (n - 1.0) / n, close));
+        try expect(near(f64.from(x.standard_deviation()?), math.sqrt(right), close));
+        for axis: in 0..3 {
+            made := try x.variance_axis(a, axis, .population);
+            defer made mut&.drop(a);
+            roots := try x.standard_deviation_axis(a, axis, .population);
+            defer roots mut&.drop(a);
+            (one:, two:) = ((axis + 1) % 3, (axis + 2) % 3);
+            for i: in 0..x.shape[one] {
+                for j: in 0..x.shape[two] by 7 {
+                    line := x.pick(two, j).pick(one, i) if one < two else x.pick(one, i).pick(two, j);
+                    count := f64.from(line.len());
+                    (_, each:) = plain(line) if line.len() > 1 else (0.0, 0.0);
+                    each *= (count - 1.0) / count;
+                    at := [i, j] if one < two else [j, i];
+                    try expect(near(f64.from(made.at(at)), each, close));
+                    try expect(near(f64.from(roots.at(at)), math.sqrt(each), close));
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+test_spread := proc() -> Result(Error) {
+    try spreads(f64, 1e-13, 0.0);
+    try spreads(f64, 1e-9, 1e6);
+    return .ok;
+};
+
+test_spread_f32 := proc() -> Result(Error) { return spreads(f32, 1e-5, 0.0) };
+
+test_spread_known := proc() -> Result(Error) {
+    a := testing.allocator;
+    // squares of these have nothing left of what is asked for
+    x := try Vector(f64).from(a, [4], [1e9 + 4.0, 1e9 + 7.0, 1e9 + 13.0, 1e9 + 16.0]&);
+    defer x mut&.drop(a);
+    try expect(x.variance()? == 30.0);
+    try expect(x.variance(.population)? == 22.5);
+    y := try Vector(f32).build(a, [1_000_000], proc(at:) -> { return 1000.0 if at[0] % 2 == 0 else 1001.0 });
+    defer y mut&.drop(a);
+    try expect(y.variance(.population)? == 0.25);
+    // all the same
+    z := try Vector(f64).full(a, [1000], 0.1);
+    defer z mut&.drop(a);
+    try expect(z.variance()? < 1e-30 and z.standard_deviation()? < 1e-15);
+    // too few
+    try expect(x.part(0, 0, 1).variance() == null);
+    try expect(x.part(0, 0, 1).variance(.population)? == 0.0);
+    try expect(x.part(0, 0, 0).variance(.population) == null);
+    one := try Matrix(f64).full(a, [1, 3], 0.0);
+    defer one mut&.drop(a);
+    try testing.expect_error(one.variance_axis(a, 0));
+    x.set([2], f64.nan);
+    nan := x.variance()?;
+    try expect(nan != nan);
+    return .ok;
+};
+
+quantiles := proc(T: type) -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(2);
+    g := r mut&.random();
+    shares := [0.0, 0.001, 0.25, 0.5, 0.77, 0.999, 1.0];
+    for n: usize in [1, 2, 3, 10, 24, 25, 101, 1000, 8192, 8193, 30000] {
+        for kind: in 0..6 {
+            x := try Vector(T).build(a, [n], proc(at:) -> T {
+                i := at[0];
+                switch kind {
+                    0 do { return g.float(T) }
+                    1 do { return T.from(g.below(i32, 3)) }          // most are equal
+                    2 do { return 7.0 }                               // all are
+                    3 do { return T.from(i % 1000) }
+                    4 do { return T.from(n - i) }                     // the other way round
+                    else { return T.inf if i % 3 == 0 else -T.inf if i % 3 == 1 else 0.5 }
+                }
+            });
+            defer x mut&.drop(a);
+            sorted := try x.sorted(a);
+            defer sorted mut&.drop(a);
+            try expect(std.sort.is_sorted(sorted.run()?));
+            all := try x.quantiles(a, shares&);
+            defer all mut&.drop(a);
+            many := try x.quantiles(a, [0.0, 0.001, 0.25, 0.5, 0.77, 0.999, 1.0, 0.1, 0.2]&);
+            defer many mut&.drop(a);
+            for share: in shares, i: in 0.. {
+                at := share * f64.from(n - 1);
+                k := usize.from(at);
+                right := sorted.at([k]);
+                if at > f64.from(k) and right != sorted.at([k + 1]) {
+                    next := sorted.at([k + 1]);
+                    if math.abs(right) == T.inf or math.abs(next) == T.inf {
+                        right += next;      // from one infinity to the other: no number
+                    } else {
+                        right += T.from(at - f64.from(k)) * (next - right);
+                    }
+                }
+                made := try x.quantile(a, share);
+                try expect(made == right or right != right and made != made);
+                try expect(all.at([i]) == made or made != made);
+                try expect(many.at([i]) == made or made != made);
+            }
+            // a view of them
+            every := x.slice([.{ .step = -1 }]);
+            m := try every.median(a);
+            right := try x.median(a);
+            try expect(m == right or m != m and right != right);
+        }
+    }
+    return .ok;
+};
+
+test_quantiles := proc() -> Result(Error) {
+    try quantiles(f64);
+    return quantiles(f32);
+};
+
+test_quantile_axis := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try noise(f64, a, 3, 0.0, [9, 25, 40]);
+    defer m mut&.drop(a);
+    for x: in views_of(m) {
+        for axis: in 0..3 {
+            made := try x.quantile_axis(a, axis, 0.3);
+            defer made mut&.drop(a);
+            middle := try x.median_axis(a, axis);
+            defer middle mut&.drop(a);
+            (one:, two:) = ((axis + 1) % 3, (axis + 2) % 3);
+            for i: in 0..x.shape[one] {
+                for j: in 0..x.shape[two] {
+                    line := x.pick(two, j).pick(one, i) if one < two else x.pick(one, i).pick(two, j);
+                    at := [i, j] if one < two else [j, i];
+                    try expect(made.at(at) == try line.quantile(a, 0.3));
+                    try expect(middle.at(at) == try line.median(a));
+                }
+            }
+        }
+    }
+    // a NaN is the answer, wherever it is
+    long := try Vector(f64).build(a, [20000], proc(at:) -> { return f64.from(at[0]) });
+    defer long mut&.drop(a);
+    for at: usize in [0, 9999, 19999] {
+        long.set([at], f64.nan);
+        for x: in [long, long.part(0, at / 100 * 100, at + 1)] {
+            y := try x.median(a);
+            try expect(y != y);
+        }
+        long.set([at], f64.from(at));
+    }
+    try testing.expect_error(long.part(0, 0, 0).median(a));
+    return .ok;
+};
+
+test_covariance := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Matrix(f64).from_rows(a, [[1.0, 2.0, 5.0], [2.0, 1.0, 3.0], [4.0, 7.0, 3.5], [8.0, 3.0, 2.0]]&);
+    defer m mut&.drop(a);
+    // the answers of NumPy's cov and corrcoef for the transposed table
+    c := try m.covariance(a);
+    defer c mut&.drop(a);
+    right := try Matrix(f64).from_rows(a, [[9.583333333333334, 2.4166666666666665, -3.2083333333333335], [2.4166666666666665, 6.916666666666667, -0.125], [-3.2083333333333335, -0.125, 1.5625]]&);
+    defer right mut&.drop(a);
+    try expect(c.near(right, 1e-14));
+    p := try m.covariance(a, .population);
+    defer p mut&.drop(a);
+    try expect(near(p.at([0, 1]), 1.8125, 1e-15));
+    d := try m.correlation(a);
+    defer d mut&.drop(a);
+    try expect(near(d.at([0, 1]), 0.29683153, 1e-8) and near(d.at([2, 0]), -0.82910813, 1e-8) and d.at([1, 1]) == 1.0);
+
+    // of large ones: each pair as two vectors, and the same bits with threads
+    many := try noise(f64, a, 4, 100.0, [1, 700, 90]);
+    defer many mut&.drop(a);
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    for x: in [many.pick(0, 0), many.pick(0, 0).transpose()] {
+        all := try x.covariance(a);
+        defer all mut&.drop(a);
+        shared := try x.covariance(a, .sample, .{ .pool = pool });
+        defer shared mut&.drop(a);
+        try expect(all.eq(shared));
+        cor := try x.correlation(a);
+        defer cor mut&.drop(a);
+        for i: in 0..x.shape[1] by 11 {
+            for j: in 0..x.shape[1] by 7 {
+                (p:, q:) = (x.column(i), x.column(j));
+                try expect(near(all.at([i, j]), try p.covariance(q), 1e-12));
+                try expect(near(cor.at([i, j]), try p.correlation(q), 1e-12));
+            }
+        }
+    }
+    return .ok;
+};
+
+test_correlation_ends := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := try Vector(f64).build(a, [1000], proc(at:) -> { return math.sin(f64.from(at[0])) });
+    defer x mut&.drop(a);
+    line := try x.map(a, proc(v:) -> { return 3.0 * v + 1e5 });
+    defer line mut&.drop(a);
+    try expect(near(try x.correlation(line), 1.0, 1e-9));
+    try expect(try x.correlation(x) <= 1.0);
+    down := try x.scale(a, -0.1);
+    defer down mut&.drop(a);
+    try expect(near(try x.correlation(down), -1.0, 1e-15) and try x.correlation(down) >= -1.0);
+    // rounding makes a little noise of numbers that are all 0.1: it says nothing
+    still := try Vector(f64).full(a, [1000], 0.1);
+    defer still mut&.drop(a);
+    switch x.correlation(still) {
+        .ok do { try expect(false) }
+        .err => e: do { try expect(e == .constant) }
+    }
+    both := try Matrix(f64).build(a, [1000, 2], proc(at:) -> { return 0.1 if at[1] == 1 else x.at([at[0]]) });
+    defer both mut&.drop(a);
+    switch both.correlation(a) {
+        .ok do { try expect(false) }
+        .err => e: do { try expect(e == .constant) }
+    }
+    try testing.expect_error(x.covariance(x.part(0, 0, 999)));
+    try testing.expect_error(x.part(0, 0, 1).covariance(x.part(0, 0, 1)));
+    try testing.expect_error(both.part(0, 0, 1).covariance(a));
+    return .ok;
+};
+
+test_histogram := proc() -> Result(Error) {
+    a := testing.allocator;
+    // each on an edge, where NumPy counts 0.3 among those from 0.2 to 0.3
+    x := try Vector(f64).from(a, [10], [0.1, 0.2, 0.3, 0.3, 0.6, 0.7, 1.0, -3.0, 1.5, f64.nan]&);
+    defer x mut&.drop(a);
+    h := try x.histogram(a, 10, .{ .from = 0.0, .to = 1.0 });
+    defer h mut&.drop(a);
+    counts: [10]usize = [0, 1, 1, 2, 0, 0, 1, 1, 0, 1];
+    try testing.expect_equal_slices(h.counts.run()?, counts&);
+    try expect(h.below == 1 and h.above == 1 and h.nan == 1);
+    try expect(h.edges.at([3]) == 0.3 and h.edges.len() == 11);
+    // from the smallest to the largest, whose bin has its end
+    own := try x.histogram(a, 9);
+    defer own mut&.drop(a);
+    try expect(own.edges.at([0]) == -3.0 and own.edges.at([9]) == 1.5 and own.counts.at([8]) == 2);
+    try expect(own.counts.sum() == 9 and own.nan == 1);
+    // many, in a view, against the edges
+    m := try noise(f64, a, 5, 0.0, [9, 25, 40]);
+    defer m mut&.drop(a);
+    for v: in views_of(m) {
+        many := try v.histogram(a, 37);
+        defer many mut&.drop(a);
+        try expect(many.counts.sum() == v.len());
+        copied := try v.copy(a);
+        defer copied mut&.drop(a);
+        for bin: in 0..37 {
+            count: usize = 0;
+            for y: in copied.run()? { count += usize.from(y* >= many.edges.at([bin]) and (y* < many.edges.at([bin + 1]) or bin == 36)) }
+            try expect(count == many.counts.at([bin]));
+        }
+    }
+    // all the same, and none
+    same := try Vector(f64).full(a, [5], 2.0);
+    defer same mut&.drop(a);
+    one := try same.histogram(a, 4);
+    defer one mut&.drop(a);
+    try expect(one.counts.sum() == 5 and one.edges.at([0]) == 1.5);
+    try testing.expect_error(same.part(0, 0, 0).histogram(a, 3));
+    try testing.expect_error(same.histogram(a, 0));
+    same.set([0], f64.inf);
+    try testing.expect_error(same.histogram(a, 3));
+    none := try same.part(0, 0, 0).histogram(a, 3, .{ .from = 0.0, .to = 1.0 });
+    defer none mut&.drop(a);
+    try expect(none.counts.sum() == 0);
+    return .ok;
+};
+
+test_order := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(6);
+    g := r mut&.random();
+    x := try Vector(f64).build(a, [5000], proc(at:) -> { return f64.nan if at[0] % 100 == 7 else f64.from(g.below(i32, 1000)) });
+    defer x mut&.drop(a);
+    order := try x.order(a);
+    defer order mut&.drop(a);
+    sorted := try x.sorted(a);
+    defer sorted mut&.drop(a);
+    taken := try x.take(a, 0, order.run()?);
+    defer taken mut&.drop(a);
+    for i: in 0..4950 {
+        try expect(sorted.at([i]) == taken.at([i]));
+        if i > 0 {
+            (p:, q:) = (order.at([i - 1]), order.at([i]));
+            try expect(x.at([p]) < x.at([q]) or x.at([p]) == x.at([q]) and p < q);
+        }
+    }
+    for i: in 4950..5000 { try expect(sorted.at([i]) != sorted.at([i]) and order.at([i]) == (i - 4950) * 100 + 7) }
+
+    m := try Matrix(i32).from_rows(a, [[3, 1, 2], [9, 7, 8], [4, 9, 0]]&);
+    defer m mut&.drop(a);
+    down := try m.sorted_axis(a, 0);
+    defer down mut&.drop(a);
+    along := try m.transpose().sorted_axis(a, 0);
+    defer along mut&.drop(a);
+    try testing.expect_equal_slices(down.run()?, [3, 1, 0, 4, 7, 2, 9, 9, 8]&);
+    try expect(along.at([0, 0]) == 1 and along.at([2, 0]) == 3 and along.at([0, 2]) == 0 and along.at([2, 2]) == 9);
+    rows := try m.take(a, 0, [2, 0, 2]&);
+    defer rows mut&.drop(a);
+    try testing.expect_equal_slices(rows.run()?, [4, 9, 0, 3, 1, 2, 4, 9, 0]&);
+    return .ok;
+};
+
+test_running := proc() -> Result(Error) {
+    a := testing.allocator;
+    m := try Matrix(i32).from_rows(a, [[3, 1, 2], [9, 7, 8], [4, 9, 0]]&);
+    defer m mut&.drop(a);
+    down := try m.running_sum(a, 0);
+    defer down mut&.drop(a);
+    try testing.expect_equal_slices(down.run()?, [3, 1, 2, 12, 8, 10, 16, 17, 10]&);
+    along := try m.running_sum(a, 1);
+    defer along mut&.drop(a);
+    try testing.expect_equal_slices(along.run()?, [3, 4, 6, 9, 16, 24, 4, 13, 13]&);
+    steps := try m.differences(a, 1);
+    defer steps mut&.drop(a);
+    try testing.expect_equal_slices(steps.run()?, [-2, 1, -2, 1, 5, -9]&);
+    // ten million times 0.1 in f32 is a million, one after the other 1087937
+    x := try Vector(f32).full(a, [10_000_000], 0.1);
+    defer x mut&.drop(a);
+    sums := try x.running_sum(a, 0);
+    defer sums mut&.drop(a);
+    try expect(sums.at([9_999_999]) == 1000000.0);
+    try expect(math.abs(sums.at([4_999_999]) - 500000.0) < 0.1);
+    y := try Vector(f64).from(a, [3], [1.0, f64.inf, 2.0]&);
+    defer y mut&.drop(a);
+    more := try y.running_sum(a, 0);
+    defer more mut&.drop(a);
+    try testing.expect_equal_slices(more.run()?, [1.0, f64.inf, f64.inf]&);
+    // what is small beside the sum isn't lost, also in many lines side by side
+    many := try Matrix(f64).build(a, [1001, 70], proc(at:) -> { return 1e16 if at[0] == 0 else 1.0 });
+    defer many mut&.drop(a);
+    for x: in [many, many.slice([.{ }, .{ .step = -1 }])] {
+        columns := try x.running_sum(a, 0);
+        defer columns mut&.drop(a);
+        rows := try x.transpose().running_sum(a, 1);
+        defer rows mut&.drop(a);
+        for i: in 0..1001 by 8 {
+            for j: in 0..70 { try expect(columns.at([i, j]) == 1e16 + f64.from(i) and rows.at([j, i]) == 1e16 + f64.from(i)) }
+        }
+    }
+    many.set([500, 3], -f64.inf);
+    many.set([700, 3], f64.inf);
+    columns := try many.running_sum(a, 0);
+    defer columns mut&.drop(a);
+    nan := columns.at([900, 3]);
+    try expect(columns.at([499, 3]) == 1e16 + 500.0 - 1.0 and columns.at([600, 3]) == -f64.inf and nan != nan);
+    try expect(columns.at([1000, 4]) == 1e16 + 1000.0);
+    return .ok;
+};

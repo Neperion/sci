@@ -1,0 +1,282 @@
+// How far numbers are spread around their mean: variance and standard deviation, of a
+// whole array or along one axis.
+//
+//   x.variance()                        // of a sample: divided by n - 1
+//   x.standard_deviation(.population)   // of everything there is: by n
+//   try m.standard_deviation_axis(a, 0)     // of each column
+//
+// The numbers are gone over once. Each run of 256 has its own mean, taken off
+// before anything is squared, and the runs are joined two by two (Chan, Golub and
+// LeVeque 1983), so that a spread of 1 around a million keeps its digits.
+
+export { Of, moments_on, moments_run, total }
+
+std := import("std.nox");
+builtin := import("builtin");
+array := import("array.nox");
+errors := import("errors.nox");
+cpu := std.cpu;
+math := std.math;
+require := builtin.require;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Vec := builtin.Vec;
+Walk := import("walk.nox").Walk;
+
+// What the numbers are. Of a sample, the spread around its own mean is a little less
+// than around the true one, which dividing by n - 1 makes up for (Bessel).
+Of := union {
+    sample:,                     // some of many: divided by n - 1
+    population:,                 // all there are: divided by n
+};
+
+// This many numbers have one mean taken off.
+BLOCK := 256;
+// How many columns are done at once, and how many rows with one mean.
+WIDE := 512;
+ROWS := 32;
+
+// The mean of `n` numbers, and the sum of the squares of their distances to it.
+Moments := proc(T: type) -> type {
+    return struct { n: usize = 0, mean: T = 0.0, squares: T = 0.0 };
+};
+
+with T: type {
+    // (rounding may leave less than nothing)
+    above_zero := proc.inline(x: T) -> T { return 0.0 if x < 0.0 else x };
+
+    // The two of both together.
+    Moments(T).join := proc(self: Self, other: Self) -> Self {
+        if self.n == 0 or other.n == 0 {
+            return other if self.n == 0 else self;
+        }
+        n := self.n + other.n;
+        apart := other.mean - self.mean;
+        share := T.from(other.n) / T.from(n);
+        return .{ .n = n, .mean = self.mean + apart * share, .squares = self.squares + other.squares + apart * apart * share * T.from(self.n) };
+    };
+
+    // What the squares are divided by.
+    count_for := proc(n: usize, of: Of, _like: T) -> T { return T.from(n - (1 if of == .sample else 0)) };
+
+    // The moments of `n` numbers `step` apart, in halves of halves.
+    moments_run := proc(p: [*]T, step: isize, n: usize) -> Moments(T) {
+        if n > BLOCK {
+            half := (n / BLOCK + 1) / 2 * BLOCK;
+            return moments_run(p, step, half).join(moments_run(p + isize.from(half) * step, step, n - half));
+        }
+        if step == 1 {
+            return moments_block(p[0..n]);
+        }
+        near: [BLOCK]T = undefined;
+        for x: in near mut&[..n], i: in 0.. { x* = (p + isize.from(i) * step)[0]* }
+        return moments_block(near&[..n]);
+    };
+
+    moments_block := proc(x: *[]T) -> Moments(T) {
+        switch cpu.best() {
+            .common => on: do { return moments_on(on, x) }
+            .avx2 => on: do { return moments_on(on, x) }
+            .avx512 => on: do { return moments_on(on, x) }
+        }
+    };
+}
+
+with T: type, level: compl cpu.Level {
+    // Up to BLOCK numbers. As many sums side by side on every processor, so that
+    // the result has the same bits.
+    moments_on := proc(_on: cpu.On(level), x: *[]T) -> Moments(T) {
+        L := 64 / T.size;
+        V := Vec(L, T);
+        n := x.len;
+        if n == 0 {
+            return .{ };
+        }
+        (s0:, s1:) = (V.splat(0.0), V.splat(0.0));
+        at: usize = 0;
+        while at + 2 * L <= n {
+            s0 += V.from(x[at..at + L]);
+            s1 += V.from(x[at + L..at + 2 * L]);
+            at += 2 * L;
+        }
+        sum := total(([L]T).from(s0 + s1));
+        for more: in x[at..] { sum += more* }
+        mean := sum / T.from(n);
+        m := V.splat(mean);
+        (s0, s1) = (V.splat(0.0), V.splat(0.0));
+        (q0:, q1:) = (V.splat(0.0), V.splat(0.0));
+        at = 0;
+        while at + 2 * L <= n {
+            (d0:, d1:) = (V.from(x[at..at + L]) - m, V.from(x[at + L..at + 2 * L]) - m);
+            s0 += d0;
+            s1 += d1;
+            q0 += d0 * d0;
+            q1 += d1 * d1;
+            at += 2 * L;
+        }
+        (rest:, squares:) = (total(([L]T).from(s0 + s1)), total(([L]T).from(q0 + q1)));
+        for more: in x[at..] {
+            d := more* - mean;
+            rest += d;
+            squares += d * d;
+        }
+        // (the mean was rounded: what is left of the sum says by how much)
+        off := rest / T.from(n);
+        return .{ .n = n, .mean = mean + off, .squares = above_zero(squares - rest * off) };
+    };
+}
+
+with T: type, K: usize {
+    total := proc(lanes: [K]T) -> T {
+        sums := lanes;
+        left := K;
+        while left > 1 {
+            left /= 2;
+            for k: in 0..left { sums[k] += sums[left + k] }
+        }
+        return sums[0];
+    };
+}
+
+with T: type {
+    // The means and the squares of `means.len` columns of `n` rows.
+    moments_rows := proc(p: [*]T, step: isize, row_step: isize, n: usize, means: *mut []T, squares: *mut []T) {
+        if n > ROWS {
+            half := (n / ROWS + 1) / 2 * ROWS;
+            other_means: [WIDE]T = undefined;
+            other_squares: [WIDE]T = undefined;
+            moments_rows(p, step, row_step, half, means, squares);
+            (m:, q:) = (other_means mut&[..means.len], other_squares mut&[..means.len]);
+            moments_rows(p + isize.from(half) * row_step, step, row_step, n - half, m, q);
+            share := T.from(n - half) / T.from(n);
+            each := T.from(half);
+            for mean: in means, sum: in squares, more: in m, more_squares: in q {
+                apart := more* - mean*;
+                mean* += apart * share;
+                sum* += more_squares* + apart * apart * share * each;
+            }
+            return;
+        }
+        for mean: in means { mean* = 0.0 }
+        for j: in 0..n {
+            row := p + isize.from(j) * row_step;
+            if step == 1 {
+                for mean: in means, x: in row[0..means.len] { mean* += x* }
+            } else {
+                for mean: in means, i: in 0.. { mean* += (row + isize.from(i) * step)[0]* }
+            }
+        }
+        rests: [WIDE]T = [0.0].repeat(WIDE);
+        rest := rests mut&[..means.len];
+        for mean: in means, sum: in squares { (mean*, sum*) = (mean* / T.from(n), 0.0) }
+        for j: in 0..n {
+            row := p + isize.from(j) * row_step;
+            if step == 1 {
+                for mean: in means, sum: in squares, left: in rest, x: in row[0..means.len] {
+                    d := x* - mean*;
+                    left* += d;
+                    sum* += d * d;
+                }
+            } else {
+                for mean: in means, sum: in squares, left: in rest, i: in 0.. {
+                    d := (row + isize.from(i) * step)[0]* - mean*;
+                    left* += d;
+                    sum* += d * d;
+                }
+            }
+        }
+        for mean: in means, sum: in squares, left: in rest {
+            off := left* / T.from(n);
+            mean* += off;
+            sum* = above_zero(sum* - left* * off);
+        }
+    };
+}
+
+with T: type, N: usize {
+    require(T.is.float(), "variances are for arrays of floats");
+
+    // The mean of the squares of the distances to the mean: how far the numbers are
+    // spread. Null when there are too few: none, or a sample of one.
+    Array(T, N).variance := proc(self: Self, of: Of = .sample) -> ?T {
+        n := self.len();
+        if n < (2 if of == .sample else 1) {
+            return null;
+        }
+        return moments_of(self).squares / count_for(n, of, T.from(0));
+    };
+
+    // The square root of the variance, in the unit of the numbers themselves.
+    Array(T, N).standard_deviation := proc(self: Self, of: Of = .sample) -> ?T {
+        found := self.variance(of)? orelse return null;
+        return math.sqrt(found);
+    };
+
+    // The variances along `axis`: of a matrix, `variance_axis(a, 0)` is that of each
+    // column. `.empty` when the axis has too few numbers for one.
+    Array(T, N).variance_axis := proc(self: Self, a: Allocator, axis: usize, of: Of = .sample) -> Result(Error, Array(T, N - 1)) {
+        if array.checked() and axis >= N {
+            std.panic("the array has no such axis");
+        }
+        n := self.shape[axis];
+        if n < (2 if of == .sample else 1) {
+            return .empty;
+        }
+        rest := self.pick(axis, 0);
+        out := try Array(T, N - 1).new(a, rest.shape);
+        by_ := count_for(n, of, T.from(0));
+        w := Walk(2, N - 1).new(rest.shape, [rest.strides, out.strides]);
+        while w mut&.next() {
+            from := self.data + w.at[0];
+            to := out.data + w.at[1];
+            if math.abs(self.strides[axis]) <= math.abs(w.step[0]) {
+                for i: in 0..w.n {
+                    k := isize.from(i);
+                    (to + k * w.step[1])[0]* = moments_run(from + k * w.step[0], self.strides[axis], n).squares / by_;
+                }
+            } else {
+                means: [WIDE]T = undefined;
+                squares: [WIDE]T = undefined;
+                for left: in 0..w.n by WIDE {
+                    count := math.min(WIDE, w.n - left);
+                    at := isize.from(left);
+                    moments_rows(from + at * w.step[0], w.step[0], self.strides[axis], n, means mut&[..count], squares mut&[..count]);
+                    for x: in squares[..count], i: in 0.. { (to + (at + isize.from(i)) * w.step[1])[0]* = x / by_ }
+                }
+            }
+        }
+        return out;
+    };
+
+    // The standard deviations along `axis`, as `variance_axis`.
+    Array(T, N).standard_deviation_axis := proc(self: Self, a: Allocator, axis: usize, of: Of = .sample) -> Result(Error, Array(T, N - 1)) {
+        out := try self.variance_axis(a, axis, of);
+        out.update(proc(x:) -> { return math.sqrt(x) });
+        return out;
+    };
+
+    // The moments of every number. The runs of an array that isn't in one are joined two
+    // by two as well: number i of `waiting` is of 2^i runs.
+    moments_of := proc(m: Array(T, N)) -> Moments(T) {
+        waiting: [64]Moments(T) = [Moments(T){ }].repeat(64);
+        runs: usize = 0;
+        w := Walk(1, N).new(m.shape, [m.strides]);
+        while w mut&.next() {
+            some := moments_run(m.data + w.at[0], w.step[0], w.n);
+            i: usize = 0;
+            while runs >> i & 1 == 1 {
+                some = waiting[i].join(some);
+                i += 1;
+            }
+            waiting[i] = some;
+            runs += 1;
+        }
+        out: Moments(T) = .{ };
+        for some: in waiting&, i: in 0.. {
+            if runs >> i & 1 == 1 { out = some*.join(out) }
+        }
+        return out;
+    };
+}

@@ -1,0 +1,142 @@
+// Numbers put in order, and items taken by their places.
+//
+//   try x.sorted(a)
+//   order := try m.column(0).order(a);  // the places of the numbers, smallest first
+//   try m.take(a, 0, order.run()?)      // the rows of m by their first column
+
+export { sort_run }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+going := import("walk.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Array := array.Array;
+Result := std.Result;
+Error := errors.Error;
+Walk := going.Walk;
+
+// A number of an array and its place there.
+Placed := proc(T: type) -> type {
+    return struct { x: T, place: usize };
+};
+
+with T: type {
+    // Moves the NaNs to the end and returns how many others there are.
+    nans_last := proc(items: *mut []T) -> usize {
+        end := items.len;
+        i: usize = 0;
+        while i < end {
+            if items[i]* != items[i]* {
+                end -= 1;
+                (items[i]*, items[end]*) = (items[end]*, items[i]*);
+            } else {
+                i += 1;
+            }
+        }
+        return end;
+    };
+
+    // Sorts them, with NaNs at the end: no number is before or after those.
+    sort_run := proc(items: *mut []T) {
+        if T.is.float() {
+            std.sort.sort(items[..nans_last(items)]);
+        } else {
+            std.sort.sort(items);
+        }
+    };
+}
+
+with T: type {
+    // The numbers from the smallest to the largest, NaNs at the end.
+    Array(T, 1).sorted := proc(self: Self, a: Allocator) -> Result(Error, Self) {
+        return self.sorted_axis(a, 0);
+    };
+
+    // The places of the numbers from the smallest to the largest: `x.at([order.at([0])])`
+    // is the smallest. Equal ones keep their order, NaNs are at the end.
+    Array(T, 1).order := proc(self: Self, a: Allocator) -> Result(Error, Array(usize, 1)) {
+        n := self.len();
+        out := try Array(usize, 1).new(a, [n]);
+        @undo defer out mut&.drop(a);
+        // (the numbers beside their places: looking each up again would take longer)
+        items := try a.alloc(Placed(T), n);
+        defer a.free(items);
+        end: usize = 0;
+        for i: in 0..n {
+            x := self.at([i]);
+            end += usize.from(x == x);
+        }
+        (low: usize, high: usize) = (0, end);
+        for i: in 0..n {
+            x := self.at([i]);
+            if x == x {
+                items[low]* = .{ .x = x, .place = i };
+                low += 1;
+            } else {
+                items[high]* = .{ .x = x, .place = i };
+                high += 1;
+            }
+        }
+        std.sort.sort_by(items[..end], proc(p:, q:) -> { return p.x < q.x });
+        // then those that are equal by their places
+        first: usize = 0;
+        for i: in 1..end + 1 {
+            if i < end and items[i]*.x == items[first]*.x { continue }
+            if i > first + 1 { std.sort.sort_by(items[first..i], proc(p:, q:) -> { return p.place < q.place }) }
+            first = i;
+        }
+        for place: in out.memory, item: in items { place* = item*.place }
+        break @undo;
+        return out;
+    };
+}
+
+with T: type, N: usize {
+    // The numbers along `axis` from the smallest to the largest, for each place of the
+    // others: of a matrix, `sorted_axis(a, 0)` sorts each column.
+    Array(T, N).sorted_axis := proc(self: Self, a: Allocator, axis: usize) -> Result(Error, Self) {
+        if array.checked() and axis >= N {
+            std.panic("the array has no such axis");
+        }
+        out := try self.copy(a);
+        @undo defer out mut&.drop(a);
+        n := self.shape[axis];
+        room := try a.alloc(T, n);
+        defer a.free(room);
+        shape := out.shape;
+        shape[axis] = math.min(n, 1);
+        step := out.strides[axis];
+        w := Walk(1, N).new(shape, [out.strides]);
+        while w mut&.next() {
+            for i: in 0..w.n {
+                from := out.data + w.at[0] + isize.from(i) * w.step[0];
+                if step == 1 {
+                    sort_run(from[0..n]);
+                    continue;
+                }
+                for x: in room, j: in 0.. { x* = (from + isize.from(j) * step)[0]* }
+                sort_run(room);
+                for x: in room, j: in 0.. { (from + isize.from(j) * step)[0]* = x* }
+            }
+        }
+        break @undo;
+        return out;
+    };
+
+    // The items at these places along `axis`, in this order: rows of a matrix with
+    // `m.take(a, 0, places)`. A place may come twice.
+    Array(T, N).take := proc(self: Self, a: Allocator, axis: usize, places: *[]usize) -> Result(Error, Self) {
+        if array.checked() and axis >= N {
+            std.panic("the array has no such axis");
+        }
+        shape := self.shape;
+        shape[axis] = places.len;
+        out := try Self.new(a, shape);
+        @undo defer out mut&.drop(a);
+        for place: in places, i: in 0.. { try out.part(axis, i, i + 1).assign(self.part(axis, place*, place* + 1)) }
+        break @undo;
+        return out;
+    };
+}
