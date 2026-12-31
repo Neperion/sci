@@ -1,0 +1,214 @@
+// Lowest points, fits, equations and zeros: how many come out right, how often the function is
+// asked for, and how long it takes. The same with SciPy, Julia and Fortran: minima.py, minima.jl,
+// minima.f90, which read the curves from a file:
+//
+//   nox run -O fast bench/minima.nox -- curves > curves.txt
+//   nox run -O fast bench/minima.nox
+std := import("std.nox");
+using std.prelude;
+sci := import("../sci.nox");
+curves := import("../tests/curves.nox");
+problems := import("../tests/problems.nox");
+systems := import("../tests/systems.nox");
+math := std.math;
+
+// The curves of NIST as text: name, how many parameters and places; the two starts, the best
+// parameters; then each place and its value.
+write_curves := proc() {
+    line := proc(numbers: *[]f64) {
+        for x: in numbers { print(f" {x*}") }
+        print("\n");
+    };
+    for c: in curves.all& {
+        println(f"{c*.name} {c*.best.len} {c*.values.len}");
+        line(c*.far);
+        line(c*.near);
+        line(c*.best);
+        for place: in c*.places, value: in c*.values { line([place*[0], place*[1], value*]&) }
+    }
+};
+
+Count := struct { right: usize = 0, asked: usize = 0 };
+
+// The best of some runs.
+timed := proc(name: *str, of: usize, f: proc() -> Result(sci.Error, Count)) -> Result(sci.Error) {
+    clock := std.Stream.blocking();
+    best := i64.max;
+    count: Count = .{ };
+    runs: usize = 0;
+    began := clock.now(.monotonic);
+    while runs < 5 or clock.now(.monotonic) - began < 250_000_000 {
+        start := clock.now(.monotonic);
+        count = try f();
+        best = math.min(best, clock.now(.monotonic) - start);
+        runs += 1;
+    }
+    println(f"{name#<34}{count.right#4} of {of#<4}{count.asked#8} asked{f64.from(best) / 1e6#10.3} ms");
+    return .ok;
+};
+
+fits := proc() -> Result(sci.Error, Count) {
+    a := std.heap.allocator;
+    count: Count = .{ };
+    for c: in curves.all& {
+        starts: [2]*[]f64 = [c*.far, c*.near];
+        for start: in starts {
+            fitted := try sci.fit(a, c*.places, c*.values, start, proc(place:, b:) -> { return c*.curve*(place, b) });
+            off := 0.0;
+            for p: in fitted.parameters.memory, right: in c*.best { off = math.max(off, math.abs(p* / right* - 1.0)) }
+            count.right += 1 if off < 1e-6 else 0;
+            count.asked += fitted.asked;
+            fitted mut&.drop(a);
+        }
+    }
+    return count;
+};
+
+squares := proc() -> Result(sci.Error, Count) {
+    a := std.heap.allocator;
+    count: Count = .{ };
+    for p: in problems.all& {
+        low := try sci.minimize_squares(a, p*.start, p*.count, proc(x:, off:) -> { p*.offs*(x, off) });
+        count.right += 1 if low.value - p*.lowest < 1e-9 * math.max(p*.lowest, 1.0) else 0;
+        count.asked += low.asked;
+        low mut&.drop(a);
+    }
+    return count;
+};
+
+heights := proc() -> Result(sci.Error, Count) {
+    a := std.heap.allocator;
+    count: Count = .{ };
+    for p: in problems.all& {
+        low := try sci.minimize(a, p*.start, proc(x:) -> {
+            off: [40]f64 = [0.0].repeat(40);
+            p*.offs*(x, off mut&[..p*.count]);
+            sum := 0.0;
+            for v: in off&[..p*.count] { sum += v* * v* }
+            return sum;
+        });
+        count.right += 1 if low.value - p*.lowest < 1e-9 * math.max(p*.lowest, 1.0) else 0;
+        count.asked += low.asked;
+        low mut&.drop(a);
+    }
+    return count;
+};
+
+// A long, bent valley for each two of the numbers (Rosenbrock 1960), with its slopes.
+valleys := proc(x: *[]f64, slopes: *mut []f64) -> f64 {
+    sum := 0.0;
+    for i: in 0..x.len / 2 {
+        (p:, q:) = (x[2 * i + 1]* - x[2 * i]* * x[2 * i]*, 1.0 - x[2 * i]*);
+        sum += 100.0 * p * p + q * q;
+        slopes[2 * i]* = -400.0 * p * x[2 * i]* - 2.0 * q;
+        slopes[2 * i + 1]* = 200.0 * p;
+    }
+    return sum;
+};
+
+with_slopes := proc() -> Result(sci.Error, Count) {
+    a := std.heap.allocator;
+    start: [1000]f64 = undefined;
+    for x: in start mut&, i: in 0..1000 { x* = -1.2 + 0.1 * f64.from(i % 7) }
+    low := try sci.minimize_with_slopes(a, start&, valleys);
+    defer low mut&.drop(a);
+    off := 0.0;
+    for x: in low.x.memory { off = math.max(off, math.abs(x* - 1.0)) }
+    return .{ .right = 1 if off < 1e-6 else 0, .asked = low.asked };
+};
+
+// The classic systems from their usual starts, and from ten and a hundred times as far.
+classic_systems := proc() -> Result(sci.Error, Count) {
+    a := std.heap.allocator;
+    count: Count = .{ };
+    for s: in systems.all& {
+        for times: in [1.0, 10.0, 100.0] {
+            (start:, values:) = ([0.0].repeat(100), [0.0].repeat(100));
+            x := start mut&[..s*.n];
+            s*.begin*(x);
+            for x: in x { x* *= times }
+            switch sci.solve_equations(a, x, proc(x:, off:) -> {
+                count.asked += 1;
+                s*.offs*(x, off);
+            }) {
+                .ok => found: do {
+                    s*.offs*(found.x.memory, values mut&[..s*.n]);
+                    most := 0.0;
+                    for v: in values&[..s*.n] { most = math.max(most, math.abs(v*)) }
+                    count.right += 1 if most < 1e-7 else 0;
+                    found mut&.drop(a);
+                }
+                .err do { }
+            }
+        }
+    }
+    return count;
+};
+
+// A string between two walls, 100 places of it.
+string := proc(x: *[]f64, off: *mut []f64) {
+    n := x.len;
+    h := 1.0 / f64.from(n + 1);
+    for i: in 0..n {
+        t := x[i]* + f64.from(i + 1) * h + 1.0;
+        off[i]* = 2.0 * x[i]* - (x[i - 1]* if i > 0 else 0.0) - (x[i + 1]* if i + 1 < n else 0.0) + 0.5 * h * h * t * t * t;
+    }
+};
+
+equations := proc() -> Result(sci.Error, Count) {
+    a := std.heap.allocator;
+    found := try sci.solve_equations(a, [0.0].repeat(100)&, string);
+    defer found mut&.drop(a);
+    off: [100]f64 = undefined;
+    string(found.x.memory, off mut&);
+    most := 0.0;
+    for v: in off& { most = math.max(most, math.abs(v*)) }
+    return .{ .right = 1 if most < 1e-9 else 0, .asked = found.asked };
+};
+
+zeros := proc() -> Result(sci.Error, Count) {
+    count: Count = .{ };
+    c := count mut&;
+    one := proc(c: *mut Count, x: f64, right: f64) { c*.right += 1 if math.abs(x - right) <= 1e-12 * math.max(1.0, math.abs(right)) else 0 };
+    one(c, try sci.find_zero(0.0, 1.0, proc(x:) -> {
+        c*.asked += 1;
+        return math.cos(x) - x;
+    }), 0.7390851332151607);
+    one(c, try sci.find_zero(0.0, 2.0 * math.pi, proc(x:) -> {
+        c*.asked += 1;
+        return x - 0.99 * math.sin(x) - 0.1;
+    }), 0.8316604237910569);
+    one(c, try sci.find_zero(-100.0, 700.0, proc(x:) -> {
+        c*.asked += 1;
+        return math.exp(x) - 1e10;
+    }), 23.025850929940457);
+    one(c, try sci.find_zero(-1.0, 4.0, proc(x:) -> {
+        c*.asked += 1;
+        return math.pow(x, 9.0);
+    }), 0.0);
+    one(c, try sci.find_zero(0.0, 5.0, proc(x:) -> {
+        c*.asked += 1;
+        return math.pow(x - 1.0, 3.0);
+    }), 1.0);
+    one(c, try sci.find_zero(0.0, 1.0, proc(x:) -> {
+        c*.asked += 1;
+        return x - 1e-12;
+    }), 1e-12);
+    return count;
+};
+
+main := proc() -> Result(sci.Error) {
+    args := std.process.args();
+    if args.len > 1 and args[1]*.eq("curves"&) {
+        write_curves();
+        return .ok;
+    }
+    try timed("fit, 27 curves, 2 starts"&, 54, fits);
+    try timed("squares, 22 problems"&, 22, squares);
+    try timed("heights, 22 problems"&, 22, heights);
+    try timed("1000 numbers with slopes"&, 1, with_slopes);
+    try timed("20 systems, 3 starts"&, 60, classic_systems);
+    try timed("100 equations"&, 1, equations);
+    try timed("6 zeros"&, 6, zeros);
+    return .ok;
+};

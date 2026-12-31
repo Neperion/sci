@@ -1,4 +1,5 @@
-// A curve through measurements: the least squares fit of a parabola.
+// A curve through measurements whose unknowns only multiply something: a parabola. (Any other curve:
+// coffee.nox.)
 //
 //   nox run examples/fit.nox
 std := import("std.nox");

@@ -1,0 +1,201 @@
+// Where a function of one number is 0, and where it is lowest.
+//
+//   x := try sci.find_zero(0.0, 1.0, proc(x:) -> { return math.cos(x) - x });      // 0.739085...
+//   zeros := try sci.find_zeros(a, 0.0, 10.0, proc(x:) -> { return math.sin(x) }); // 0, π, 2π, 3π
+//   low := try sci.find_lowest(0.0, 5.0, proc(x:) -> { return x * x - 3.0 * x });  // low.x is 1.5
+
+export { Lowest, find_lowest, find_zero, find_zeros }
+
+std := import("std.nox");
+array := import("array.nox");
+cross := import("cross.nox");
+errors := import("errors.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Vector := array.Vector;
+Result := std.Result;
+Error := errors.Error;
+Crossing := cross.Crossing;
+is_same_side := cross.is_same_side;
+
+Function := proc(x: f64) -> f64;
+
+// The place between `from` and `to` where the function crosses 0, to the last digit. It must be
+// above 0 at one end and below at the other. (Where it jumps from one side to the other that is
+// the place, but not where it runs off to infinity.)
+find_zero := proc(from: f64, to: f64, f: Function) -> Result(Error, f64) {
+    if !(math.abs(from) < f64.inf and math.abs(to) < f64.inf) {
+        return .not_finite;
+    }
+    (start:, end:) = (f(from), f(to));
+    if start != start or end != end {
+        return .not_finite;
+    }
+    if start == 0.0 or from == to {
+        return from if start == 0.0 else .no_sign_change;
+    }
+    if end == 0.0 {
+        return to;
+    }
+    if is_same_side(start, end) {
+        return .no_sign_change;
+    }
+    return between(from, start, to, end, f);
+};
+
+// The crossing between two places on both sides of 0.
+between := proc(from: f64, start: f64, to: f64, end: f64, f: Function) -> Result(Error, f64) {
+    search := Crossing.new(from, start, to, end);
+    turn := 0;
+    while search mut&.next()? => x: {
+        (p:, q:) = (search.x1, search.x2);
+        at := x;
+        turn += 1;
+        if search.t == 0.5 {
+            // The middle of 1e-9 and 1e9 is 1, and where halving takes so long the place is 0 or
+            // close to it.
+            (small:, large:) = (math.min(math.abs(p), math.abs(q)), math.max(math.abs(p), math.abs(q)));
+            is_far := large > 1e3 * small and (small > 0.0 or turn > 40);
+            if is_same_side(-p, q) {
+                if turn > 40 { at = 0.0 }
+            } else if is_far { at = math.copysign(math.sqrt(math.max(small, 0x1p-1074)) * math.sqrt(large), p + q) }
+            search.asked = at;
+        }
+        height := f(at);
+        if height != height {
+            return .not_finite;
+        }
+        search mut&.tell(height);
+    }
+    (x:, height:) = (search.x1, search.f1) if math.abs(search.f1) < math.abs(search.f2) else (search.x2, search.f2);
+    // (higher than at both ends: it has no end there)
+    if math.abs(height) > 2.0 * math.max(math.abs(start), math.abs(end)) {
+        return .no_solution;
+    }
+    return x;
+};
+
+// The places between `from` and `to` where the function is 0, in order: where it crosses 0, and
+// where it only touches it. It is asked for `places` places first, and two that are closer to each
+// other than these may be missed.
+find_zeros := proc(a: Allocator, from: f64, to: f64, f: Function, places: usize = 1000) -> Result(Error, Vector(f64)) {
+    if !(math.abs(from) < f64.inf and math.abs(to) < f64.inf) {
+        return .not_finite;
+    }
+    found: std.List(f64) = .{ };
+    defer found mut&.drop(a);
+    count := math.max(places, 2) - 1;
+    (x0:, f0:, x1:, f1:) = (from, f(from), from, 0.0);
+    f1 = f0;
+    if f0 == 0.0 { try found mut&.append(a, from) }
+    // (the largest height so far, to tell what is as good as 0)
+    most := math.abs(f0) if math.abs(f0) < f64.inf else 0.0;
+    for i: in 1..count + 1 {
+        part := f64.from(i) / f64.from(count);
+        x := to if i == count else from + part * (to - from);
+        height := f(x);
+        if math.abs(height) < f64.inf { most = math.max(most, math.abs(height)) }
+        if height == 0.0 {
+            try found mut&.append(a, x);
+        } else if is_same_side(-f1, height) {
+            switch between(x1, f1, x, height, f) {
+                .ok => zero: do { try found mut&.append(a, zero) }
+                // (it runs off to infinity there, or isn't defined)
+                .err do { }
+            }
+        } else if i > 1 and math.abs(f1) < math.abs(f0) and math.abs(f1) <= math.abs(height) and is_same_side(f0, f1) and is_same_side(f1, height) {
+            // it comes close to 0 and goes away again
+            dip := cross.Lowest.new(x0, f0, x1, f1, x, height);
+            while dip mut&.next()? => at: { dip mut&.tell(f(at)) }
+            (at:, low:) = (dip.x1, dip&.height());
+            if is_same_side(-low, f1) {
+                // (it went through: twice)
+                for side: in [x0, x] {
+                    switch between(side, f0 if side == x0 else height, at, low, f) {
+                        .ok => zero: do { try found mut&.append(a, zero) }
+                        .err do { }
+                    }
+                }
+            } else if math.abs(low) <= 1e-13 * most { try found mut&.append(a, at) }
+        }
+        (x0, f0, x1, f1) = (x1, f1, x, height);
+    }
+    return Vector(f64).from(a, [found.elems.len], found.elems);
+};
+
+// A lowest place: where, and how high it is there.
+Lowest := struct {
+    x: f64,
+    value: f64,
+};
+
+// The lowest place of the function from `from` to `to`, the ends included. It is asked for
+// `places` places first and then between the lowest one and those beside it, so a narrow valley
+// may be missed. (For the highest place, search the lowest of the same with a minus.)
+find_lowest := proc(from: f64, to: f64, f: Function, places: usize = 50) -> Result(Error, Lowest) {
+    if !(math.abs(from) < f64.inf and math.abs(to) < f64.inf) {
+        return .not_finite;
+    }
+    count := math.max(places, 3) - 1;
+    place := proc(from: f64, to: f64, i: usize, count: usize) -> f64 {
+        return to if i == count else from + f64.from(i) / f64.from(count) * (to - from);
+    };
+    best: usize = 0;
+    value := f64.inf;
+    for i: in 0..count + 1 {
+        height := f(place(from, to, i, count));
+        if height < value { (best, value) = (i, height) }
+    }
+    if value == f64.inf {
+        return .not_finite;
+    }
+    if value == -f64.inf {
+        return .no_minimum;
+    }
+    // Between its neighbours: by parabolas, and by the golden section where these fail
+    // (Brent 1973).
+    middle := place(from, to, best, count);
+    (low:, high:) = (place(from, to, best - (1 if best > 0 else 0), count), place(from, to, math.min(best + 1, count), count));
+    if low > high { (low, high) = (high, low) }
+    GOLDEN := 0.3819660112501051;
+    (x:, w:, v:, fx:, fw:, fv:) = (middle, middle, middle, value, value, value);
+    (step:, before:) = (0.0, 0.0);
+    for _ in 0..200 {
+        half := 0.5 * (low + high);
+        near := 1e-8 * math.abs(x) + 1e-10 * math.abs(to - from);
+        if math.abs(x - half) <= 2.0 * near - 0.5 * (high - low) { break }
+        is_golden := true;
+        if math.abs(before) > near {
+            r := (x - w) * (fx - fv);
+            q := (x - v) * (fx - fw);
+            p := (x - v) * q - (x - w) * r;
+            q = 2.0 * (q - r);
+            if q > 0.0 { p = -p } else { q = -q }
+            (last:, _) = (before, 0);
+            before = step;
+            if math.abs(p) < math.abs(0.5 * q * last) and p > q * (low - x) and p < q * (high - x) {
+                step = p / q;
+                at := x + step;
+                if at - low < 2.0 * near or high - at < 2.0 * near { step = math.copysign(near, half - x) }
+                is_golden = false;
+            }
+        }
+        if is_golden {
+            before = low - x if x >= half else high - x;
+            step = GOLDEN * before;
+        }
+        at := x + (step if math.abs(step) >= near else math.copysign(near, step));
+        height := f(at);
+        if height <= fx {
+            if at >= x { low = x } else { high = x }
+            (v, fv, w, fw, x, fx) = (w, fw, x, fx, at, height);
+        } else {
+            if at < x { low = at } else { high = at }
+            if height <= fw or w == x { (v, fv, w, fw) = (w, fw, at, height) } else if height <= fv or v == x or v == w { (v, fv) = (at, height) }
+        }
+        if fx == -f64.inf {
+            return .no_minimum;
+        }
+    }
+    return .{ .x = x, .value = fx };
+};

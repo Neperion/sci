@@ -1,0 +1,113 @@
+// A curve through measurements.
+//
+//   // the charge of a battery over time
+//   fitted := try sci.fit(a, time, charge, [1.0, 1.0]&, proc(t:, p:) -> { return p[0]* * math.exp(-p[1]* * t*) });
+//   fitted.parameters            // where the curve is closest to the measurements
+//   fitted.errors                // and how far off each parameter may be
+//   fitted.explained             // 1: the curve explains all of it. 0: a constant does as well.
+//
+// Closest is where the sum of the squares of what is left is the least. A place of measurement can
+// be of any type: a number, a point, a struct.
+
+export { Fit, FitOptions, fit }
+
+std := import("std.nox");
+array := import("array.nox");
+errors := import("errors.nox");
+squares := import("squares.nox");
+math := std.math;
+Allocator := std.mem.Allocator;
+Vector := array.Vector;
+Result := std.Result;
+Error := errors.Error;
+Curve := squares.Curve;
+Squares := squares.Squares;
+
+FitOptions := struct {
+    // How far off each measured value may be (one standard deviation). Values that are surer count
+    // for more, and the parameters' errors follow from these. Without them all count the same, and
+    // how far off they are is taken from what the curve leaves.
+    errors: *[]f64 = []&,
+    // The least and the most that each parameter may be (`-f64.inf` and `f64.inf` where there is no
+    // limit).
+    least: *[]f64 = []&,
+    most: *[]f64 = []&,
+    // How far off the closest curve each parameter may be, as a part of its size.
+    tolerance: f64 = 1e-8,
+};
+
+// A curve that was fitted.
+Fit := struct {
+    parameters: Vector(f64),
+    // How far off each may be: one standard deviation. (0 for one that is held by a limit.)
+    errors: Vector(f64),
+    // How far the values are from the curve: their standard deviation. With `errors` given as parts
+    // of these: about 1 if the curve and the errors are right.
+    left: f64,
+    // Which part of the differences between the values the curve explains (R²).
+    explained: f64,
+    // How often the curve was asked for all places.
+    asked: usize,
+};
+
+Fit.drop := proc(self: *mut Self, a: Allocator) {
+    self*.parameters mut&.drop(a);
+    self*.errors mut&.drop(a);
+    self* = undefined;
+};
+
+with P: type {
+    // Searches for the parameters with which `curve` is closest to the values measured at `places`,
+    // beginning at `start`.
+    fit := proc(a: Allocator, places: *[]P, values: *[]f64, start: *[]f64, curve: Curve(P), options: FitOptions = .{ }) -> Result(Error, Fit) {
+        (n:, m:) = (start.len, values.len);
+        if places.len != m or options.errors.len != 0 and options.errors.len != m {
+            return .shape_mismatch;
+        }
+        for e: in options.errors {
+            if !(e* > 0.0 and e* < f64.inf) {
+                return .not_finite;
+            }
+        }
+        parameters := try Vector(f64).from(a, [n], start);
+        @undo defer parameters mut&.drop(a);
+        doubt := try Vector(f64).new(a, [n]);
+        @undo defer doubt mut&.drop(a);
+        s := try Squares.make(a, parameters.memory, m, .{ .least = options.least, .most = options.most, .tolerance = options.tolerance });
+        defer s mut&.drop(a);
+
+        // how much they differ, each as much as it counts
+        (sum:, count:, all:) = (0.0, 0.0, 0.0);
+        for i: in 0..m {
+            weight := 1.0 / options.errors[i]* if options.errors.len > 0 else 1.0;
+            sum += weight * weight * values[i]*;
+            count += weight * weight;
+            all += weight * values[i]* * (weight * values[i]*);
+        }
+        middle := sum / count;
+        spread := 0.0;
+        for i: in 0..m {
+            off := (values[i]* - middle) / (options.errors[i]* if options.errors.len > 0 else 1.0);
+            spread += off * off;
+        }
+        // (the last digits of the values are noise)
+        s.noise = 0x1p-53 * math.sqrt(all);
+        s.values = values;
+        for w: in s.weights, i: in 0..m { w* = 1.0 / options.errors[i]* if options.errors.len > 0 else 1.0 }
+        try s mut&.go(squares.no_offs, places, curve);
+
+        more := f64.from(m - n);
+        left := math.sqrt(s.value / more) if m > n else 0.0;
+        // (as many values as parameters don't tell how far off they are)
+        one := 1.0 if options.errors.len > 0 else (left if m > n else f64.inf);
+        try s mut&.doubt(one, doubt.memory);
+        break @undo;
+        return .{
+            .parameters = parameters,
+            .errors = doubt,
+            .left = left,
+            .explained = 1.0 - s.value / spread if spread > 0.0 else 1.0,
+            .asked = s.asked,
+        };
+    };
+}

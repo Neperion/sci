@@ -40,7 +40,24 @@ is given. Fortran has none; it got SciPy's:
 | y' = y², which ends at 1, asked for at 2 | none | error | 4.8e14, and a flag | 5.4e15, and a flag | 3.1e14, and a flag |
 | a relay by a method for stiff equations, to 1e-6 | 0 | -0.000005 | **848114** | -0.006 | **-948** |
 
-NumPy does the last two right with a copy it doesn't mention. sci says that the
+And with lowest points, zeros and curves (SciPy's `optimize`, Julia's Optim, LsqFit,
+NonlinearSolve and Roots), again as they come:
+
+| | right | sci | SciPy | Julia |
+|---|---|---|---|---|
+| the lowest place of e^-x | none | error | 12.01, success | 18.9, converged |
+| of cos x, from 0, which is the top | 3.14159 | 3.14159 | 0, success | 0, converged |
+| of 1e-9 (x - 3)², from 0 | 3 | 3 | 0, success | 0, converged |
+| of (x / 1e6 - 3)², from 1e6 | 3e6 | 3e6 | 1e6, success | 3e6 |
+| slopes given with a wrong sign, lowest at (1, 2) | none | error | (0, 0), success | (0, 0), and a flag |
+| the zero of tan between 1 and 2 | none | error | 1.5708 | 1.5708 |
+| x² + 1 = 0, from 1 | none | error | 0, and a warning | 0, and a flag |
+| the curve 2.5e-9 e^(-1.3 x) + 5e-10, nothing below 0 | 2.5e-9, 1.3, 5e-10 | right | 1e-9, 1, 1e-9 | 1.04e-9, 1, 9.8e-10 |
+| the curve 2.5 e^(-1.3 x) + 0.5, computed in f32 | 2.5, 1.3, 0.5 | right | 1.47, 1.17, 0.67, and a warning | error |
+| a curve that doesn't depend on its fourth parameter | none | error | 1, and a warning | right without errors |
+| errors of the parameters when the measurements get ten times as inexact | ten times | ten times | the same | ten times |
+
+NumPy does the last two of the first table right with a copy it doesn't mention. sci says that the
 memory is shared and leaves the copy to the program.
 
 ## The choices
@@ -430,6 +447,72 @@ through the floor.
 **Failing is an error.** An equation whose answer ends, as y' = y², gives `.too_steep`. SciPy and
 Julia return numbers of 1e14 with a flag beside them that has to be read.
 
+### Lowest points, curves and equations: what they answer is one
+
+`minimize`, `minimize_with_slopes`, `minimize_squares`, `fit`, `solve_equations`, `find_zero`,
+`find_zeros` and `find_lowest` are eight names for eight questions. SciPy's `minimize` has 15
+methods, `root` ten, `curve_fit` three, `root_scalar` eight, and each with its own options for when
+to stop, which decide whether the answer is right: with them as they come BFGS finds 14 of the 22
+lowest points below, and 17 with the strictest. Here there is one method for each
+question, and it stops where the numbers don't tell more.
+
+**Nothing is taken to be about 1.** That is what most of the wrong answers above come from: a
+slope of 1e-9 counts as flat, a step of 1e-8 as small, and 1e6 starts with a step of 1. sci asks at
+the start how far each number has to move to matter, and measures everything else in that. So a
+problem in metres and the same one in nanometres have the same answer (`test_every_size`).
+
+**Noise is measured.** The slopes come from differences between places close by. Too close, and
+they are the noise of the function; too far, and its bend is in them. How much noise there is
+shows in the differences of differences (Moré and Wild 2011), which takes a few calls, and where
+it is so coarse that it shows only farther apart, a few more (`test_kinds_of_noise`,
+`test_rounded_curves`). That sets how far apart the places are, and tells when it can't
+get any lower. So the lowest point of a simulation that is right to a few digits is found, as well
+as these digits tell, where the usual step of 1e-8 finds slopes that aren't there.
+
+**A lowest point is one.** Where it got flat it looks beside it, along the ways that change
+nothing, before it says so: a top, a ridge or a saddle is as flat, and `minimize` of cos x that
+begins at 0 goes down to π. Ground that goes down without end is `.no_minimum`; one where the last
+steps still made a difference `.no_convergence`. Slopes that aren't those of the function, the most
+common mistake of all with them, are found where it starts: `.wrong_slopes`.
+
+**Heights:** L-BFGS with the last 50 steps (20 with more than 200 numbers), with a scale for each
+number. L-BFGS-B keeps 10, from when memory was dear.
+
+**Curves and squares:** Levenberg's and Marquardt's way with trust regions, as MINPACK, and more
+of what was found out since: the slopes are measured only when what each step teaches about them
+isn't enough any more (Broyden 1965), a step that was wrong because the ground bends is tried
+again along the bend (Transtrum and Sethna 2012), and the bend is learned where the curve
+doesn't get close to the data (NL2SOL, 1981). At first no parameter moves by more than its own size:
+MINPACK's first step may be a hundred times as long, and a curve that is sent to where the data
+says nothing never comes back. Limits hold at every step, with no variant for them.
+
+NIST has 27 sets of data whose best curves are known to 11 digits, with two starts each, one of
+them bad. `fit` finds all 54, to six digits or more, as they come. MINPACK finds 29 that way, SciPy's
+other method at most 43, and Julia's LsqFit 49.
+
+**The errors of a fit are what was asked.** `errors` in the options are how far off each value may
+be, and `Fit.errors` follow from them. `curve_fit` takes them only as weights unless it is told
+`absolute_sigma=True`, so that measurements ten times as bad give parameters as sure as before. A
+parameter that the data says nothing about is `.undetermined`, and so are more parameters than
+values.
+
+**Equations:** every one counts as much as the others, by how much it changes, so that one in
+1e10 and one in 1e-10 can stand side by side. Where that ends at a place that is no solution it is
+tried again with the numbers as they are, then from around the start. An answer
+is checked: each equation must be 0 beside the numbers it is the difference of, there, not where it
+started. Of 20 systems of the usual collection (Moré, Garbow and Hillstrom 1981), from their
+start and from ten and a hundred times as far, it solves 55 of 60, MINPACK 47, and Julia 59: it
+computes the slopes to the last digit from the program itself, which Nox can't.
+
+**Zeros:** Chandrupatla's search (1997), which takes a third of the calls of Brent's or less where
+the function is flat. When the two ends differ much in size, the middle is that of the exponents:
+a zero between 1e-300 and 1e300 takes 21 calls.
+A pole changes its sign too, and is an error. `find_zeros` finds those
+between two ends, and those where the function only touches 0.
+
+**What it can't know.** There may be a lower point elsewhere: all but `find_lowest` go
+down from where they start, as those of the others do.
+
 ## Speed
 
 The machine is a cloud server (Xeon at 2.1 GHz with AVX-512, 4 processors), the
@@ -553,6 +636,28 @@ SciPy, Julia and Fortran were told which method to take, and which numbers of th
 which. sci found out both. (SciPy doesn't count the rates that the slopes take.) `bench/equations.nox`, `equations.py`, `equations.jl` and
 `equations.f90` make this table.
 
+Lowest points, curves and equations: how many were right, how often the function was asked, and
+milliseconds for all. An answer that brings slopes counts once, as those of Julia's do, which
+computes them from the program. SciPy and Julia with the method that found the most:
+
+| | sci | SciPy | Julia | Fortran |
+|---|---|---|---|---|
+| 27 curves of NIST from two starts | 54 of 54 | 43 | 49 | 29 |
+| | 6655, 14.6 ms | 14584, 589 ms | 12906, 49.7 ms | 8059, 8.7 ms |
+| 22 sums of squares | 21 of 22 | 20 | 21 | |
+| | 3368, 1.9 ms | 4408, 91 ms | 1730, 3.9 ms | |
+| the same as heights alone | 21 of 22 | 17 | 18 | |
+| | 12325, 3.8 ms | 17520, 494 ms | 30015, 7.3 ms | |
+| 20 systems of equations from three starts | 55 of 60 | 47 | 59 | |
+| | 43048, 24.8 ms | 5068, 118 ms | 6241, 17.9 ms | |
+| 1000 numbers with slopes | 163, 3.8 ms | 178, 13.9 ms | 233, 3.2 ms | 246, 14.7 ms |
+| 100 equations | 122, 0.85 ms | 108, 1.6 ms | 1053, 1.9 ms | 106, 0.55 ms |
+| 6 zeros | 147, 0.004 ms | 244, 7.9 ms | 134, 0.005 ms | |
+
+(The calls for systems include those where there was no way: sci begins seven times before it says
+so.) Fortran is MINPACK and L-BFGS-B, which SciPy calls too.
+`bench/minima.nox`, `minima.py`, `minima.jl` and `minima.f90` make this table.
+
 What is slower than it should be:
 
 - **Solving with threads** gains little below 2000 equations: the columns that
@@ -587,5 +692,9 @@ What is slower than it should be:
   thousands of numbers that all depend on many others
 - a pulse of the rates that is far shorter than a step while nothing else happens isn't seen,
   here as elsewhere: `.jumps` or `.longest` tell of it
+- the lowest of all points where there are many, whole numbers, conditions between the numbers
+  (only a least and a most for each), curves that ignore what is far off
+- the slopes of a program from the program itself
+- systems of more than a few hundred equations of which each has only a few unknowns
 - graphics cards: a package of its own later, on top of `gpu`
 - `.npz`, several arrays in one file

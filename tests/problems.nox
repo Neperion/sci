@@ -1,0 +1,190 @@
+// The problems that programs for minima are tried on (Moré, Garbow and Hillstrom 1981, "Testing
+// Unconstrained Optimization Software"): each has some numbers whose squares should add up to as
+// little as possible, where to begin, and how little that is.
+export { Problem, all }
+
+std := import("std.nox");
+math := std.math;
+Problem := struct { name: *str, start: *[]f64, count: usize, lowest: f64, offs: *proc(x: *[]f64, out: *mut []f64) };
+rosenbrock := proc(x: *[]f64, r: *mut []f64) {
+    r[0]* = 10.0 * (x[1]* - x[0]* * x[0]*);
+    r[1]* = 1.0 - x[0]*;
+};
+freudenstein := proc(x: *[]f64, r: *mut []f64) {
+    (a:, b:) = (x[0]*, x[1]*);
+    r[0]* = -13.0 + a + ((5.0 - b) * b - 2.0) * b;
+    r[1]* = -29.0 + a + ((b + 1.0) * b - 14.0) * b;
+};
+powell_bad := proc(x: *[]f64, r: *mut []f64) {
+    r[0]* = 1e4 * x[0]* * x[1]* - 1.0;
+    r[1]* = math.exp(-x[0]*) + math.exp(-x[1]*) - 1.0001;
+};
+brown_bad := proc(x: *[]f64, r: *mut []f64) {
+    r[0]* = x[0]* - 1e6;
+    r[1]* = x[1]* - 2e-6;
+    r[2]* = x[0]* * x[1]* - 2.0;
+};
+beale := proc(x: *[]f64, r: *mut []f64) {
+    y: [3]f64 = [1.5, 2.25, 2.625];
+    p := 1.0;
+    for i: in 0..3 {
+        p *= x[1]*;
+        r[i]* = y[i] - x[0]* * (1.0 - p);
+    }
+};
+jennrich := proc(x: *[]f64, r: *mut []f64) {
+    for i: in 0..10 {
+        k := f64.from(i + 1);
+        r[i]* = 2.0 + 2.0 * k - math.exp(k * x[0]*) - math.exp(k * x[1]*);
+    }
+};
+helical := proc(x: *[]f64, r: *mut []f64) {
+    t := math.atan2(x[1]*, x[0]*) / (2.0 * math.pi);
+    if x[0]* < 0.0 and t < 0.0 { t += 1.0 }
+    r[0]* = 10.0 * (x[2]* - 10.0 * t);
+    r[1]* = 10.0 * (math.sqrt(x[0]* * x[0]* + x[1]* * x[1]*) - 1.0);
+    r[2]* = x[2]*;
+};
+bard := proc(x: *[]f64, r: *mut []f64) {
+    Y: [15]f64 = [0.14, 0.18, 0.22, 0.25, 0.29, 0.32, 0.35, 0.39, 0.37, 0.58, 0.73, 0.96, 1.34, 2.10, 4.39];
+    for i: in 0..15 {
+        u := f64.from(i + 1);
+        v := 16.0 - u;
+        w := math.min(u, v);
+        r[i]* = Y[i] - (x[0]* + u / (v * x[1]* + w * x[2]*));
+    }
+};
+gauss := proc(x: *[]f64, r: *mut []f64) {
+    Y: [15]f64 = [0.0009, 0.0044, 0.0175, 0.0540, 0.1295, 0.2420, 0.3521, 0.3989, 0.3521, 0.2420, 0.1295, 0.0540, 0.0175, 0.0044, 0.0009];
+    for i: in 0..15 {
+        t := (8.0 - f64.from(i + 1)) / 2.0;
+        r[i]* = x[0]* * math.exp(-x[1]* * (t - x[2]*) * (t - x[2]*) / 2.0) - Y[i];
+    }
+};
+meyer := proc(x: *[]f64, r: *mut []f64) {
+    Y: [16]f64 = [34780.0, 28610.0, 23650.0, 19630.0, 16370.0, 13720.0, 11540.0, 9744.0, 8261.0, 7030.0, 6005.0, 5147.0, 4427.0, 3820.0, 3307.0, 2872.0];
+    for i: in 0..16 {
+        t := 45.0 + 5.0 * f64.from(i + 1);
+        r[i]* = x[0]* * math.exp(x[1]* / (t + x[2]*)) - Y[i];
+    }
+};
+box3 := proc(x: *[]f64, r: *mut []f64) {
+    for i: in 0..10 {
+        t := 0.1 * f64.from(i + 1);
+        r[i]* = math.exp(-t * x[0]*) - math.exp(-t * x[1]*) - x[2]* * (math.exp(-t) - math.exp(-10.0 * t));
+    }
+};
+powell_singular := proc(x: *[]f64, r: *mut []f64) {
+    r[0]* = x[0]* + 10.0 * x[1]*;
+    r[1]* = math.sqrt(5.0) * (x[2]* - x[3]*);
+    r[2]* = (x[1]* - 2.0 * x[2]*) * (x[1]* - 2.0 * x[2]*);
+    r[3]* = math.sqrt(10.0) * (x[0]* - x[3]*) * (x[0]* - x[3]*);
+};
+wood := proc(x: *[]f64, r: *mut []f64) {
+    r[0]* = 10.0 * (x[1]* - x[0]* * x[0]*);
+    r[1]* = 1.0 - x[0]*;
+    r[2]* = math.sqrt(90.0) * (x[3]* - x[2]* * x[2]*);
+    r[3]* = 1.0 - x[2]*;
+    r[4]* = math.sqrt(10.0) * (x[1]* + x[3]* - 2.0);
+    r[5]* = (x[1]* - x[3]*) / math.sqrt(10.0);
+};
+kowalik := proc(x: *[]f64, r: *mut []f64) {
+    Y: [11]f64 = [0.1957, 0.1947, 0.1735, 0.1600, 0.0844, 0.0627, 0.0456, 0.0342, 0.0323, 0.0235, 0.0246];
+    U: [11]f64 = [4.0, 2.0, 1.0, 0.5, 0.25, 0.167, 0.125, 0.1, 0.0833, 0.0714, 0.0625];
+    for i: in 0..11 {
+        u := U[i];
+        r[i]* = Y[i] - x[0]* * u * (u + x[1]*) / (u * (u + x[2]*) + x[3]*);
+    }
+};
+brown_dennis := proc(x: *[]f64, r: *mut []f64) {
+    for i: in 0..20 {
+        t := f64.from(i + 1) / 5.0;
+        p := x[0]* + t * x[1]* - math.exp(t);
+        q := x[2]* + x[3]* * math.sin(t) - math.cos(t);
+        r[i]* = p * p + q * q;
+    }
+};
+osborne1 := proc(x: *[]f64, r: *mut []f64) {
+    Y: [33]f64 = [0.844, 0.908, 0.932, 0.936, 0.925, 0.908, 0.881, 0.850, 0.818, 0.784, 0.751, 0.718, 0.685, 0.658, 0.628, 0.603, 0.580, 0.558, 0.538, 0.522, 0.506, 0.490, 0.478, 0.467, 0.457, 0.448, 0.438, 0.431, 0.424, 0.420, 0.414, 0.411, 0.406];
+    for i: in 0..33 {
+        t := 10.0 * f64.from(i);
+        r[i]* = Y[i] - (x[0]* + x[1]* * math.exp(-t * x[3]*) + x[2]* * math.exp(-t * x[4]*));
+    }
+};
+biggs := proc(x: *[]f64, r: *mut []f64) {
+    for i: in 0..13 {
+        t := 0.1 * f64.from(i + 1);
+        y := math.exp(-t) - 5.0 * math.exp(-10.0 * t) + 3.0 * math.exp(-4.0 * t);
+        r[i]* = x[2]* * math.exp(-t * x[0]*) - x[3]* * math.exp(-t * x[1]*) + x[5]* * math.exp(-t * x[4]*) - y;
+    }
+};
+watson := proc(x: *[]f64, r: *mut []f64) {
+    n := x.len;
+    for i: in 0..29 {
+        t := f64.from(i + 1) / 29.0;
+        (sum:, change:, p:) = (0.0, 0.0, 1.0);
+        for j: in 0..n {
+            sum += x[j]* * p;
+            if j + 1 < n { change += f64.from(j + 1) * x[j + 1]* * p } p *= t;
+        }
+        r[i]* = change - sum * sum - 1.0;
+    }
+    r[29]* = x[0]*;
+    r[30]* = x[1]* - x[0]* * x[0]* - 1.0;
+};
+penalty := proc(x: *[]f64, r: *mut []f64) {
+    n := x.len;
+    sum := 0.0;
+    for i: in 0..n {
+        r[i]* = math.sqrt(1e-5) * (x[i]* - 1.0);
+        sum += x[i]* * x[i]*;
+    } r[n]* = sum - 0.25;
+};
+variable := proc(x: *[]f64, r: *mut []f64) {
+    n := x.len;
+    sum := 0.0;
+    for i: in 0..n {
+        r[i]* = x[i]* - 1.0;
+        sum += f64.from(i + 1) * (x[i]* - 1.0);
+    } r[n]* = sum;
+    r[n + 1]* = sum * sum;
+};
+trigonometric := proc(x: *[]f64, r: *mut []f64) {
+    n := x.len;
+    sum := 0.0;
+    for v: in x { sum += math.cos(v*) } for i: in 0..n {
+        r[i]* = f64.from(n) - sum + f64.from(i + 1) * (1.0 - math.cos(x[i]*)) - math.sin(x[i]*);
+    }
+};
+broyden := proc(x: *[]f64, r: *mut []f64) {
+    n := x.len;
+    for i: in 0..n { r[i]* = (3.0 - 2.0 * x[i]*) * x[i]* - (x[i - 1]* if i > 0 else 0.0) - 2.0 * (x[i + 1]* if i + 1 < n else 0.0) + 1.0 }
+};
+B: [30]f64 = [-1.0].repeat(30);
+T: [10]f64 = [0.1].repeat(10);
+P: [10]f64 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+V: [10]f64 = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0];
+all: [22]Problem = [
+    .{ .name = "rosenbrock"&, .start = [-1.2, 1.0]&, .count = 2, .lowest = 0.0, .offs = rosenbrock& },
+    .{ .name = "freudenstein"&, .start = [0.5, -2.0]&, .count = 2, .lowest = 48.98425367924, .offs = freudenstein& },
+    .{ .name = "powell bad"&, .start = [0.0, 1.0]&, .count = 2, .lowest = 0.0, .offs = powell_bad& },
+    .{ .name = "brown bad"&, .start = [1.0, 1.0]&, .count = 3, .lowest = 0.0, .offs = brown_bad& },
+    .{ .name = "beale"&, .start = [1.0, 1.0]&, .count = 3, .lowest = 0.0, .offs = beale& },
+    .{ .name = "jennrich"&, .start = [0.3, 0.4]&, .count = 10, .lowest = 124.36218235561, .offs = jennrich& },
+    .{ .name = "helical"&, .start = [-1.0, 0.0, 0.0]&, .count = 3, .lowest = 0.0, .offs = helical& },
+    .{ .name = "bard"&, .start = [1.0, 1.0, 1.0]&, .count = 15, .lowest = 8.2148773065789e-3, .offs = bard& },
+    .{ .name = "gauss"&, .start = [0.4, 1.0, 0.0]&, .count = 15, .lowest = 1.1279327696188e-8, .offs = gauss& },
+    .{ .name = "meyer"&, .start = [0.02, 4000.0, 250.0]&, .count = 16, .lowest = 87.945855170396, .offs = meyer& },
+    .{ .name = "box"&, .start = [0.0, 10.0, 20.0]&, .count = 10, .lowest = 0.0, .offs = box3& },
+    .{ .name = "powell singular"&, .start = [3.0, -1.0, 0.0, 1.0]&, .count = 4, .lowest = 0.0, .offs = powell_singular& },
+    .{ .name = "wood"&, .start = [-3.0, -1.0, -3.0, -1.0]&, .count = 6, .lowest = 0.0, .offs = wood& },
+    .{ .name = "kowalik"&, .start = [0.25, 0.39, 0.415, 0.39]&, .count = 11, .lowest = 3.0750560385e-4, .offs = kowalik& },
+    .{ .name = "brown dennis"&, .start = [25.0, 5.0, -5.0, -1.0]&, .count = 20, .lowest = 85822.20162635628, .offs = brown_dennis& },
+    .{ .name = "osborne 1"&, .start = [0.5, 1.5, -1.0, 0.01, 0.02]&, .count = 33, .lowest = 5.4648946974942e-5, .offs = osborne1& },
+    .{ .name = "biggs"&, .start = [1.0, 2.0, 1.0, 1.0, 1.0, 1.0]&, .count = 13, .lowest = 0.0, .offs = biggs& },
+    .{ .name = "watson 6"&, .start = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]&, .count = 31, .lowest = 2.28767005355e-3, .offs = watson& },
+    .{ .name = "penalty 10"&, .start = P&, .count = 11, .lowest = 7.0876515e-5, .offs = penalty& },
+    .{ .name = "variable 10"&, .start = V&, .count = 12, .lowest = 0.0, .offs = variable& },
+    .{ .name = "trigonometric 10"&, .start = T&, .count = 10, .lowest = 0.0, .offs = trigonometric& },
+    .{ .name = "broyden 30"&, .start = B&, .count = 30, .lowest = 0.0, .offs = broyden& },
+];

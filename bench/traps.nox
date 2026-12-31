@@ -90,7 +90,55 @@ main := proc() -> Result(sci.Error) {
     ode("1e-9 dying away, 6.738e-12"&, [1e-9]&, 5.0, .{ }, proc(_t: f64, y: *[]f64, r: *mut []f64) { r[0]* = -y[0]* });
     ode("y' = y² until 2, ends at 1"&, [1.0]&, 2.0, .{ }, proc(_t: f64, y: *[]f64, r: *mut []f64) { r[0]* = y[0]* * y[0]* });
     ode("relay by a stiff method, 0"&, [0.0, 1.0]&, 40.0, .{ .tolerance = 1e-6, .steps = .stiff }, proc(_t: f64, y: *[]f64, r: *mut []f64) { (r[0]*, r[1]*) = (y[1]*, -1.0 if y[0]* > 0.0 else 1.0) });
+
+    // lowest points, equations and curves
+    lowest("lowest place of exp(-x)"&, sci.minimize(a, [0.0]&, proc(x:) -> { return math.exp(-x[0]*) }));
+    lowest("lowest place of cos from 0, pi"&, sci.minimize(a, [0.0]&, proc(x:) -> { return math.cos(x[0]*) }));
+    lowest("lowest of 1e-9 (x - 3)², 3"&, sci.minimize(a, [0.0]&, proc(x:) -> { return 1e-9 * (x[0]* - 3.0) * (x[0]* - 3.0) }));
+    lowest("lowest of (x / 1e6 - 3)², 3e6"&, sci.minimize(a, [1e6]&, proc(x:) -> { return (x[0]* / 1e6 - 3.0) * (x[0]* / 1e6 - 3.0) }));
+    lowest("slopes with a wrong sign, 1 2"&, sci.minimize_with_slopes(a, [0.0, 0.0]&, proc(x:, slopes:) -> {
+        (p:, q:) = (x[0]* - 1.0, x[1]* - 2.0);
+        (slopes[0]*, slopes[1]*) = (2.0 * p, -20.0 * q);
+        return p * p + 10.0 * q * q;
+    }));
+    switch sci.find_zero(1.0, 2.0, proc(x:) -> { return math.sin(x) / math.cos(x) }) {
+        .ok => x: do { println(f"{"zero of tan between 1 and 2"&#<34}{x}") }
+        .err => e: do { println(f"{"zero of tan between 1 and 2"&#<34}{e.describe()}") }
+    }
+    switch sci.solve_equations(a, [1.0]&, proc(x:, off:) -> { off[0]* = x[0]* * x[0]* + 1.0 }) {
+        .ok => s: do { println(f"{"x² + 1 = 0 from 1"&#<34}{s.x&.fmt()}") }
+        .err => e: do { println(f"{"x² + 1 = 0 from 1"&#<34}{e.describe()}") }
+    }
+    times := [0.0].repeat(20);
+    plain := times;
+    small := times;
+    for i: in 0..20 {
+        times[i] = 4.0 * f64.from(i) / 19.0;
+        plain[i] = 2.5 * math.exp(-1.3 * times[i]) + 0.5;
+        small[i] = 1e-9 * plain[i];
+    }
+    decay := proc(x: *f64, p: *[]f64) -> f64 { return p[0]* * math.exp(-p[1]* * x*) + p[2]* };
+    tiny := try sci.fit(a, times&, small&, [1e-9, 1.0, 1e-9]&, decay, .{ .least = [0.0, 0.0, 0.0]& });
+    println(f"{"2.5e-9 e^(-1.3 x) + 5e-10 >= 0"&#<34}{tiny.parameters.at([0])} {tiny.parameters.at([1])} {tiny.parameters.at([2])}");
+    single := try sci.fit(a, times&, plain&, [1.0, 1.0, 1.0]&, proc(x:, p:) -> { return f64.from(f32.from(decay(x, p))) });
+    println(f"{"2.5 e^(-1.3 x) + 0.5, in f32"&#<34}{single.parameters&.fmt()}");
+    switch sci.fit(a, times&, plain&, [1.0, 1.0, 1.0, 1.0]&, decay) {
+        .ok => f: do { println(f"{"a curve that ignores a parameter"&#<34}{f.parameters&.fmt()}") }
+        .err => e: do { println(f"{"a curve that ignores a parameter"&#<34}{e.describe()}") }
+    }
+    for i: in 0..20 { plain[i] += 0.05 * math.sin(50.0 * times[i]) }
+    for off: in [0.05, 0.5] {
+        f := try sci.fit(a, times&, plain&, [1.0, 1.0, 1.0]&, decay, .{ .errors = [off].repeat(20)& });
+        println(f"{"errors, each value off by "&}{off#<8}{f.errors&.fmt()}");
+    }
     return .ok;
+};
+
+lowest := proc(what: *str, found: Result(sci.Error, sci.Minimum)) {
+    switch found {
+        .ok => m: do { println(f"{what#<34}{m.x&.fmt()}") }
+        .err => e: do { println(f"{what#<34}{e.describe()}") }
+    }
 };
 
 // What the first number is at the time `end`.

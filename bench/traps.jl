@@ -52,3 +52,25 @@ say(() -> ode((d, y, p, t) -> (d[1] = -y[1]), [1e-9], 5.0, Tsit5()), "1e-9 dying
 say(() -> ode((d, y, p, t) -> (d[1] = y[1]^2), [1.0], 2.0, Tsit5()), "y' = y² until 2, ends at 1")
 relay(d, y, p, t) = (d[1] = y[2]; d[2] = y[1] > 0 ? -1 : 1)
 say(() -> ode(relay, [0.0, 1.0], 40.0, RadauIIA5(), abstol=1e-6, reltol=1e-6), "relay by a stiff method, 0")
+# (with the packages of minima.jl)
+import LsqFit, NonlinearSolve, Optim, Roots
+function lowest(f, start...)
+    r = Optim.optimize(f, start..., Optim.BFGS())
+    "$(Optim.minimizer(r)), converged is $(Optim.converged(r))"
+end
+say(() -> lowest(x -> exp(-x[1]), [0.0]), "lowest place of exp(-x)")
+say(() -> lowest(x -> cos(x[1]), [0.0]), "lowest place of cos from 0, pi")
+say(() -> lowest(x -> 1e-9 * (x[1] - 3)^2, [0.0]), "lowest of 1e-9 (x - 3)², 3")
+say(() -> lowest(x -> (x[1] / 1e6 - 3)^2, [1e6]), "lowest of (x / 1e6 - 3)², 3e6")
+say(() -> lowest(x -> (x[1] - 1)^2 + 10(x[2] - 2)^2, (g, x) -> (g[1] = 2(x[1] - 1); g[2] = -20(x[2] - 2)), [0.0, 0.0]), "slopes with a wrong sign, 1 2")
+say(() -> Roots.find_zero(tan, (1.0, 2.0)), "zero of tan between 1 and 2")
+say(() -> (s = NonlinearSolve.solve(NonlinearSolve.NonlinearProblem((x, _) -> x .^ 2 .+ 1, [1.0])); "$(s.u), retcode is $(s.retcode)"), "x² + 1 = 0 from 1")
+x = collect(range(0, 4, 20))
+y = 2.5exp.(-1.3x) .+ 0.5
+decay(x, p) = p[1] .* exp.(-p[2] .* x) .+ p[3]
+say(() -> LsqFit.coef(LsqFit.curve_fit(decay, x, 1e-9y, [1e-9, 1, 1e-9]; lower = zeros(3), upper = fill(Inf, 3))), "2.5e-9 e^(-1.3 x) + 5e-10 >= 0")
+say(() -> LsqFit.coef(LsqFit.curve_fit((x, p) -> Float64.(Float32.(decay(x, p))), x, y, ones(3))), "2.5 e^(-1.3 x) + 0.5, in f32")
+say(() -> LsqFit.stderror(LsqFit.curve_fit(decay, x, y, ones(4))), "a curve that ignores a parameter")
+for off in (0.05, 0.5)
+    say(() -> LsqFit.stderror(LsqFit.curve_fit(decay, x, y .+ 0.05sin.(50x), fill(1 / off^2, 20), ones(3))), "errors, each value off by $off")
+end

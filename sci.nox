@@ -9,21 +9,35 @@ export {
     Convolution,
     Eigen,
     Error,
+    Fit,
+    FitOptions,
     Fourier,
     Histogram,
+    Lowest,
     Lu,
     Matrix,
+    MinimizeOptions,
+    Minimum,
     Ode,
     OdeOptions,
     Options,
     Part,
     Qr,
+    Solution,
     Span,
     Svd,
     SymmetricEigen,
     Vector,
+    find_lowest,
+    find_zero,
+    find_zeros,
+    fit,
+    minimize,
+    minimize_squares,
+    minimize_with_slopes,
     npy,
     ode_error,
+    solve_equations,
     solve_ode,
 }
 
@@ -47,6 +61,20 @@ Ode := import("sci/ode.nox").Ode;
 OdeOptions := import("sci/ode.nox").OdeOptions;
 ode_error := import("sci/ode.nox").ode_error;
 solve_ode := import("sci/ode.nox").solve_ode;
+Minimum := import("sci/minimize.nox").Minimum;
+MinimizeOptions := import("sci/minimize.nox").MinimizeOptions;
+minimize := import("sci/minimize.nox").minimize;
+Lowest := import("sci/zeros.nox").Lowest;
+find_lowest := import("sci/zeros.nox").find_lowest;
+find_zero := import("sci/zeros.nox").find_zero;
+find_zeros := import("sci/zeros.nox").find_zeros;
+Fit := import("sci/fit.nox").Fit;
+FitOptions := import("sci/fit.nox").FitOptions;
+fit := import("sci/fit.nox").fit;
+Solution := import("sci/squares.nox").Solution;
+solve_equations := import("sci/squares.nox").solve_equations;
+minimize_squares := import("sci/squares.nox").minimize_squares;
+minimize_with_slopes := import("sci/minimize.nox").minimize_with_slopes;
 npy := import("sci/npy.nox");
 Fourier := import("sci/fourier_one.nox").Fourier;
 

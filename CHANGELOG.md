@@ -21,6 +21,10 @@
   far off they are, and `Ode` to go on step by step, to the time at which something happens
   (`until`), or with other numbers from there on. Stiff ones and those whose rates jump
   need nothing said.
+- `fit` for a curve through measurements, with the errors of its parameters; `minimize`,
+  `minimize_with_slopes` and `minimize_squares` for the lowest point of a function of many
+  numbers, within limits if there are any; `solve_equations` for systems of equations; and
+  of functions of one number `find_zero`, `find_zeros` and `find_lowest`.
 - NumPy's `.npy` files, read and written.
 - `cholesky` says `.not_symmetric` when the two halves of the matrix differ.
 - QR of f32 matrices whose columns are almost the same: columns that rounding
