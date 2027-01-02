@@ -23,7 +23,6 @@ multiply := import("multiply.nox");
 qr := import("qr.nox");
 reflections := import("reflections.nox");
 runs := import("runs.nox");
-sums := import("sums.nox");
 triangular := import("triangular.nox");
 tridiagonal := import("tridiagonal.nox");
 epsilon := import("condition.nox").epsilon;
@@ -246,8 +245,8 @@ with T: type {
                 before: [2 * PANEL]T = [0].repeat(2 * PANEL);      // how much of each y, then of each v
                 here: [2 * PANEL]T = [0].repeat(2 * PANEL);
                 for p: in 0..k {
-                    before[p] = sums.dot_run(u[i..].ptr, 1, row_of(tall, p)[i..].ptr, 1, rows - i);
-                    before[PANEL + p] = sums.dot_run(u[i..].ptr, 1, row_of(tall, wide + p)[i..].ptr, 1, rows - i);
+                    before[p] = runs.dot_run(u[i..].ptr, 1, row_of(tall, p)[i..].ptr, 1, rows - i);
+                    before[PANEL + p] = runs.dot_run(u[i..].ptr, 1, row_of(tall, wide + p)[i..].ptr, 1, rows - i);
                     here[p] = tall.at([p, i]);
                     here[PANEL + p] = tall.at([wide + p, i]);
                 }
@@ -281,11 +280,11 @@ with T: type {
                 }
                 for item: in x[i + 1..] { item* /= apart }
                 for p: in 0..k + 1 {
-                    along := sums.dot_run(row_of(flat, p)[i + 1..].ptr, 1, v[i + 1..].ptr, 1, columns - i - 1);
+                    along := runs.dot_run(row_of(flat, p)[i + 1..].ptr, 1, v[i + 1..].ptr, 1, columns - i - 1);
                     runs.add_scaled_run(x[i + 1..], -along, row_of(tall, p)[i + 1..]);
                 }
                 for p: in 0..k {
-                    along := sums.dot_run(row_of(flat, wide + p)[i + 1..].ptr, 1, v[i + 1..].ptr, 1, columns - i - 1);
+                    along := runs.dot_run(row_of(flat, wide + p)[i + 1..].ptr, 1, v[i + 1..].ptr, 1, columns - i - 1);
                     runs.add_scaled_run(x[i + 1..], -along, row_of(tall, wide + p)[i + 1..]);
                 }
                 for item: in x[i + 1..] { item* *= other }
@@ -355,7 +354,7 @@ with T: type {
             i += 4;
         }
         while i < rows {
-            to[i]* += sums.dot_run(row_of(m, i)[left..].ptr, 1, v.ptr, 1, v.len);
+            to[i]* += runs.dot_run(row_of(m, i)[left..].ptr, 1, v.ptr, 1, v.len);
             i += 1;
         }
     };

@@ -79,98 +79,141 @@ test_kernels := proc() -> Result(std.Error) {
     return against_a_loop(f32, 1e-5);
 };
 
-// The runs with wide registers do what these loops do, to the last bit.
-test_runs := proc() -> Result(std.Error) {
+// Runs give the same bits with the registers of every level of processor, and about what
+// plain loops give.
+same_runs := proc(T: type, tolerance: T) -> Result(std.Error) {
     r := std.random.Xoshiro256.new(12);
     g := r mut&.random();
-    L := runs.AT_ONCE / f64.size;
-    x: [200]f64 = undefined;
-    y: [200]f64 = undefined;
-    for item: in x mut& { item* = g.float(f64) - 0.5 }
-    for item: in y mut& { item* = g.float(f64) - 0.5 }
-    for n: usize in [0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 100, 200] {
-        made := y;
-        right := y;
-        runs.add_scaled_run(made mut&[..n], 0.3, x&[..n]);
-        for i: in 0..n { right[i] += 0.3 * x[i] }
-        try expect(made == right);
-
-        whole := n / L * L;
-        sums: [L]f64 = [0].repeat(L);
-        for i: in 0..whole { sums[i % L] += x[i] * y[i] }
-        try expect(runs.dot_lanes(x&[..whole], y&[..whole]) == sums);
-        if n > 0 {
-            (low:, high:) = (x[0], x[0]);
-            for i: in 0..n { (low, high) = (std.math.min(low, x[i]), std.math.max(high, x[i])) }
-            try expect(runs.smallest_run(x&[..n]) == low and runs.largest_run(x&[..n]) == high);
+    LENGTH: usize = 3000;
+    x: [3 * LENGTH]T = undefined;
+    y: [3 * LENGTH]T = undefined;
+    for item: in x mut& { item* = g.float(T) - 0.5 }
+    for item: in y mut& { item* = g.float(T) - 0.5 }
+    for n: usize in [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 33, 64, 100, 255, 256, 257, 1000, 2047, 2048, 2049, 2500, 3000] {
+        for step: isize in [1, 3, -1] {
+            (p:, q:) = (x&[..].ptr, y&[..].ptr);
+            if step < 0 { (p, q) = (p + (n - 1 if n > 0 else 0), q + (n - 1 if n > 0 else 0)) }
+            (sum:, dot:, low:, high:) = (0.0, 0.0, T.inf, -T.inf);
+            for i: in 0..n {
+                (a:, b:) = ((p + isize.from(i) * step)[0]*, (q + isize.from(i) * step)[0]*);
+                sum += f64.from(a);
+                dot += f64.from(a) * f64.from(b);
+                (low, high) = (std.math.min(low, a), std.math.max(high, a));
+            }
+            (first_sum:, first_dot:) = (runs.sum_run(p, step, n), runs.dot_run(p, step, q, step, n));
+            try expect(std.math.abs(first_sum - T.from(sum)) <= tolerance and std.math.abs(first_dot - T.from(dot)) <= tolerance);
+            one_step := runs.dot_run(p, step, y&[..].ptr, 1, n);
+            // (fewer are added up one by one, without asking which processor it is)
+            long := n >= runs.AT_ONCE / T.size;
+            for level: in cpu.all() {
+                switch level* {
+                    .common => on: do {
+                        try expect(!long or runs.sum_on(on, p, step, n) == first_sum and runs.dot_on(on, p, step, q, step, n) == first_dot);
+                        try expect(!long or runs.dot_on(on, p, step, y&[..].ptr, 1, n) == one_step);
+                    }
+                    .avx2 => on: do {
+                        try expect(!long or runs.sum_on(on, p, step, n) == first_sum and runs.dot_on(on, p, step, q, step, n) == first_dot);
+                        try expect(!long or runs.dot_on(on, p, step, y&[..].ptr, 1, n) == one_step);
+                    }
+                    .avx512 => on: do {
+                        try expect(!long or runs.sum_on(on, p, step, n) == first_sum and runs.dot_on(on, p, step, q, step, n) == first_dot);
+                        try expect(!long or runs.dot_on(on, p, step, y&[..].ptr, 1, n) == one_step);
+                    }
+                }
+            }
+            if step != 1 or n == 0 { continue }
+            try expect(runs.smallest_run(p[0..n]) == low and runs.largest_run(p[0..n]) == high);
+            right := y;
+            for i: in 0..n { right[i] += 0.3 * x[i] }
+            for level: in cpu.all() {
+                made := y;
+                switch level* {
+                    .common => on: do { runs.add_scaled_on(on, made mut&[..n], 0.3, x&[..n]) }
+                    .avx2 => on: do { runs.add_scaled_on(on, made mut&[..n], 0.3, x&[..n]) }
+                    .avx512 => on: do { runs.add_scaled_on(on, made mut&[..n], 0.3, x&[..n]) }
+                }
+                try expect(made == right);
+            }
+        }
+    }
+    // a NaN anywhere is the answer
+    for n: usize in [1, 16, 32, 33, 64, 100] {
+        for at: in 0..n {
+            odd := x;
+            odd[at] = T.nan;
+            (low:, high:) = (runs.smallest_run(odd&[..n]), runs.largest_run(odd&[..n]));
+            try expect(low != low and high != high);
         }
     }
     return .ok;
 };
 
-// Whether the processor has registers of so many bytes, and FMA with them.
-has_registers := proc(bytes: usize) -> bool {
-    if builtin.target.arch == .x86_64 {
-        return std.cpu.has(.avx512f) if bytes == 64 else std.cpu.has(.avx2) and std.cpu.has(.fma);
-    } else {
-        return false;
-    }
+test_runs := proc() -> Result(std.Error) {
+    try same_runs(f64, 1e-13);
+    return same_runs(f32, 1e-4);
 };
 
 // Four rows at once, in every way this processor has, from left to right and from
-// top to bottom.
+// top to bottom; and one row alone gives what it gives among four.
 four_rows := proc(T: type, part: compl runs.Part, tolerance: T) -> Result(std.Error) {
     r := std.random.Xoshiro256.new(13);
     g := r mut&.random();
-    COLUMNS: usize = 90;
+    COLUMNS: usize = 700;
     m: [4 * COLUMNS]T = undefined;
     x: [COLUMNS]T = undefined;
     y: [COLUMNS]T = undefined;
     k: [4]T = [0.5, -2.0, 3.0, 0.25];
     for item: in m mut& { item* = g.float(T) - 0.5 }
     for item: in x mut&, other: in y mut& { (item*, other*) = (g.float(T) - 0.5, g.float(T) - 0.5) }
-    for n: usize in [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 33, 64, 90] {
+    for n: usize in [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 33, 64, 90, 255, 256, 257, 511, 513, 700] {
         // (backwards from the last row for the odd ones)
-        for way: usize in 0..8 {
-            wide: usize = way / 2;
-            bytes: usize = 64 if wide == 0 else 32;
-            // with registers of 64 bytes, of 32, the best there is, or plainly
-            if wide < 2 and (n == 0 or n % (bytes / T.size) != 0 or !has_registers(bytes)) {
-                continue;
-            }
-            step: isize = isize.from(COLUMNS) if way % 2 == 0 else -isize.from(COLUMNS);
-            first: usize = 0 if way % 2 == 0 else 3 * COLUMNS;
-            made := y;
-            (p:, from:, to:) = (m&[first..].ptr, x&[..].ptr, made mut&[..].ptr);
-            sums: [4]T = [0].repeat(4);
-            if wide >= 2 {
-                sums = runs.four_rows(part, p, step, n, k, from, to, wide == 3);
-            } else if builtin.target.arch == .x86_64 {
-                sums = runs.four_wide(part, p, step, n, k, from, to, true) if wide == 0 else runs.four_wide(part, p, step, n, k, from, to, false);
-            }
+        for way: usize in 0..4 {
+            (fused:, step: isize, first: usize) = (way < 2, isize.from(COLUMNS), 0);
+            if way % 2 == 1 { (step, first) = (-step, 3 * COLUMNS) }
+            (p:, from:) = (m&[first..].ptr, x&[..].ptr);
             right := y;
             for row: in 0..4 {
-                at := row * COLUMNS if way % 2 == 0 else (3 - row) * COLUMNS;
-                sum: T = 0.0;
-                for i: in 0..n {
-                    sum += m[at + i] * x[i];
-                    if part != .dot { right[i] += k[row] * m[at + i] }
-                }
-                if part != .add { try expect(std.math.abs(sums[row] - sum) <= tolerance) }
+                for i: in 0..n { right[i] += k[row] * (p + isize.from(row) * step)[i]* }
             }
-            for a: in made, b: in right { try expect(std.math.abs(a - b) <= tolerance) }
+            before: [4]T = [0].repeat(4);
+            after := y;
+            for level: in cpu.all(), which: in 0.. {
+                // (the plain level has no instruction that multiplies and adds)
+                if fused and which == 0 and builtin.target.arch == .x86_64 { continue }
+                made := y;
+                to := made mut&[..].ptr;
+                sums: [4]T = undefined;
+                switch level* {
+                    .common => on: do { sums = runs.rows_on(on, part, 4, fused, p, step, n, k, from, to) }
+                    .avx2 => on: do { sums = runs.rows_on(on, part, 4, fused, p, step, n, k, from, to) }
+                    .avx512 => on: do { sums = runs.rows_on(on, part, 4, fused, p, step, n, k, from, to) }
+                }
+                if which == 0 or fused and which == 1 and builtin.target.arch == .x86_64 { (before, after) = (sums, made) }
+                try expect(part == .add or sums == before);
+                try expect(made == (y if part == .dot else after));
+                for a: in made, b: in right { try expect(part == .dot or std.math.abs(a - b) <= tolerance) }
+            }
+            if part == .add { continue }
+            best := runs.four_rows(.dot, p, step, n, k, from, after mut&[..].ptr, !fused);
+            for row: in 0..4 {
+                start := p + isize.from(row) * step;
+                sum: T = 0.0;
+                for i: in 0..n { sum += start[i]* * x[i] }
+                try expect(std.math.abs(best[row] - sum) <= tolerance);
+                try expect(runs.one_row(.dot, start, n, 0.0, from, after mut&[..].ptr, !fused) == best[row]);
+            }
         }
     }
     return .ok;
 };
 
 test_four_rows := proc() -> Result(std.Error) {
-    try four_rows(f64, .add, 1e-14);
-    try four_rows(f64, .dot, 1e-14);
-    try four_rows(f64, .both, 1e-14);
-    try four_rows(f32, .add, 1e-5);
-    try four_rows(f32, .dot, 1e-5);
-    return four_rows(f32, .both, 1e-5);
+    try four_rows(f64, .add, 1e-13);
+    try four_rows(f64, .dot, 1e-13);
+    try four_rows(f64, .both, 1e-13);
+    try four_rows(f32, .add, 1e-4);
+    try four_rows(f32, .dot, 1e-4);
+    return four_rows(f32, .both, 1e-4);
 };
 
 // So does what finds spreads and sums that grow.

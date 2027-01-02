@@ -19,7 +19,6 @@ errors := import("errors.nox");
 multiply := import("multiply.nox");
 reflections := import("reflections.nox");
 runs := import("runs.nox");
-sums := import("sums.nox");
 tridiagonal := import("tridiagonal.nox");
 is_symmetric := import("symmetric.nox").is_symmetric;
 math := std.math;
@@ -173,11 +172,11 @@ with T: type {
                 try symmetric_by_vector(m, v, w, room, options);
                 for p: in 0..k {
                     (v2:, w2:) = (row_of(both, p)[..i], row_of(both, PANEL + p)[..i]);
-                    along_w := sums.dot_run(w2.ptr, 1, v.ptr, 1, i);
-                    along_v := sums.dot_run(v2.ptr, 1, v.ptr, 1, i);
+                    along_w := runs.dot_run(w2.ptr, 1, v.ptr, 1, i);
+                    along_v := runs.dot_run(v2.ptr, 1, v.ptr, 1, i);
                     for x: in w, y: in v2, z: in w2 { x* -= along_w * y* + along_v * z* }
                 }
-                half := t * sums.dot_run(w.ptr, 1, v.ptr, 1, i) / 2.0;
+                half := t * runs.dot_run(w.ptr, 1, v.ptr, 1, i) / 2.0;
                 for x: in w, y: in v { x* = t * (x* - half * y*) }
             }
             end -= wide;
@@ -240,7 +239,7 @@ with T: type {
         }
         for k: in i..to {
             row := row_of(m, k);
-            out[k]* += sums.dot_run(row.ptr, 1, v.ptr, 1, k) + row[k]* * v[k]*;
+            out[k]* += runs.dot_run(row.ptr, 1, v.ptr, 1, k) + row[k]* * v[k]*;
             runs.add_scaled_run(out[..k], v[k]*, row[..k]);
         }
     };

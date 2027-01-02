@@ -14,7 +14,6 @@ errors := import("errors.nox");
 multiply := import("multiply.nox");
 reflections := import("reflections.nox");
 runs := import("runs.nox");
-sums := import("sums.nox");
 math := std.math;
 Allocator := std.mem.Allocator;
 Matrix := array.Matrix;
@@ -75,7 +74,7 @@ with T: type {
                 try by_vector(m.slice([.{ .to = high }, .{ .from = j + 1, .to = high }]), x[j + 1..high], y, options);
                 along: [PANEL]T = undefined;
                 for p: in 0..k {
-                    along[p] = sums.dot_run(row_of(v, start + p)[j + 1..].ptr, 1, x[j + 1..].ptr, 1, high - j - 1);
+                    along[p] = runs.dot_run(row_of(v, start + p)[j + 1..].ptr, 1, x[j + 1..].ptr, 1, high - j - 1);
                     runs.add_scaled_run(y, -along[p], row_of(products, p)[..high]);
                 }
                 for z: in y { z* *= t }
@@ -112,7 +111,7 @@ with T: type {
         along: [PANEL]T = undefined;
         for p: in 0..count {
             from := start + p + 1;
-            along[p] = sums.dot_run(row_of(v, start + p)[from..].ptr, 1, column[from..].ptr, 1, high - from);
+            along[p] = runs.dot_run(row_of(v, start + p)[from..].ptr, 1, column[from..].ptr, 1, high - from);
         }
         for p: in 0..count {
             sum: T = 0.0;
@@ -132,7 +131,7 @@ with T: type {
                     along := runs.four_rows(.dot, row_of(w.m, i).ptr, w.m.strides[0], w.v.len, [0.0, 0.0, 0.0, 0.0], w.v.ptr, w.out.ptr, w.options.same_everywhere);
                     w.out[i..i + 4] = along&;
                 } else {
-                    for k: in i..w.out.len { w.out[k]* = sums.dot_run(row_of(w.m, k).ptr, 1, w.v.ptr, 1, w.v.len) }
+                    for k: in i..w.out.len { w.out[k]* = runs.dot_run(row_of(w.m, k).ptr, 1, w.v.ptr, 1, w.v.len) }
                 }
             }
         }, By(T){ .m = m, .v = v, .out = out, .options = options });

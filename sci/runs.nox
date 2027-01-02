@@ -1,115 +1,400 @@
-// The loops over items side by side in memory that the rest spends its time in,
-// with registers of 32 bytes where the processor has them (AVX). They do the
-// same operations in the same order without, so that the results are the same
-// on every processor.
+// The loops over items side by side in memory that the rest spends its time in, with the
+// widest registers the processor has (`std.cpu`). They do the same operations in the same
+// order on every processor, so that the results are the same, to the last bit: only
+// `four_rows` may be told otherwise.
 
-export { add_scaled_run, dot_lanes, four_rows, four_wide, largest_run, smallest_run, AT_ONCE, Part }
+export { add_rows, add_scaled_run, dot_run, four_rows, largest_run, one_row, smallest_run, sum_run, add_scaled_on, dot_on, rows_on, sum_on, in_vectors, AT_ONCE, Part, Sum }
 
 std := import("std.nox");
 builtin := import("builtin");
+math := std.math;
+cpu := std.cpu;
+arch := builtin.target.arch;
 Vec := builtin.Vec;
 
-// A sum of floats is made of as many sums as this many bytes hold, which eight
-// registers of 16 bytes do or four of 32. Fewer would wait for each other: an
-// addition takes four cycles, but two begin in each.
+// A sum of floats is made of as many sums as this many bytes hold, which eight registers of
+// 16 bytes do, or two of 64. Fewer would wait for each other: an addition takes four
+// cycles, but two begin in each.
 AT_ONCE := 128;
 
-// Whether to use AVX. (Its wider brother, AVX-512, gains nothing here: these
-// loops wait for the memory or for the additions before.)
-wide := proc() -> bool {
-    if builtin.target.arch == .x86_64 {
-        return std.cpu.has(.avx);
-    } else {
-        return false;
-    }
+// So many rounds of those are added up; then such blocks in halves of halves (pairwise), so
+// that a million items lose about as many digits as twenty would one by one.
+ROUNDS := 16;
+
+// The sums of 1, 2, 4... blocks that wait for as many: enough for any number of items.
+LEVELS := 56;
+
+// Whether `Vec` takes this type.
+in_vectors := proc(T: type) -> bool {
+    return T == f32 or T == f64 or T.is.integer() and (T.bits == 8 or T.bits == 16 or T.bits == 32 or T.bits == 64);
 };
+
+// What a sum of items of type `T` is: for whole numbers one of 64 bits, since a few hundred
+// pixels are more than a u8 can count.
+Sum := proc(T: type) -> type {
+    if T.is.integer() and T.bits <= 64 {
+        return i64 if T.is.signed() else u64;
+    }
+    return T;
+};
+
+with T: type {
+    // The sum of `n` items `step` apart.
+    sum_run := proc(p: [*]T, step: isize, n: usize) -> Sum(T) {
+        if T.is.integer() {
+            switch cpu.best() {
+                .common => on: do { return count_on(on, p, step, n) }
+                .avx2 => on: do { return count_on(on, p, step, n) }
+                .avx512 => on: do { return count_on(on, p, step, n) }
+            }
+        } else if in_vectors(T) {
+            if n < AT_ONCE / T.size {
+                sum: T = 0.0;
+                for i: in 0..n { sum += (p + isize.from(i) * step)[0]* }
+                return sum;
+            }
+            switch cpu.best() {
+                .common => on: do { return sum_on(on, p, step, n) }
+                .avx2 => on: do { return sum_on(on, p, step, n) }
+                .avx512 => on: do { return sum_on(on, p, step, n) }
+            }
+        } else {
+            return sum_any(p, step, n);
+        }
+    };
+
+    // The sum of the products of `n` pairs of items.
+    dot_run := proc(p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> Sum(T) {
+        if T.is.integer() {
+            switch cpu.best() {
+                .common => on: do { return count_dot_on(on, p, p_step, q, q_step, n) }
+                .avx2 => on: do { return count_dot_on(on, p, p_step, q, q_step, n) }
+                .avx512 => on: do { return count_dot_on(on, p, p_step, q, q_step, n) }
+            }
+        } else if in_vectors(T) {
+            if n < AT_ONCE / T.size {
+                sum: T = 0.0;
+                for i: in 0..n {
+                    at := isize.from(i);
+                    sum += (p + at * p_step)[0]* * (q + at * q_step)[0]*;
+                }
+                return sum;
+            }
+            switch cpu.best() {
+                .common => on: do { return dot_on(on, p, p_step, q, q_step, n) }
+                .avx2 => on: do { return dot_on(on, p, p_step, q, q_step, n) }
+                .avx512 => on: do { return dot_on(on, p, p_step, q, q_step, n) }
+            }
+        } else {
+            return dot_any(p, p_step, q, q_step, n);
+        }
+    };
+
+    // The same in halves of halves for floats that no register holds.
+    sum_any := proc(p: [*]T, step: isize, n: usize) -> T {
+        if n > 16 {
+            half := n / 2;
+            return sum_any(p, step, half) + sum_any(p + isize.from(half) * step, step, n - half);
+        }
+        sum: T = 0;
+        for i: in 0..n { sum += (p + isize.from(i) * step)[0]* }
+        return sum;
+    };
+
+    dot_any := proc(p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> T {
+        if n > 16 {
+            half := n / 2;
+            far := isize.from(half);
+            return dot_any(p, p_step, q, q_step, half) + dot_any(p + far * p_step, p_step, q + far * q_step, q_step, n - half);
+        }
+        sum: T = 0;
+        for i: in 0..n {
+            at := isize.from(i);
+            sum += (p + at * p_step)[0]* * (q + at * q_step)[0]*;
+        }
+        return sum;
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    count_on := proc(_on: cpu.On(L), p: [*]T, step: isize, n: usize) -> Sum(T) {
+        total: Sum(T) = 0;
+        if step == 1 {
+            for x: in p[0..n] { total += x* }
+        } else {
+            for i: in 0..n { total += (p + isize.from(i) * step)[0]* }
+        }
+        return total;
+    };
+
+    count_dot_on := proc(_on: cpu.On(L), p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> Sum(T) {
+        total: Sum(T) = 0;
+        if p_step == 1 and q_step == 1 {
+            for x: in p[0..n], y: in q[0..n] { total += Sum(T).from(x*) * y* }
+        } else {
+            for i: in 0..n {
+                at := isize.from(i);
+                total += Sum(T).from((p + at * p_step)[0]*) * (q + at * q_step)[0]*;
+            }
+        }
+        return total;
+    };
+
+    sum_on := proc(_on: cpu.On(L), p: [*]T, step: isize, n: usize) -> T {
+        N := AT_ONCE / T.size;
+        V := Vec(N, T);
+        BLOCK := ROUNDS * N;
+        room: [BLOCK]T = undefined;
+        waiting: [LEVELS]V = undefined;
+        waiting[0] = V.splat(0.0);
+        blocks := n / BLOCK;
+        for block: in 0..blocks {
+            from := beside(room mut&[..], p, step, block * BLOCK);
+            sum := V.splat(0.0);
+            at: usize = 0;
+            while at < BLOCK {
+                sum += V.from(from[at..at + N]);
+                at += N;
+            }
+            // (with the one before, and then with the two before those...)
+            (k:, level: usize) = (block, 0);
+            while k & 1 == 1 {
+                sum = waiting[level] + sum;
+                k >>= 1;
+                level += 1;
+            }
+            waiting[level] = sum;
+        }
+        sum := V.splat(0.0);
+        rest := n - blocks * BLOCK;
+        from := beside(room mut&[..rest], p, step, blocks * BLOCK);
+        at: usize = 0;
+        while at + N <= rest {
+            sum += V.from(from[at..at + N]);
+            at += N;
+        }
+        four := Vec(4, T).splat(0.0);
+        while at + 4 <= rest {
+            four += Vec(4, T).from(from[at..at + 4]);
+            at += 4;
+        }
+        last: T = 0.0;
+        while at < rest {
+            last += from[at]*;
+            at += 1;
+        }
+        (k:, level: usize) = (blocks, 0);
+        while k > 0 {
+            if k & 1 == 1 { sum = waiting[level] + sum }
+            k >>= 1;
+            level += 1;
+        }
+        return sum.sum() + (four.sum() + last);
+    };
+
+    dot_on := proc(_on: cpu.On(L), p: [*]T, p_step: isize, q: [*]T, q_step: isize, n: usize) -> T {
+        N := AT_ONCE / T.size;
+        V := Vec(N, T);
+        BLOCK := ROUNDS * N;
+        room: [BLOCK]T = undefined;
+        other: [BLOCK]T = undefined;
+        waiting: [LEVELS]V = undefined;
+        waiting[0] = V.splat(0.0);
+        blocks := n / BLOCK;
+        for block: in 0..blocks {
+            (x:, y:) = (beside(room mut&[..], p, p_step, block * BLOCK), beside(other mut&[..], q, q_step, block * BLOCK));
+            sum := V.splat(0.0);
+            at: usize = 0;
+            while at < BLOCK {
+                sum += V.from(x[at..at + N]) * V.from(y[at..at + N]);
+                at += N;
+            }
+            (k:, level: usize) = (block, 0);
+            while k & 1 == 1 {
+                sum = waiting[level] + sum;
+                k >>= 1;
+                level += 1;
+            }
+            waiting[level] = sum;
+        }
+        sum := V.splat(0.0);
+        rest := n - blocks * BLOCK;
+        (x:, y:) = (beside(room mut&[..rest], p, p_step, blocks * BLOCK), beside(other mut&[..rest], q, q_step, blocks * BLOCK));
+        at: usize = 0;
+        while at + N <= rest {
+            sum += V.from(x[at..at + N]) * V.from(y[at..at + N]);
+            at += N;
+        }
+        four := Vec(4, T).splat(0.0);
+        while at + 4 <= rest {
+            four += Vec(4, T).from(x[at..at + 4]) * Vec(4, T).from(y[at..at + 4]);
+            at += 4;
+        }
+        last: T = 0.0;
+        while at < rest {
+            last += x[at]* * y[at]*;
+            at += 1;
+        }
+        (k:, level: usize) = (blocks, 0);
+        while k > 0 {
+            if k & 1 == 1 { sum = waiting[level] + sum }
+            k >>= 1;
+            level += 1;
+        }
+        return sum.sum() + (four.sum() + last);
+    };
+}
+
+with T: type {
+    // As many items as `room` has, from number `first` on, side by side: where they are, or
+    // copied there.
+    beside := proc.inline(room: *mut []T, p: [*]T, step: isize, first: usize) -> [*]T {
+        from := p + isize.from(first) * step;
+        if step == 1 {
+            return from;
+        }
+        for to: in room, i: in 0.. { to* = (from + isize.from(i) * step)[0]* }
+        return room.ptr;
+    };
+}
 
 with T: type {
     // y += k * x
     add_scaled_run := proc(y: *mut []T, k: T, x: *[]T) {
-        n := y.len;
-        done: usize = 0;
-        if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
-            P := "ps" if T == f32 else "pd";
-            S := "ss" if T == f32 else "sd";
-            if n >= 64 / T.size and wide() {
-                count := n * T.size / 32;
-                done = count * 32 / T.size;
-                times := k;
-                _ = builtin.assemble(f"vbroadcast{S} (%[k]), %ymm4\nsubq $4, %[count]\njb 2f\n1:\nvmul{P} (%[x]), %ymm4, %ymm0\nvmul{P} 32(%[x]), %ymm4, %ymm1\nvmul{P} 64(%[x]), %ymm4, %ymm2\nvmul{P} 96(%[x]), %ymm4, %ymm3\nvadd{P} (%[y]), %ymm0, %ymm0\nvadd{P} 32(%[y]), %ymm1, %ymm1\nvadd{P} 64(%[y]), %ymm2, %ymm2\nvadd{P} 96(%[y]), %ymm3, %ymm3\nvmovu{P} %ymm0, (%[y])\nvmovu{P} %ymm1, 32(%[y])\nvmovu{P} %ymm2, 64(%[y])\nvmovu{P} %ymm3, 96(%[y])\nsubq $-128, %[x]\nsubq $-128, %[y]\nsubq $4, %[count]\njae 1b\n2:\naddq $4, %[count]\nje 4f\n3:\nvmul{P} (%[x]), %ymm4, %ymm0\nvadd{P} (%[y]), %ymm0, %ymm0\nvmovu{P} %ymm0, (%[y])\naddq $32, %[x]\naddq $32, %[y]\ndecq %[count]\njne 3b\n4:\nvzeroupper", .{ .x = x.ptr, .y = y.ptr, .count = count, .k = times& }, struct { x: [*]T, y: [*mut]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true });
+        if in_vectors(T) and arch == .x86_64 and y.len * T.size >= 64 {
+            switch cpu.best() {
+                .common => on: do { add_scaled_on(on, y, k, x) }
+                .avx2 => on: do { add_scaled_on(on, y, k, x) }
+                .avx512 => on: do { add_scaled_on(on, y, k, x) }
             }
+            return;
         }
-        for item: in y[done..], from: in x[done..n] { item* += k * from* }
-    };
-
-    // The products of the pairs of items of `p` and `q`, summed up in L sums, of
-    // the first of every L, of the second...: their number is a multiple of L.
-    dot_lanes := proc(p: *[]T, q: *[]T) -> [AT_ONCE / T.size]T {
-        L := AT_ONCE / T.size;
-        out: [L]T = [0].repeat(L);
-        if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
-            P := "ps" if T == f32 else "pd";
-            if p.len >= 2 * L and wide() {
-                _ = builtin.assemble(f"vxorps %ymm0, %ymm0, %ymm0\nvxorps %ymm1, %ymm1, %ymm1\nvxorps %ymm2, %ymm2, %ymm2\nvxorps %ymm3, %ymm3, %ymm3\n1:\nvmovu{P} (%[p]), %ymm4\nvmovu{P} 32(%[p]), %ymm5\nvmovu{P} 64(%[p]), %ymm6\nvmovu{P} 96(%[p]), %ymm7\nvmul{P} (%[q]), %ymm4, %ymm4\nvmul{P} 32(%[q]), %ymm5, %ymm5\nvmul{P} 64(%[q]), %ymm6, %ymm6\nvmul{P} 96(%[q]), %ymm7, %ymm7\nvadd{P} %ymm4, %ymm0, %ymm0\nvadd{P} %ymm5, %ymm1, %ymm1\nvadd{P} %ymm6, %ymm2, %ymm2\nvadd{P} %ymm7, %ymm3, %ymm3\nsubq $-128, %[p]\nsubq $-128, %[q]\ndecq %[count]\njne 1b\nvmovu{P} %ymm0, (%[out])\nvmovu{P} %ymm1, 32(%[out])\nvmovu{P} %ymm2, 64(%[out])\nvmovu{P} %ymm3, 96(%[out])\nvzeroupper", .{ .p = p.ptr, .q = q.ptr, .count = p.len / L, .out = out mut& }, struct { p: [*]T, q: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true });
-                return out;
-            }
-        }
-        for at: in 0..p.len by L {
-            for k: in 0..L { out[k] += p[at + k]* * q[at + k]* }
-        }
-        return out;
+        for to: in y, from: in x { to* += k * from* }
     };
 
     // The largest of at least one item; a NaN among them is the answer.
-    largest_run := proc(p: *[]T) -> T {
-        if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
-            if p.len >= 2 * AT_ONCE / T.size and wide() {
-                return extreme(p, true);
-            }
-        }
-        best := p[0]*;
-        for x: in p {
-            if x* > best or x* != x* { best = x* }
-        }
-        return best;
-    };
+    largest_run := proc(p: *[]T) -> T { return extreme(p, true) };
 
     // The smallest of at least one item; a NaN among them is the answer.
-    smallest_run := proc(p: *[]T) -> T {
-        if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
-            if p.len >= 2 * AT_ONCE / T.size and wide() {
-                return extreme(p, false);
+    smallest_run := proc(p: *[]T) -> T { return extreme(p, false) };
+
+    extreme := proc(p: *[]T, largest: compl bool) -> T {
+        if T.is.float() and in_vectors(T) and p.len >= AT_ONCE / T.size {
+            switch cpu.best() {
+                .common => on: do { return extreme_on(on, p, largest) }
+                .avx2 => on: do { return extreme_on(on, p, largest) }
+                .avx512 => on: do { return extreme_on(on, p, largest) }
             }
         }
         best := p[0]*;
         for x: in p {
-            if x* < best or x* != x* { best = x* }
+            if (x* > best if largest else x* < best) or x* != x* { best = x* }
         }
         return best;
     };
 
-    // `min` and `max` forget a NaN, so that those are looked for beside them.
-    extreme := proc(p: *[]T, largest: compl bool) -> T {
-        P := "ps" if T == f32 else "pd";
-        which := "max" if largest else "min";
-        L := AT_ONCE / T.size;
-        best: [L]T = undefined;
-        nan: [L]T = undefined;
-        count := p.len / L;
-        _ = builtin.assemble(f"vxorps %ymm8, %ymm8, %ymm8\nvmovu{P} (%[p]), %ymm0\nvmovu{P} 32(%[p]), %ymm1\nvmovu{P} 64(%[p]), %ymm2\nvmovu{P} 96(%[p]), %ymm3\n1:\nvmovu{P} (%[p]), %ymm4\nvmovu{P} 32(%[p]), %ymm5\nvmovu{P} 64(%[p]), %ymm6\nvmovu{P} 96(%[p]), %ymm7\nv{which}{P} %ymm0, %ymm4, %ymm0\nv{which}{P} %ymm1, %ymm5, %ymm1\nv{which}{P} %ymm2, %ymm6, %ymm2\nv{which}{P} %ymm3, %ymm7, %ymm3\nvcmp{P} $3, %ymm4, %ymm5, %ymm4\nvcmp{P} $3, %ymm6, %ymm7, %ymm6\nvorps %ymm4, %ymm8, %ymm8\nvorps %ymm6, %ymm8, %ymm8\nsubq $-128, %[p]\ndecq %[count]\njne 1b\nvmovu{P} %ymm0, (%[best])\nvmovu{P} %ymm1, 32(%[best])\nvmovu{P} %ymm2, 64(%[best])\nvmovu{P} %ymm3, 96(%[best])\nvmovu{P} %ymm8, (%[nan])\nvzeroupper", .{ .p = p.ptr, .count = count, .best = best mut&, .nan = nan mut& }, struct { p: [*]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true });
-        for x: in nan[..32 / T.size] {
-            if x != 0.0 {
-                return T.nan;                    // (all bits of an item are set for one)
+    // Adds rows, `row` apart, to `sums`, four at a time: (a + b) + (c + d). Their items are
+    // `step` apart.
+    add_rows := proc(sums: *mut []Sum(T), p: [*]T, step: isize, row: isize, rows: usize) {
+        switch cpu.best() {
+            .common => on: do { add_rows_on(on, sums, p, step, row, rows) }
+            .avx2 => on: do { add_rows_on(on, sums, p, step, row, rows) }
+            .avx512 => on: do { add_rows_on(on, sums, p, step, row, rows) }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    add_scaled_on := proc(_on: cpu.On(L), y: *mut []T, k: T, x: *[]T) {
+        n := y.len;
+        (to:, from:) = (y.ptr, x[..n].ptr);
+        i: usize = 0;
+        if in_vectors(T) {
+            W := cpu.On(L).lanes(T);
+            V := Vec(W, T);
+            times := V.splat(k);
+            while i + 4 * W <= n {
+                (b:, c:, d:, end:) = (i + W, i + 2 * W, i + 3 * W, i + 4 * W);
+                (V.from(to[i..b]) + times * V.from(from[i..b])).store(to[i..b]);
+                (V.from(to[b..c]) + times * V.from(from[b..c])).store(to[b..c]);
+                (V.from(to[c..d]) + times * V.from(from[c..d])).store(to[c..d]);
+                (V.from(to[d..end]) + times * V.from(from[d..end])).store(to[d..end]);
+                i = end;
+            }
+            while i + W <= n {
+                (V.from(to[i..i + W]) + times * V.from(from[i..i + W])).store(to[i..i + W]);
+                i += W;
             }
         }
-        out := best[0];
-        for x: in best {
-            if x > out if largest else x < out { out = x }
+        while i < n {
+            to[i]* += k * from[i]*;
+            i += 1;
         }
-        for x: in p[count * L..] {
-            if x* > out if largest else x* < out or x* != x* { out = x* }
+    };
+
+    // (Comparisons pass over a NaN. One makes the sum of all items a NaN too; so do both
+    // infinities, which is why the items are then asked one by one.)
+    extreme_on := proc(_on: cpu.On(L), p: *[]T, largest: compl bool) -> T {
+        N := AT_ONCE / T.size;
+        V := Vec(N, T);
+        best := V.from(p[0..N]);
+        sum := best;
+        at: usize = N;
+        while at + N <= p.len {
+            x := V.from(p[at..at + N]);
+            best = (x > best if largest else x < best).select(x, best);
+            sum += x;
+            at += N;
+        }
+        all := sum.sum();
+        if all != all {
+            at = 0;
+            best = V.splat(p[0]*);
+        }
+        out := best[0];
+        for i: in 1..N {
+            if best[i] > out if largest else best[i] < out { out = best[i] }
+        }
+        for x: in p[at..] {
+            if (x* > out if largest else x* < out) or x* != x* { out = x* }
         }
         return out;
+    };
+
+    add_rows_on := proc(_on: cpu.On(L), sums: *mut []Sum(T), p: [*]T, step: isize, row: isize, rows: usize) {
+        n := sums.len;
+        r: usize = 0;
+        while r < rows {
+            a := p + isize.from(r) * row;
+            if T.is.integer() or r + 4 > rows {
+                if step == 1 {
+                    for to: in sums, x: in a[0..n] { to* += x* }
+                } else {
+                    for to: in sums, i: in 0.. { to* += (a + isize.from(i) * step)[0]* }
+                }
+                r += 1;
+                continue;
+            }
+            (b:, c:, d:) = (a + row, a + 2 * row, a + 3 * row);
+            i: usize = 0;
+            if in_vectors(T) and T.is.float() and step == 1 {
+                W := cpu.On(L).lanes(T);
+                V := Vec(W, T);
+                to := sums.ptr;
+                while i + W <= n {
+                    end := i + W;
+                    four := (V.from(a[i..end]) + V.from(b[i..end])) + (V.from(c[i..end]) + V.from(d[i..end]));
+                    (V.from(to[i..end]) + four).store(to[i..end]);
+                    i = end;
+                }
+            }
+            while i < n {
+                at := isize.from(i) * step;
+                sums[i]* += ((a + at)[0]* + (b + at)[0]*) + ((c + at)[0]* + (d + at)[0]*);
+                i += 1;
+            }
+            r += 4;
+        }
     };
 }
 
@@ -121,79 +406,147 @@ Part := union {
 };
 
 with T: type {
-    // Four rows of a matrix at once, from left to right or from top to bottom, or
-    // both ways: a matrix that is read once for both is read half as often, which
-    // is most of the time where it is larger than the cache.
+    // Four rows of a matrix at once, `step` apart, from left to right or from top to bottom,
+    // or both ways: a matrix that is read once for both is read half as often, which is most
+    // of the time where it is larger than the cache.
     //
-    // (With the instruction that multiplies and adds in one step, where there is
-    // one, unless `same_everywhere`.)
+    // (With the instruction that multiplies and adds in one step, where there is one, unless
+    // `same_everywhere`.)
     four_rows := proc(part: compl Part, p: [*]T, step: isize, n: usize, k: [4]T, x: [*]T, y: [*mut]T, same_everywhere: bool) -> [4]T {
-        out: [4]T = [0].repeat(4);
-        done: usize = 0;
-        if builtin.target.arch == .x86_64 and (T == f64 or T == f32) {
-            if n >= 64 / T.size and !same_everywhere and std.cpu.has(.avx512f) {
-                done = n * T.size / 64 * (64 / T.size);
-                out = four_wide(part, p, step, done, k, x, y, true);
-            } else if n >= 32 / T.size and !same_everywhere and std.cpu.has(.avx2) and std.cpu.has(.fma) {
-                done = n * T.size / 32 * (32 / T.size);
-                out = four_wide(part, p, step, done, k, x, y, false);
-            }
+        switch cpu.best() {
+            .common => on: do { return rows_on(on, part, 4, arch == .aarch64 and !same_everywhere, p, step, n, k, x, y) }
+            .avx2 => on: do { return rows_on(on, part, 4, !same_everywhere, p, step, n, k, x, y) }
+            .avx512 => on: do { return rows_on(on, part, 4, !same_everywhere, p, step, n, k, x, y) }
         }
-        (p0:, p1:, p2:, p3:) = (p, p + step, p + 2 * step, p + 3 * step);
-        L := 32 / T.size;
-        V := Vec(L, T);
-        (s0:, s1:, s2:, s3:) = (V.splat(0.0), V.splat(0.0), V.splat(0.0), V.splat(0.0));
-        while done + L <= n {
-            (a0:, a1:, a2:, a3:) = (V.from(p0[done..done + L]), V.from(p1[done..done + L]), V.from(p2[done..done + L]), V.from(p3[done..done + L]));
-            if part != .add {
-                v := V.from(x[done..done + L]);
-                s0 += a0 * v;
-                s1 += a1 * v;
-                s2 += a2 * v;
-                s3 += a3 * v;
-            }
-            if part != .dot {
-                (V.from(y[done..done + L]) + (a0 * k[0] + a1 * k[1]) + (a2 * k[2] + a3 * k[3])).store(y[done..done + L]);
-            }
-            done += L;
-        }
-        for i: in done..n {
-            (a0:, a1:, a2:, a3:) = (p0[i]*, p1[i]*, p2[i]*, p3[i]*);
-            if part != .add {
-                v := x[i]*;
-                out[0] += a0 * v;
-                out[1] += a1 * v;
-                out[2] += a2 * v;
-                out[3] += a3 * v;
-            }
-            if part != .dot { y[i]* += (a0 * k[0] + a1 * k[1]) + (a2 * k[2] + a3 * k[3]) }
-        }
-        return [out[0] + s0.sum(), out[1] + s1.sum(), out[2] + s2.sum(), out[3] + s3.sum()];
     };
 
-    // The same with registers of 64 bytes, or of 32: `n` is a multiple of what
-    // one holds. (Shared so that the tests can ask for either.)
-    four_wide := proc(part: compl Part, p: [*]T, step: isize, n: usize, k: [4]T, x: [*]T, y: [*mut]T, widest: compl bool) -> [4]T {
-        P := "ps" if T == f32 else "pd";
-        S := "ss" if T == f32 else "sd";
-        R := "%zmm" if widest else "%ymm";
-        W := 64 if widest else 32;
-        B := T.size;
-        L := W / T.size;
-        CLEAR := "vpxorq" if widest else "vpxor";
-        ADD := part != .dot;
-        DOT := part != .add;
-        START := f"{CLEAR} {R}4, {R}4, {R}4\n{CLEAR} {R}5, {R}5, {R}5\n{CLEAR} {R}6, {R}6, {R}6\n{CLEAR} {R}7, {R}7, {R}7\nvbroadcast{S} (%[k]), {R}8\nvbroadcast{S} {B}(%[k]), {R}9\nvbroadcast{S} {2 * B}(%[k]), {R}10\nvbroadcast{S} {3 * B}(%[k]), {R}11\n";
-        ROW_0 := f"vmovu{P} (%[p]), {R}2\n".cat(f"vmul{P} {R}8, {R}2, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}2, {R}4\n" if DOT else "");
-        ROW_1 := f"vmovu{P} (%[p],%[step]), {R}3\n".cat(f"vfmadd231{P} {R}9, {R}3, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}3, {R}5\n" if DOT else "");
-        ROW_2 := f"vmovu{P} (%[p],%[step],2), {R}2\n".cat(f"vfmadd231{P} {R}10, {R}2, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}2, {R}6\n" if DOT else "");
-        ROW_3 := f"vmovu{P} (%[q]), {R}3\n".cat(f"vfmadd231{P} {R}11, {R}3, {R}0\n" if ADD else "").cat(f"vfmadd231{P} {R}1, {R}3, {R}7\n" if DOT else "");
-        STORE := f"vadd{P} (%[y]), {R}0, {R}0\nvmovu{P} {R}0, (%[y])\n" if ADD else "";
-        sums: [4][L]T = undefined;
-        times := k;
-        _ = builtin.assemble(f"{START}1:\nvmovu{P} (%[x]), {R}1\n{ROW_0}{ROW_1}{ROW_2}{ROW_3}{STORE}addq ${W}, %[p]\naddq ${W}, %[q]\naddq ${W}, %[x]\naddq ${W}, %[y]\ndecq %[count]\njne 1b\nvmovu{P} {R}4, (%[out])\nvmovu{P} {R}5, {W}(%[out])\nvmovu{P} {R}6, {2 * W}(%[out])\nvmovu{P} {R}7, {3 * W}(%[out])\nvzeroupper", .{ .p = p, .q = p + 3 * step, .step = step * isize.from(T.size), .x = x, .y = y, .count = n / L, .k = times&, .out = sums mut& }, struct { p: [*]T, q: [*]T, x: [*]T, y: [*mut]T, count: usize }, .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true });
-        out: [4]T = undefined;
-        for lanes: in sums, to: in out mut& { to* = Vec(L, T).from(lanes).sum() }
+    // The same for one row, to the last bit as the first of four.
+    one_row := proc(part: compl Part, p: [*]T, n: usize, k: T, x: [*]T, y: [*mut]T, same_everywhere: bool) -> T {
+        some: [4]T = [k, 0.0, 0.0, 0.0];
+        switch cpu.best() {
+            .common => on: do { return rows_on(on, part, 1, arch == .aarch64 and !same_everywhere, p, 0, n, some, x, y)[0] }
+            .avx2 => on: do { return rows_on(on, part, 1, !same_everywhere, p, 0, n, some, x, y)[0] }
+            .avx512 => on: do { return rows_on(on, part, 1, !same_everywhere, p, 0, n, some, x, y)[0] }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    rows_on := proc.inline(on: cpu.On(L), part: compl Part, R: compl usize, fused: bool, p: [*]T, step: isize, n: usize, k: [4]T, x: [*]T, y: [*mut]T) -> [4]T {
+        if builtin.has_fma() and fused {
+            return rows_fused(on, part, R, true, p, step, n, k, x, y);
+        } else {
+            return rows_fused(on, part, R, false, p, step, n, k, x, y);
+        }
+    };
+
+    // R rows, 1 or 4. The sums are made as `dot_run` makes them, but with 64 bytes of sums
+    // for each row, since there are four rows; the last few items one by one.
+    rows_fused := proc(_on: cpu.On(L), part: compl Part, R: compl usize, fused: compl bool, p: [*]T, step: isize, n: usize, k: [4]T, x: [*]T, y: [*mut]T) -> [4]T {
+        N := 64 / T.size;
+        V := Vec(N, T);
+        BLOCK := 2 * ROUNDS * N;
+        (p0:, p1:, p2:, p3:) = (p, p + step, p + 2 * step, p + 3 * step);
+        (k0:, k1:, k2:, k3:) = (V.splat(k[0]), V.splat(k[1]), V.splat(k[2]), V.splat(k[3]));
+        zero := V.splat(0.0);
+        (s0:, s1:, s2:, s3:) = (zero, zero, zero, zero);
+        waiting: [R][LEVELS]V = undefined;
+        if part != .add { waiting[0][0] = zero }
+        whole := n / N * N;
+        at: usize = 0;
+        while at < whole {
+            stop := math.min(at + BLOCK, whole);
+            (s0, s1, s2, s3) = (zero, zero, zero, zero);
+            block := at / BLOCK;
+            while at < stop {
+                end := at + N;
+                a := V.from(p0[at..end]);
+                if R == 1 {
+                    if part != .add { s0 = plus(fused, s0, a, V.from(x[at..end])) }
+                    if part != .dot { plus(fused, V.from(y[at..end]), a, k0).store(y[at..end]) }
+                } else {
+                    (b:, c:, d:) = (V.from(p1[at..end]), V.from(p2[at..end]), V.from(p3[at..end]));
+                    if part != .add {
+                        v := V.from(x[at..end]);
+                        s0 = plus(fused, s0, a, v);
+                        s1 = plus(fused, s1, b, v);
+                        s2 = plus(fused, s2, c, v);
+                        s3 = plus(fused, s3, d, v);
+                    }
+                    if part != .dot {
+                        made := plus(fused, plus(fused, plus(fused, a * k0, b, k1), c, k2), d, k3);
+                        (V.from(y[at..end]) + made).store(y[at..end]);
+                    }
+                }
+                at = end;
+            }
+            if part != .add and stop < whole {
+                (k:, level: usize) = (block, 0);
+                while k & 1 == 1 {
+                    s0 = waiting[0][level] + s0;
+                    if R == 4 {
+                        s1 = waiting[1][level] + s1;
+                        s2 = waiting[2][level] + s2;
+                        s3 = waiting[3][level] + s3;
+                    }
+                    k >>= 1;
+                    level += 1;
+                }
+                waiting[0][level] = s0;
+                if R == 4 {
+                    waiting[1][level] = s1;
+                    waiting[2][level] = s2;
+                    waiting[3][level] = s3;
+                }
+            }
+        }
+        if part != .add and whole > 0 {
+            (k:, level: usize) = ((whole - 1) / BLOCK, 0);
+            while k > 0 {
+                if k & 1 == 1 {
+                    s0 = waiting[0][level] + s0;
+                    if R == 4 {
+                        s1 = waiting[1][level] + s1;
+                        s2 = waiting[2][level] + s2;
+                        s3 = waiting[3][level] + s3;
+                    }
+                }
+                k >>= 1;
+                level += 1;
+            }
+        }
+        out: [4]T = [0.0].repeat(4);
+        while at < n {
+            (a:, v:) = (p0[at]*, x[at]* if part != .add else 0.0);
+            if part != .add { out[0] = plus(fused, out[0], a, v) }
+            if R == 1 {
+                if part != .dot { y[at]* = plus(fused, y[at]*, a, k[0]) }
+            } else {
+                (b:, c:, d:) = (p1[at]*, p2[at]*, p3[at]*);
+                if part != .add {
+                    out[1] = plus(fused, out[1], b, v);
+                    out[2] = plus(fused, out[2], c, v);
+                    out[3] = plus(fused, out[3], d, v);
+                }
+                if part != .dot { y[at]* += plus(fused, plus(fused, plus(fused, a * k[0], b, k[1]), c, k[2]), d, k[3]) }
+            }
+            at += 1;
+        }
+        if part != .add {
+            out[0] += s0.sum();
+            if R == 4 {
+                out[1] += s1.sum();
+                out[2] += s2.sum();
+                out[3] += s3.sum();
+            }
+        }
         return out;
+    };
+}
+
+with V: type {
+    // sum + x · y
+    plus := proc.inline(fused: compl bool, sum: V, x: V, y: V) -> V {
+        return builtin.fma(x, y, sum) if fused else sum + x * y;
     };
 }

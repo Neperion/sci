@@ -5,25 +5,21 @@ export { dot, add }
 std := import("std.nox");
 runs := import("runs.nox");
 V := std.prelude.Vec(4, f64);
-AT_ONCE := runs.AT_ONCE / 8;
-LONG := 4 * AT_ONCE;
+LONG := runs.AT_ONCE / 2;
 
 // The products of the pairs, summed up.
 dot := proc(x: *[]f64, y: *[]f64) -> f64 {
-    sum := 0.0;
-    i: usize = 0;
     if x.len >= LONG {
-        i = x.len / AT_ONCE * AT_ONCE;
-        for lane: in runs.dot_lanes(x[..i], y[..i])& { sum += lane* }
-    } else {
-        (one:, two:) = (V.splat(0.0), V.splat(0.0));
-        while i + 8 <= x.len {
-            one += V.from(x[i..i + 4]) * V.from(y[i..i + 4]);
-            two += V.from(x[i + 4..i + 8]) * V.from(y[i + 4..i + 8]);
-            i += 8;
-        }
-        sum = (one + two).sum();
+        return runs.dot_run(x.ptr, 1, y[..x.len].ptr, 1, x.len);
     }
+    i: usize = 0;
+    (one:, two:) = (V.splat(0.0), V.splat(0.0));
+    while i + 8 <= x.len {
+        one += V.from(x[i..i + 4]) * V.from(y[i..i + 4]);
+        two += V.from(x[i + 4..i + 8]) * V.from(y[i + 4..i + 8]);
+        i += 8;
+    }
+    sum := (one + two).sum();
     while i < x.len {
         sum += x[i]* * y[i]*;
         i += 1;

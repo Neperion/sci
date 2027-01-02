@@ -22,7 +22,6 @@ errors := import("errors.nox");
 multiply := import("multiply.nox");
 reflections := import("reflections.nox");
 runs := import("runs.nox");
-sums := import("sums.nox");
 builtin := import("builtin");
 cpu := std.cpu;
 math := std.math;
@@ -284,7 +283,7 @@ with T: type {
         }
         for i: in 0..left {
             row := s.row(i, from, left);
-            runs.add_scaled_run(row, -t * sums.dot_run(row.ptr, 1, v.ptr, 1, v.len), v);
+            runs.add_scaled_run(row, -t * runs.dot_run(row.ptr, 1, v.ptr, 1, v.len), v);
         }
     };
 

@@ -191,7 +191,8 @@ row := proc(T: type, widest: compl bool, r: compl usize, W: compl usize, w: comp
     }
 };
 
-// Writes R rows of sums, times k, with what is there added (`onto`) or not.
+// Writes R rows of sums, times k, with what is there added (`onto`) or not. (In two steps,
+// rounded twice: what is made beside the result and then added comes out the same.)
 add := proc(T: type, widest: compl bool, onto: compl bool, R: compl usize, W: compl usize) -> compl str {
     if R == 0 {
         return "";
@@ -207,8 +208,8 @@ add_row := proc(T: type, widest: compl bool, onto: compl bool, r: compl usize, W
         AT := (w - 1) * (64 if widest else 32);
         S := sum(widest, W, r, w - 1);
         K := reg(widest, 3);
-        MADE := f"vfmadd213{all_of(T)} {AT}(%rax), {K}, {S}" if onto else f"vmul{all_of(T)} {K}, {S}, {S}";
-        return f"{add_row(T, widest, onto, r, W, w - 1)}{MADE}\nvmovu{all_of(T)} {S}, {AT}(%rax)\n";
+        ONTO := f"vadd{all_of(T)} {AT}(%rax), {S}, {S}\n" if onto else "";
+        return f"{add_row(T, widest, onto, r, W, w - 1)}vmul{all_of(T)} {K}, {S}, {S}\n{ONTO}vmovu{all_of(T)} {S}, {AT}(%rax)\n";
     }
 };
 

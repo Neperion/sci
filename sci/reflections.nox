@@ -8,7 +8,7 @@ std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
 multiply := import("multiply.nox");
-sums := import("sums.nox");
+runs := import("runs.nox");
 math := std.math;
 Allocator := std.mem.Allocator;
 Matrix := array.Matrix;
@@ -63,7 +63,7 @@ with T: type {
     // becomes that, and `rest` those items of v; its first is 1. The answer is t.
     reflection := proc(first: *mut T, rest: *mut []T) -> T {
         run := rest.ptr;
-        square := sums.dot_run(run, 1, run, 1, rest.len);
+        square := runs.dot_run(run, 1, run, 1, rest.len);
         few: T = 0x1p-900 if T == f64 else 0x1p-90;
         if square < few {
             // (the squares may have been too small for any digit)
@@ -78,7 +78,7 @@ with T: type {
             while largest * up < 0x1p-40 and up < (0x1p1000 if T == f64 else 0x1p100) { up *= 0x1p20 }
             for x: in rest { x* *= up }
             first* *= up;
-            square = sums.dot_run(run, 1, run, 1, rest.len);
+            square = runs.dot_run(run, 1, run, 1, rest.len);
             t := reflect_with(first, rest, math.sqrt(square));
             first* /= up;
             return t;
@@ -157,7 +157,7 @@ with T: type {
             for i: in 0..k {
                 t := sizes[low + i]*;
                 along: [WIDE]T = undefined;
-                for j: in 0..i { along[j] = sums.dot_run(row_of(some, i).ptr, 1, row_of(some, j).ptr, 1, to - from) }
+                for j: in 0..i { along[j] = runs.dot_run(row_of(some, i).ptr, 1, row_of(some, j).ptr, 1, to - from) }
                 for j: in 0..i {
                     sum: T = 0.0;
                     for p: in j..i { sum += along[p] * s[p * WIDE + j] }

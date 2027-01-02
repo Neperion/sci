@@ -19,7 +19,7 @@ errors := import("errors.nox");
 going := import("walk.nox");
 kernels := import("kernels.nox");
 runs := import("runs.nox");
-dot_run := import("sums.nox").dot_run;
+dot_run := import("runs.nox").dot_run;
 jobs := std.jobs;
 require := builtin.require;
 math := std.math;
@@ -74,7 +74,7 @@ with W: type {
 }
 
 Rows := proc(T: type) -> type {
-    return struct { out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1) }
+    return struct { out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1), same_everywhere: bool }
 };
 
 with T: type, M: usize {
@@ -122,26 +122,63 @@ with T: type {
     // out += k * (m · v)
     add_to_vector := proc(out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1), options: Options) -> Result(Error) {
         rows := m.shape[0];
-        if math.abs(m.strides[1]) <= math.abs(m.strides[0]) {
-            if options.pool? => pool: and rows * m.shape[1] >= SHARED / 4 {
-                // (reading the matrix is most of the work here)
-                share := math.max(parts(rows, pool*&.thread_count() + 1), 16);
-                try pool.each(rows, share, proc(from: usize, to: usize, w: Rows(T)) {
-                    add_rows(w.out.part(0, from, to), w.k, w.m.part(0, from, to), w.v);
-                }, Rows(T){ .out = out, .k = k, .m = m, .v = v });
-            } else {
-                add_rows(out, k, m, v);
-            }
+        work: Rows(T) = .{ .out = out, .k = k, .m = m, .v = v, .same_everywhere = options.same_everywhere };
+        if options.pool? => pool: and rows * m.shape[1] >= SHARED / 4 {
+            // (reading the matrix is most of the work here)
+            share := math.max(parts(rows, pool*&.thread_count() + 1), 16);
+            try pool.each(rows, share, proc(from: usize, to: usize, w: Rows(T)) { add_rows(from, to, w) }, work);
         } else {
-            for j: in 0..m.shape[1] { add_scaled(out, k * v.at([j]), m.column(j)) }
+            add_rows(0, rows, work);
         }
         return .ok;
     };
 
-    add_rows := proc(out: Array(T, 1), k: T, m: Matrix(T), v: Array(T, 1)) {
-        for i: in 0..m.shape[0] {
-            row := m.data + isize.from(i) * m.strides[0];
-            out.item([i])* += k * dot_run(row, m.strides[1], v.data, v.strides[0], v.shape[0]);
+    // The same for some of the rows, each of which comes out the same whatever the others.
+    add_rows := proc(from: usize, to: usize, w: Rows(T)) {
+        (out:, m:, v:) = (w.out.part(0, from, to), w.m.part(0, from, to), w.v);
+        (rows:, columns:) = (m.shape[0], m.shape[1]);
+        if math.abs(m.strides[1]) <= math.abs(m.strides[0]) or columns == 1 {
+            i: usize = 0;
+            if m.strides[1] == 1 and v.strides[0] == 1 and columns > 0 {
+                // four at a time
+                none: [1]T = [0.0];
+                while i < rows {
+                    row := m.data + isize.from(i) * m.strides[0];
+                    if i + 4 <= rows {
+                        sums := runs.four_rows(.dot, row, m.strides[0], columns, [0.0].repeat(4), v.data, none mut&[..].ptr, w.same_everywhere);
+                        for sum: in sums, r: in 0.. { out.item([i + r])* += w.k * sum }
+                        i += 4;
+                    } else {
+                        out.item([i])* += w.k * runs.one_row(.dot, row, columns, 0.0, v.data, none mut&[..].ptr, w.same_everywhere);
+                        i += 1;
+                    }
+                }
+            }
+            for i: in i..rows {
+                row := m.data + isize.from(i) * m.strides[0];
+                out.item([i])* += w.k * dot_run(row, m.strides[1], v.data, v.strides[0], columns);
+            }
+            return;
+        }
+        if m.strides[0] != 1 or out.strides[0] != 1 {
+            for j: in 0..columns { add_scaled(out, w.k * v.at([j]), m.column(j)) }
+            return;
+        }
+        // four columns at a time, and only as many rows as the first cache holds
+        for top: in 0..rows by 2048 {
+            high := math.min(rows - top, 2048);
+            to := out.data + isize.from(top);
+            for j: in 0..columns by 4 {
+                column := m.data + isize.from(top) + isize.from(j) * m.strides[1];
+                k: [4]T = [0.0].repeat(4);
+                count := math.min(4, columns - j);
+                for c: in 0..count { k[c] = w.k * v.at([j + c]) }
+                if count == 4 {
+                    _ = runs.four_rows(.add, column, m.strides[1], high, k, to, to, w.same_everywhere);
+                } else {
+                    for c: in 0..count { runs.add_scaled_run(to[0..high], k[c], (column + isize.from(c) * m.strides[1])[0..high]) }
+                }
+            }
         }
     };
 
