@@ -13,6 +13,7 @@
 export { SymmetricEigen, to_three_diagonals }
 
 std := import("std.nox");
+team := import("team.nox");
 builtin := import("builtin");
 array := import("array.nox");
 errors := import("errors.nox");
@@ -22,6 +23,8 @@ runs := import("runs.nox");
 tridiagonal := import("tridiagonal.nox");
 is_symmetric := import("symmetric.nox").is_symmetric;
 math := std.math;
+atomic := std.atomic;
+Team := team.Team;
 require := builtin.require;
 Allocator := std.mem.Allocator;
 Array := array.Array;
@@ -147,37 +150,41 @@ with T: type {
         defer both mut&.drop(a);
         turned := try Matrix(T).new(a, [2 * PANEL, n]);
         defer turned mut&.drop(a);
-        room := try a.alloc(T, PARTS * n if n >= LARGE else 0);
+        room := try a.alloc(T, parts_of(n) * n);
         defer a.free(room);
-        end := n;                                // the rows that are left
+        alone := options;
+        alone.pool = null;
+        work: Reduction(T) = .{ .a = a, .m = m, .d = d, .e = e, .sizes = sizes, .both = both, .turned = turned, .room = room, .options = alone };
+        return team.lead(options.pool if n >= LARGE else null, proc(t: *mut Team, w: Reduction(T)) -> Result(Error) { return reduce(t, w) }, work);
+    };
+
+    reduce := proc(t: *mut Team, w: Reduction(T)) -> Result(Error) {
+        (m:, both:, turned:) = (w.m, w.both, w.turned);
+        end := m.shape[0];                       // the rows that are left
         while end > 1 {
             wide := math.min(PANEL, end - 1);
             for k: in 0..wide {
                 i := end - 1 - k;
                 row := row_of(m, i);
                 // what the reflections before it do to this row
-                for p: in 0..k {
-                    (v:, w:) = (row_of(both, p), row_of(both, PANEL + p));
-                    (vi:, wi:) = (v[i]*, w[i]*);
-                    for x: in row[..i + 1], y: in v[..i + 1], z: in w[..i + 1] { x* -= vi * z* + wi * y* }
-                }
-                d[i]* = row[i]*;
-                t := reflections.reflection(row[i - 1], row[..i - 1]);
-                sizes[i]* = t;
-                e[i - 1]* = row[i - 1]*;
+                take_both(row[..i + 1], both, k, both.column(i), w.options);
+                w.d[i]* = row[i]*;
+                size := reflections.reflection(row[i - 1], row[..i - 1]);
+                w.sizes[i]* = size;
+                w.e[i - 1]* = row[i - 1]*;
                 row[i - 1]* = 1.0;
-                (v:, w:) = (row_of(both, k)[..i], row_of(both, PANEL + k)[..i]);
+                (v:, to:) = (row_of(both, k)[..i], row_of(both, PANEL + k)[..i]);
                 v[..] = row[..i];
-                // w = t · (what m is by now) · v, less a part of v
-                try symmetric_by_vector(m, v, w, room, options);
+                // w = size · (what m is by now) · v, less a part of v
+                symmetric_by_vector(t, m, v, to, w.room, w.options);
+                along: [2 * PANEL]T = undefined;
                 for p: in 0..k {
-                    (v2:, w2:) = (row_of(both, p)[..i], row_of(both, PANEL + p)[..i]);
-                    along_w := runs.dot_run(w2.ptr, 1, v.ptr, 1, i);
-                    along_v := runs.dot_run(v2.ptr, 1, v.ptr, 1, i);
-                    for x: in w, y: in v2, z: in w2 { x* -= along_w * y* + along_v * z* }
+                    along[p] = runs.dot_run(row_of(both, p).ptr, 1, v.ptr, 1, i);
+                    along[PANEL + p] = runs.dot_run(row_of(both, PANEL + p).ptr, 1, v.ptr, 1, i);
                 }
-                half := t * runs.dot_run(w.ptr, 1, v.ptr, 1, i) / 2.0;
-                for x: in w, y: in v { x* = t * (x* - half * y*) }
+                take_both(to, both, k, Array(T, 1).over(along mut&[..], [2 * PANEL]), w.options);
+                half := size * runs.dot_run(to.ptr, 1, v.ptr, 1, i) / 2.0;
+                for x: in to, y: in v { x* = size * (x* - half * y*) }
             }
             end -= wide;
             // both products at once: v·wᵀ + w·vᵀ
@@ -186,38 +193,79 @@ with T: type {
                 row_of(turned, wide + k)[..end] = row_of(both, k)[..end];
                 if wide < PANEL { row_of(both, wide + k)[..end] = row_of(both, PANEL + k)[..end] }
             }
-            left := both.slice([.{ .to = 2 * wide }, .{ .to = end }]).transpose();
-            right := turned.slice([.{ .to = 2 * wide }, .{ .to = end }]);
-            try multiply.add_below(a, m.slice([.{ .to = end }, .{ .to = end }]), -1.0, left, right, options);
+            failed: atomic.Value(bool) = .{ .raw = false };
+            work: Pairs(T) = .{ .w = w, .wide = wide, .end = end, .failed = failed mut& };
+            // (each thread the rows that it makes products with)
+            t.share(parts_of(end), end * end * wide, proc(from: usize, to: usize, w: Pairs(T)) {
+                for part: in from..to {
+                    if take_pairs(w, row_at(part, w.end), row_at(part + 1, w.end)) != .ok { w.failed.store(true, .relaxed) }
+                }
+            }, work);
+            if failed&.load(.relaxed) {
+                return .out_of_memory;
+            }
         }
-        d[0]* = m.at([0, 0]);
+        w.d[0]* = m.at([0, 0]);
         return .ok;
     };
 
-    // out = m · v for the first rows and columns of a symmetric `m`, of which only
-    // the items on and below the diagonal are read, each once. `room` is for
-    // PARTS times as many items as `v` has.
-    symmetric_by_vector := proc(m: Matrix(T), v: *[]T, out: *mut []T, room: *mut []T, options: Options) -> Result(Error) {
-        n := v.len;
-        if n < LARGE {
-            for x: in out { x* = 0.0 }
-            add_rows(m, 0, n, v, out, options);
-            return .ok;
+    // x −= wᵀ·(what v of it) + vᵀ·(what w of it), for the first `k` of the vectors v and w in
+    // `both`, whose shares are in `along` the same way.
+    take_both := proc(x: *mut []T, both: Matrix(T), k: usize, along: Array(T, 1), options: Options) {
+        step := both.strides[0];
+        p: usize = 0;
+        while p < k {
+            (v:, w:) = (row_of(both, p).ptr, row_of(both, PANEL + p).ptr);
+            if p + 4 <= k {
+                (by_v:, by_w:) = ([-along.at([p]), -along.at([p + 1]), -along.at([p + 2]), -along.at([p + 3])], [-along.at([PANEL + p]), -along.at([PANEL + p + 1]), -along.at([PANEL + p + 2]), -along.at([PANEL + p + 3])]);
+                _ = runs.four_rows(.add, w, step, x.len, by_v, x.ptr, x.ptr, options.same_everywhere);
+                _ = runs.four_rows(.add, v, step, x.len, by_w, x.ptr, x.ptr, options.same_everywhere);
+                p += 4;
+            } else {
+                (by_v:, by_w:) = (along.at([p]), along.at([PANEL + p]));
+                runs.add_scaled_run(x, -by_v, w[0..x.len]);
+                runs.add_scaled_run(x, -by_w, v[0..x.len]);
+                p += 1;
+            }
         }
-        // The rows in a few parts with as many items each, which add to vectors of
+    };
+
+    // The rows from..to of m −= v·wᵀ + w·vᵀ, up to the diagonal.
+    take_pairs := proc(p: Pairs(T), from: usize, to: usize) -> Result(Error) {
+        left := p.w.both.slice([.{ .to = 2 * p.wide }, .{ .from = from, .to = to }]).transpose();
+        right := p.w.turned.part(0, 0, 2 * p.wide);
+        rows := p.w.m.part(0, from, to);
+        if from > 0 { try multiply.add_product(p.w.a, rows.part(1, 0, from), -1.0, left, right.part(1, 0, from), p.w.options) }
+        return multiply.add_below(p.w.a, rows.part(1, from, to), -1.0, left, right.part(1, from, to), p.w.options);
+    };
+
+    // out = m · v for the first rows and columns of a symmetric `m`, of which only
+    // the items on and below the diagonal are read, each once. `room` is for as many items
+    // as `v` has in each part.
+    symmetric_by_vector := proc(t: *mut Team, m: Matrix(T), v: *[]T, out: *mut []T, room: *mut []T, options: Options) {
+        n := v.len;
+        for x: in out { x* = 0.0 }
+        parts := parts_of(n);
+        if parts == 1 {
+            add_rows(m, 0, n, v, out, options);
+            return;
+        }
+        // The rows in parts with as many items each, which add to vectors of
         // their own. (With or without threads, for the same last digits.)
         work: Parts(T) = .{ .m = m, .v = v, .room = room, .options = options };
-        try multiply.share(PARTS, n * n / 2, options, proc(from: usize, to: usize, w: Parts(T)) {
+        t.share(parts, n * n, proc(from: usize, to: usize, w: Parts(T)) {
             n := w.v.len;
             for part: in from..to {
-                own := w.room[part * n..(part + 1) * n];
+                (top:, bottom:) = (row_at(part, n), row_at(part + 1, n));
+                own := w.room[part * n..][0..bottom];
                 for x: in own { x* = 0.0 }
-                add_rows(w.m, row_at(part, n), row_at(part + 1, n), w.v, own, w.options);
+                add_rows(w.m, top, bottom, w.v, own, w.options);
             }
         }, work);
-        out[..] = room[..n];
-        for part: in 1..PARTS { runs.add_scaled_run(out, 1.0, room[part * n..(part + 1) * n]) }
-        return .ok;
+        for part: in 0..parts {
+            own := room[part * n..][0..row_at(part + 1, n)];
+            runs.add_scaled_run(out[..own.len], 1.0, own);
+        }
     };
 
     // out += what the items of the rows from..to do, on both sides of the diagonal.
@@ -245,15 +293,26 @@ with T: type {
     };
 }
 
-// From this many rows on, a product with a vector is made in parts.
+// From this many rows on, several threads are worth it.
 LARGE := 256;
-PARTS := 8;
+
+Reduction := proc(T: type) -> type {
+    return struct { a: Allocator, m: Matrix(T), d: *mut []T, e: *mut []T, sizes: *mut []T, both: Matrix(T), turned: Matrix(T), room: *mut []T, options: Options };
+};
+
+Pairs := proc(T: type) -> type {
+    return struct { w: Reduction(T), wide: usize, end: usize, failed: *mut atomic.Value(bool) };
+};
 
 Parts := proc(T: type) -> type {
     return struct { m: Matrix(T), v: *[]T, room: *mut []T, options: Options };
 };
 
+// In how many parts the first `n` rows are worked on.
+parts_of := proc(n: usize) -> usize { return math.clamp(n / 64, 1, 64) };
+
 // The row where a part begins: each has about as many items below the diagonal.
 row_at := proc(part: usize, n: usize) -> usize {
-    return usize.from(f64.from(n) * math.sqrt(f64.from(part) / PARTS)) / 4 * 4 if part < PARTS else n;
+    parts := parts_of(n);
+    return usize.from(f64.from(n) * math.sqrt(f64.from(part) / f64.from(parts))) / 4 * 4 if part < parts else n;
 };

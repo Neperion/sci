@@ -1,0 +1,138 @@
+// Several threads for work that comes in many short rounds, one after the other, such as a
+// product with the same matrix for each of its columns. To wake threads for each would take
+// longer than the round: these stay awake in between, and each does the same parts every
+// time, whose data its own cache has by then. (Used inside sci only.)
+
+export { Team, lead }
+
+std := import("std.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+atomic := std.atomic;
+math := std.math;
+Result := std.Result;
+Error := errors.Error;
+Pool := std.jobs.Pool;
+
+// No round has more parts, and no team more threads.
+MOST := 64;
+
+// How often a thread looks for the next round before it leaves the team (about a
+// millisecond): the others do its parts then.
+LOOKS := 20_000;
+
+// With fewer multiplications than this in a round, one thread does it alone.
+LEAST := 20_000;
+
+Team := struct {
+    threads: usize = 1,
+    // which thread leads
+    first: usize = 0,
+    // the round: what to do for a part, and with what
+    run: ?*proc(w: [*]u8, part: usize) = null,
+    w: ?[*]u8 = null,
+    // how many rounds were begun, times 2 * MOST
+    rounds: u32 = 0,
+    // That and how many parts the last one has (at once, so that who comes late never takes a
+    // part of a round that isn't there yet); and in which round each part was last taken.
+    round: atomic.Value(u32) = .{ .raw = 0 },
+    taken: [MOST]atomic.Value(u32) = [.{ .raw = 0 }].repeat(MOST),
+    // parts of this round that aren't done yet
+    left: atomic.Value(usize) = .{ .raw = 0 },
+    over: atomic.Value(bool) = .{ .raw = false },
+};
+
+Led := proc(W: type) -> type {
+    return struct { team: Team, w: W, led: atomic.Value(bool) = .{ .raw = false }, result: Result(Error) = .ok };
+};
+
+with W: type {
+    // What `body(team, w)` answers, which one thread runs: the others of the pool, as far as
+    // they are free, wait for what it shares.
+    lead := proc(pool: ?*mut Pool, body: compl, w: W) -> Result(Error) {
+        led: Led(W) = .{ .team = .{ }, .w = w };
+        threads := math.min(pool?*&.thread_count() + 1, MOST) if pool != null else 1;
+        if threads == 1 {
+            return builtin.call(body, (led.team mut&, w));
+        }
+        led.team.threads = threads;
+        try pool?.each(threads, 1, proc(from: usize, to: usize, s: *mut Led(W)) {
+            for me: in from..to {
+                if !s*.led mut&.swap(true, .acq_rel) {
+                    s*.team.first = me;
+                    s*.result = builtin.call(body, (s*.team mut&, s*.w));
+                    s*.team.over mut&.store(true, .release);
+                } else {
+                    s*.team mut&.help(me);
+                }
+            }
+        }, led mut&);
+        return led.result;
+    };
+
+    // Does `f(part, part + 1, w)` for the parts 0..count, no more than MOST, which are
+    // together as much as `work` multiplications. Each must leave alone what the others
+    // write. Only for the thread that leads.
+    Team.share := proc(this: *mut Self, count: usize, work: usize, f: compl, w: W) {
+        if this*.threads == 1 or count <= 1 or work < LEAST {
+            for part: in 0..count { _ = builtin.call(f, (part, part + 1, w)) }
+            return;
+        }
+        here := w;
+        run := proc(w: [*]u8, part: usize) {
+            it := (*W).from(w);
+            _ = builtin.call(f, (part, part + 1, it*));
+        };
+        this*.run = run&;
+        this*.w = ([*]u8).from(here&);
+        this*.left mut&.store(count, .relaxed);
+        this*.rounds = u32.wrapping.add(this*.rounds, 2 * MOST);
+        round := this*.rounds + u32.from(count);
+        this*.round mut&.store(round, .release);
+        this.parts(this*.first, round);
+        // (who has taken one is at it)
+        looks: usize = 0;
+        while this*.left&.load(.acquire) > 0 {
+            if looks < LOOKS {
+                atomic.spin_hint();
+                looks += 1;
+            } else {
+                _ = std.Stream.blocking().sleep(50_000);
+            }
+        }
+    };
+}
+
+// Until the work is over, or nothing was to do for long.
+Team.help := proc(this: *mut Self, me: usize) {
+    seen: u32 = 0;
+    looks: usize = 0;
+    while looks < LOOKS and !this*.over&.load(.acquire) {
+        round := this*.round&.load(.acquire);
+        if round == seen {
+            atomic.spin_hint();
+            looks += 1;
+            continue;
+        }
+        this.parts(me, round);
+        seen = round;
+        looks = 0;
+    }
+};
+
+// One's own parts of a round, then those that nobody has begun.
+Team.parts := proc(this: *mut Self, me: usize, round: u32) {
+    count := usize.from(round % (2 * MOST));
+    for turn: in 0..2 {
+        for part: in 0..count {
+            own := part * this*.threads / count == me;
+            if own != (turn == 0) { continue }
+            before := this*.taken[part]&.load(.relaxed);
+            // (or in a later round, and this one is over)
+            if before == round or this*.round&.load(.acquire) != round { continue }
+            if this*.taken[part] mut&.cmpxchg(before, round, .acq_rel, .relaxed) != null { continue }
+            this*.run?*(this*.w?, part);
+            _ = this*.left mut&.fetch_sub(1, .acq_rel);
+        }
+    }
+};
