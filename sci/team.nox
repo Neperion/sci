@@ -14,7 +14,7 @@ Result := std.Result;
 Error := errors.Error;
 Pool := std.jobs.Pool;
 
-// No round has more parts, and no team more threads.
+// No round has more lots of parts, and no team more threads.
 MOST := 64;
 
 // How often a thread looks for the next round before it leaves the team (about a
@@ -40,6 +40,10 @@ Team := struct {
     // parts of this round that aren't done yet
     left: atomic.Value(usize) = .{ .raw = 0 },
     over: atomic.Value(bool) = .{ .raw = false },
+};
+
+Round := proc(W: type) -> type {
+    return struct { w: W, count: usize, lots: usize };
 };
 
 Led := proc(W: type) -> type {
@@ -70,24 +74,25 @@ with W: type {
         return led.result;
     };
 
-    // Does `f(part, part + 1, w)` for the parts 0..count, no more than MOST, which are
-    // together as much as `work` multiplications. Each must leave alone what the others
-    // write. Only for the thread that leads.
+    // Does `f(from, to, w)` for the parts 0..count, some at a time, which are together as much
+    // as `work` multiplications. Each must leave alone what the others write. Only for the
+    // thread that leads.
     Team.share := proc(this: *mut Self, count: usize, work: usize, f: compl, w: W) {
         if this*.threads == 1 or count <= 1 or work < LEAST {
-            for part: in 0..count { _ = builtin.call(f, (part, part + 1, w)) }
+            _ = builtin.call(f, (0, count, w));
             return;
         }
-        here := w;
-        run := proc(w: [*]u8, part: usize) {
-            it := (*W).from(w);
-            _ = builtin.call(f, (part, part + 1, it*));
+        lots := math.min(count, MOST);
+        here := Round(W){ .w = w, .count = count, .lots = lots };
+        run := proc(w: [*]u8, lot: usize) {
+            it := (*Round(W)).from(w);
+            _ = builtin.call(f, (lot * it*.count / it*.lots, (lot + 1) * it*.count / it*.lots, it*.w));
         };
         this*.run = run&;
         this*.w = ([*]u8).from(here&);
-        this*.left mut&.store(count, .relaxed);
+        this*.left mut&.store(lots, .relaxed);
         this*.rounds = u32.wrapping.add(this*.rounds, 2 * MOST);
-        round := this*.rounds + u32.from(count);
+        round := this*.rounds + u32.from(lots);
         this*.round mut&.store(round, .release);
         this.parts(this*.first, round);
         // (who has taken one is at it)

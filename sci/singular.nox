@@ -15,6 +15,7 @@
 export { Svd, to_two_diagonals }
 
 std := import("std.nox");
+team := import("team.nox");
 builtin := import("builtin");
 array := import("array.nox");
 bidiagonal := import("bidiagonal.nox");
@@ -27,6 +28,8 @@ triangular := import("triangular.nox");
 tridiagonal := import("tridiagonal.nox");
 epsilon := import("condition.nox").epsilon;
 math := std.math;
+atomic := std.atomic;
+Team := team.Team;
 require := builtin.require;
 Allocator := std.mem.Allocator;
 Array := array.Array;
@@ -61,6 +64,17 @@ TALL := 1.6;
 // How much of the matrix is gone over twice at a time, in bytes: what fits in the
 // second cache.
 CACHED := 1 << 19;
+
+// From so many rows and columns on, several threads are worth it.
+LARGE := 200;
+
+Reduction := proc(T: type) -> type {
+    return struct { a: Allocator, m: Matrix(T), d: *mut []T, e: *mut []T, left_sizes: *mut []T, right_sizes: *mut []T, tall: Matrix(T), flat: Matrix(T), made: Matrix(T), options: Options };
+};
+
+Rest := proc(T: type) -> type {
+    return struct { w: Reduction(T), wide: usize, end: usize, step: usize, failed: *mut atomic.Value(bool) };
+};
 
 // A step of the way to two diagonals: column i of the matrix, k of those that are
 // worked on.
@@ -216,6 +230,15 @@ with T: type {
         // (the first step takes the most lots of columns)
         made := try Matrix(T).new(a, [columns / at_once(T, rows) + 1, rows]);
         defer made mut&.drop(a);
+        alone := options;
+        alone.pool = null;
+        work: Reduction(T) = .{ .a = a, .m = m, .d = d, .e = e, .left_sizes = left_sizes, .right_sizes = right_sizes, .tall = tall, .flat = flat, .made = made, .options = alone };
+        return team.lead(options.pool if rows * columns >= LARGE * LARGE else null, proc(t: *mut Team, w: Reduction(T)) -> Result(Error) { return reduce(t, w) }, work);
+    };
+
+    reduce := proc(t: *mut Team, w: Reduction(T)) -> Result(Error) {
+        (m:, tall:, flat:, made:) = (w.m, w.tall, w.flat, w.made);
+        (rows:, columns:) = (m.shape[0], m.shape[1]);
         for start: in 0..columns by PANEL {
             wide := math.min(PANEL, columns - start);
             // (its columns are read together and written together, since each
@@ -232,14 +255,14 @@ with T: type {
                     runs.add_scaled_run(u[i..], -flat.at([p, i]), row_of(tall, p)[i..]);
                     runs.add_scaled_run(u[i..], -flat.at([wide + p, i]), row_of(tall, wide + p)[i..]);
                 }
-                t := reflections.reflection(u[i], u[i + 1..]);
-                d[i]* = u[i]*;
-                left_sizes[i]* = t;
+                size := reflections.reflection(u[i], u[i + 1..]);
+                w.d[i]* = u[i]*;
+                w.left_sizes[i]* = size;
                 u[i]* = 1.0;
                 if i + 1 == columns {
                     break;
                 }
-                // y = t · (the rest of the matrix as it is by now)ᵀ · u, then row i,
+                // y = size · (the rest of the matrix as it is by now)ᵀ · u, then row i,
                 // then the rest times that row: a few columns at a time, so that
                 // they are read from memory once
                 before: [2 * PANEL]T = [0].repeat(2 * PANEL);      // how much of each y, then of each v
@@ -252,8 +275,8 @@ with T: type {
                 }
                 step := at_once(T, rows - i);
                 blocks := (columns - i - 1 + step - 1) / step;
-                work: Step(T) = .{ .m = m, .tall = tall, .flat = flat, .i = i, .k = k, .wide = wide, .t = t, .before = before, .here = here, .step = step, .made = made, .options = options };
-                try multiply.share(blocks, 2 * (rows - i) * (columns - i), options, proc(from: usize, to: usize, w: Step(T)) {
+                work: Step(T) = .{ .m = m, .tall = tall, .flat = flat, .i = i, .k = k, .wide = wide, .t = size, .before = before, .here = here, .step = step, .made = made, .options = w.options };
+                t.share(blocks, 2 * (rows - i) * (columns - i), proc(from: usize, to: usize, w: Step(T)) {
                     for block: in from..to { do_block(w, block) }
                 }, work);
                 for item: in x[i..] { item* = 0.0 }
@@ -263,8 +286,8 @@ with T: type {
                 first := v[i + 1]*;
                 other := reflections.reflection(v[i + 1], v[i + 2..]);
                 r := v[i + 1]*;
-                e[i]* = r;
-                right_sizes[i]* = other;
+                w.e[i]* = r;
+                w.right_sizes[i]* = other;
                 v[i + 1]* = 1.0;
                 row_of(m, i)[i + 1..columns] = v[i + 1..];
                 if other == 0.0 {
@@ -294,13 +317,31 @@ with T: type {
             }
             end := start + wide;
             if end < columns {
-                rest := m.slice([.{ .from = end }, .{ .from = end }]);
-                left := tall.slice([.{ .to = 2 * wide }, .{ .from = end }]).transpose();
-                right := flat.slice([.{ .to = 2 * wide }, .{ .from = end }]);
-                try multiply.add_product(a, rest, -1.0, left, right, options);
+                // (each thread the columns that it goes over)
+                failed: atomic.Value(bool) = .{ .raw = false };
+                step := at_once(T, rows - end);
+                rest: Rest(T) = .{ .w = w, .wide = wide, .end = end, .step = step, .failed = failed mut& };
+                t.share((columns - end + step - 1) / step, 2 * wide * (rows - end) * (columns - end), proc(from: usize, to: usize, r: Rest(T)) {
+                    for block: in from..to {
+                        if take_from(r, block) != .ok { r.failed.store(true, .relaxed) }
+                    }
+                }, rest);
+                if failed&.load(.relaxed) {
+                    return .out_of_memory;
+                }
             }
         }
         return .ok;
+    };
+
+    // rest −= uᵀ·y + xᵀ·v, for some of the columns.
+    take_from := proc(r: Rest(T), block: usize) -> Result(Error) {
+        w := r.w;
+        left := r.end + block * r.step;
+        right := math.min(left + r.step, w.m.shape[1]);
+        some := w.m.slice([.{ .from = r.end }, .{ .from = left, .to = right }]);
+        downwards := w.tall.slice([.{ .to = 2 * r.wide }, .{ .from = r.end }]).transpose();
+        return multiply.add_product(w.a, some, -1.0, downwards, w.flat.slice([.{ .to = 2 * r.wide }, .{ .from = left, .to = right }]), w.options);
     };
 
     // What a step does to some columns: they get their items of y and of row i, and
