@@ -4,9 +4,13 @@
 export { is_symmetric }
 
 std := import("std.nox");
+builtin := import("builtin");
 array := import("array.nox");
 epsilon := import("condition.nox").epsilon;
+turn := import("multiply.nox").turn;
 math := std.math;
+cpu := std.cpu;
+Vec := builtin.Vec;
 Matrix := array.Matrix;
 
 // Rows and columns gone over at once, so that both halves are read along their
@@ -18,25 +22,52 @@ with T: type {
     // rounding makes: mᵀ·m, computed, isn't quite symmetric. (A NaN is
     // left to the caller.)
     is_symmetric := proc(m: Matrix(T)) -> bool {
+        switch cpu.best() {
+            .common => on: do { return is_symmetric_on(on, m) }
+            .avx2 => on: do { return is_symmetric_on(on, m) }
+            .avx512 => on: do { return is_symmetric_on(on, m) }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    is_symmetric_on := proc(_on: cpu.On(L), m: Matrix(T)) -> bool {
         n := m.shape[0];
-        largest: T = 0.0;
-        apart: T = 0.0;
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        zero := V.splat(0.0);
+        // the largest item, and the largest distance between one and its mirror image
+        (largest:, apart:) = (zero, zero);
+        across: [BLOCK * BLOCK]T = undefined;
         for top: in 0..n by BLOCK {
             bottom := math.min(top + BLOCK, n);
             for left: in 0..top + 1 by BLOCK {
+                // the block on the other side, turned
+                wide := math.min(BLOCK, n - left);
+                mirror := Matrix(T).over(across mut&[..(bottom - top) * wide], [bottom - top, wide]);
+                turn(mirror, m.slice([.{ .from = left, .to = left + wide }, .{ .from = top, .to = bottom }]).transpose());
                 for i: in top..bottom {
-                    row := m.data + isize.from(i) * m.strides[0];
-                    column := m.data + isize.from(i) * m.strides[1];
-                    for j: in left..math.min(left + BLOCK, i + 1) {
-                        at := isize.from(j);
-                        x := (row + at * m.strides[1])[0]*;
-                        y := (column + at * m.strides[0])[0]*;
-                        apart = math.max(apart, math.abs(x - y));
-                        largest = math.max(largest, math.abs(x));
+                    row := m.data + isize.from(i) * m.strides[0] + isize.from(left) * m.strides[1];
+                    other := across&[(i - top) * wide..][0..wide];
+                    j: usize = 0;
+                    while m.strides[1] == 1 and j + W <= wide {
+                        (x:, y:) = (V.from(row[j..j + W]), V.from(other[j..j + W]));
+                        off := x - y;
+                        x = (x < zero).select(-x, x);
+                        off = (off < zero).select(-off, off);
+                        largest = (x > largest).select(x, largest);
+                        apart = (off > apart).select(off, apart);
+                        j += W;
+                    }
+                    while j < wide {
+                        x := (row + isize.from(j) * m.strides[1])[0]*;
+                        largest[0] = math.max(largest[0], math.abs(x));
+                        apart[0] = math.max(apart[0], math.abs(x - other[j]*));
+                        j += 1;
                     }
                 }
             }
         }
-        return !(apart > largest * epsilon(T) * 1000.0);
+        return !(apart.max() > largest.max() * epsilon(T) * 1000.0);
     };
 }

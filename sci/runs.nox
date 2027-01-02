@@ -3,7 +3,7 @@
 // order on every processor, so that the results are the same, to the last bit: only
 // `four_rows` may be told otherwise.
 
-export { add_rows, add_scaled_run, dot_run, four_rows, largest_run, one_row, smallest_run, sum_run, add_scaled_on, dot_on, rows_on, sum_on, in_vectors, AT_ONCE, Part, Sum }
+export { add_rows, divide_run, farthest_run, add_scaled_run, dot_run, four_rows, largest_run, one_row, smallest_run, sum_run, add_scaled_on, dot_on, rows_on, sum_on, in_vectors, AT_ONCE, Part, Sum }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -293,6 +293,25 @@ with T: type {
         return best;
     };
 
+    // The place of the item that is farthest from 0, the first of several; 0 when all are
+    // NaNs, which it passes over.
+    farthest_run := proc(p: *[]T) -> usize {
+        switch cpu.best() {
+            .common => on: do { return farthest_on(on, p) }
+            .avx2 => on: do { return farthest_on(on, p) }
+            .avx512 => on: do { return farthest_on(on, p) }
+        }
+    };
+
+    // x /= k
+    divide_run := proc(x: *mut []T, k: T, same_everywhere: bool) {
+        switch cpu.best() {
+            .common => on: do { divide_on(on, x, k, arch == .aarch64 and !same_everywhere) }
+            .avx2 => on: do { divide_on(on, x, k, !same_everywhere) }
+            .avx512 => on: do { divide_on(on, x, k, !same_everywhere) }
+        }
+    };
+
     // Adds rows, `row` apart, to `sums`, four at a time: (a + b) + (c + d). Their items are
     // `step` apart.
     add_rows := proc(sums: *mut []Sum(T), p: [*]T, step: isize, row: isize, rows: usize) {
@@ -359,6 +378,63 @@ with T: type, L: compl cpu.Level {
             if (x* > out if largest else x* < out) or x* != x* { out = x* }
         }
         return out;
+    };
+
+    farthest_on := proc(_on: cpu.On(L), p: *[]T) -> usize {
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        top: T = -1.0;
+        at: usize = 0;
+        if p.len >= 2 * W {
+            zero := V.splat(0.0);
+            (one:, two:) = (V.splat(-1.0), V.splat(-1.0));
+            while at + 2 * W <= p.len {
+                (x:, y:) = (V.from(p[at..at + W]), V.from(p[at + W..at + 2 * W]));
+                (x, y) = ((x < zero).select(-x, x), (y < zero).select(-y, y));
+                one = (x > one).select(x, one);
+                two = (y > two).select(y, two);
+                at += 2 * W;
+            }
+            top = math.max(one.max(), two.max());
+        }
+        for x: in p[at..] { top = math.max(top, math.abs(x*)) }
+        i: usize = 0;
+        while i + W <= p.len {
+            x := V.from(p[i..i + W]);
+            if (x == V.splat(top) or x == V.splat(-top)).any() { break }
+            i += W;
+        }
+        while i < p.len {
+            if math.abs(p[i]*) == top { return i }
+            i += 1;
+        }
+        return 0;
+    };
+
+    // A division takes the processor as long as sixteen multiplications. With the one over
+    // `k`, and what is missing after a first try (which only the instruction that multiplies
+    // and adds in one step can tell), three of those give the same digits.
+    divide_on := proc(_on: cpu.On(L), x: *mut []T, k: T, fused: bool) {
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        far: T = 0x1p900 if T == f64 else 0x1p100;
+        at: usize = 0;
+        if builtin.has_fma() and fused and math.abs(k) < far and math.abs(k) > 1.0 / far {
+            (less:, one_over:) = (V.splat(-k), V.splat(1.0 / k));
+            while at + W <= x.len {
+                from := V.from(x[at..at + W]);
+                first := from * one_over;
+                builtin.fma(builtin.fma(first, less, from), one_over, first).store(x[at..at + W]);
+                at += W;
+            }
+        } else {
+            whole := V.splat(k);
+            while at + W <= x.len {
+                (V.from(x[at..at + W]) / whole).store(x[at..at + W]);
+                at += W;
+            }
+        }
+        for item: in x[at..] { item* /= k }
     };
 
     add_rows_on := proc(_on: cpu.On(L), sums: *mut []Sum(T), p: [*]T, step: isize, row: isize, rows: usize) {

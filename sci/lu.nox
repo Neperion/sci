@@ -7,18 +7,19 @@
 //   defer f mut&.drop(a);
 //   x := try f.solve(a, b);
 
-export { Lu, LogDet }
+export { Lu, LogDet, factor, measure }
 
 std := import("std.nox");
 builtin := import("builtin");
 array := import("array.nox");
 errors := import("errors.nox");
 multiply := import("multiply.nox");
+runs := import("runs.nox");
+strips := import("strips.nox");
 measuring := import("condition.nox");
 triangular := import("triangular.nox");
 math := std.math;
 require := builtin.require;
-Vec := builtin.Vec;
 Allocator := std.mem.Allocator;
 Array := array.Array;
 Matrix := array.Matrix;
@@ -27,6 +28,7 @@ Error := errors.Error;
 Options := multiply.Options;
 add_product := multiply.add_product;
 as_columns := triangular.as_columns;
+turn_four := multiply.turn_four;
 
 // A square matrix taken apart: its rows, reordered, are the product of a lower
 // triangular matrix with 1 on its diagonal and an upper triangular one.
@@ -53,8 +55,19 @@ LogDet := proc(T: type) -> type {
 // Up to this many columns are worked on one by one; more are split in halves.
 NARROW := 8;
 
+// Up to this many rows of them stay where they are.
+LOW := 12;
+
+// How many columns a strip has: more make the products faster, and more work that one thread
+// does while others wait for it.
+width := proc(columns: usize) -> usize { return 64 if columns < 2000 else 128 };
+
 // With threads, how many columns one of them exchanges the items of, at least.
 SHARE := 64;
+
+Work := proc(T: type) -> type {
+    return struct { a: Allocator, m: Matrix(T), swaps: *mut []usize, options: Options, wide: usize, strips: usize };
+};
 
 with T: type {
     require(T == f64 or T == f32, "factorizations are for f32 and f64");
@@ -96,14 +109,9 @@ with T: type {
         sums := sizes.row(2);
         scaled := sizes.row(3);
         for i: in 0..n {
-            try scaled.assign(m.row(i));
-            size := scaled.max_abs();
-            rows.set([i], size);
-            for x: in row_of(sizes, 3), most: in row_of(sizes, 1), sum: in row_of(sizes, 2) {
-                part := math.abs(x*) / size;
-                most* = part if part > most* else most*;
-                sum* += part;
-            }
+            row: *[]T = row_of(sizes, 3);
+            if m.strides[1] == 1 { row = row_of(m, i) } else { try scaled.assign(m.row(i)) }
+            rows.set([i], measuring.add_sizes(row, row_of(sizes, 1), row_of(sizes, 2)));
         }
         norm: T = 0.0;
         for j: in 0..n {
@@ -133,54 +141,131 @@ with T: type {
 
     // Factors `m` in place, at least as high as it is wide.
     factor := proc(a: Allocator, m: Matrix(T), swaps: *mut []usize, options: Options) -> Result(Error) {
+        // (the last strip is up to twice as wide)
+        w: Work(T) = .{ .a = a, .m = m, .swaps = swaps, .options = options, .wide = width(m.shape[1]), .strips = 1 };
+        w.strips = math.max(m.shape[1] / w.wide, 1);
+        w.options.pool = null;
+        pool := options.pool if m.shape[0] * m.shape[1] >= multiply.SHARED / 4 else null;
+        try strips.run(a, pool, w.strips, proc(w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) { return step(w, strip, from, to) }, w);
+        // the rows that were exchanged later, in the columns before
+        return multiply.share(w.strips - 1, m.shape[1] * m.shape[1], options, proc(from: usize, to: usize, w: Work(T)) {
+            for k: in from..to {
+                some := w.m.part(1, k * w.wide, (k + 1) * w.wide);
+                for i: in (k + 1) * w.wide..w.swaps.len {
+                    if w.swaps[i]* != i { swap_rows(some, i, w.swaps[i]*) }
+                }
+            }
+        }, w);
+    };
+
+    // Takes from a strip of columns what those of the strips `from` to `to` have to do with
+    // it, and factors it when there are no others before it.
+    step := proc(w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) {
+        (left:, rows:) = (strip * w.wide, w.m.shape[0]);
+        right := left + w.wide if strip + 1 < w.strips else w.m.shape[1];
+        some := w.m.part(1, left, right);
+        for k: in from..to {
+            (top:, low:) = (k * w.wide, (k + 1) * w.wide);
+            done := w.m.part(1, top, low);
+            for i: in top..low {
+                if w.swaps[i]* != i { swap_rows(some, i, w.swaps[i]*) }
+            }
+            try triangular.solve_lower(w.a, done.part(0, top, low), true, some.part(0, top, low), w.options);
+            try add_product(w.a, some.part(0, low, rows), -1.0, done.part(0, low, rows), some.part(0, top, low), w.options);
+        }
+        if to == strip {
+            few: [32 * NARROW]T = undefined;
+            size := (rows - left) * math.min(NARROW, right - left);
+            room := few mut&[..] if size <= few.len else try w.a.alloc(T, size);
+            defer if size > few.len { w.a.free(room) };
+            try factor_in(w.a, some.part(0, left, rows), w.swaps[left..right], room, w.options);
+            for s: in w.swaps[left..right] { s* += left }
+        }
+        return .ok;
+    };
+
+    // A few columns, copied to where the items of each lie side by side.
+    factor_few := proc(m: Matrix(T), swaps: *mut []usize, room: *mut []T, same_everywhere: bool) {
+        (rows:, columns:) = (m.shape[0], m.shape[1]);
+        down := isize.from(rows);
+        for i: in 0..rows / 4 { turn_four(room[4 * i..].ptr, rows, m.data + isize.from(4 * i) * m.strides[0], m.strides[0], columns) }
+        for i: in rows / 4 * 4..rows {
+            for x: in row_of(m, i), j: in 0.. { room[j * rows + i]* = x* }
+        }
+        for j: in 0..columns {
+            column := room[j * rows..(j + 1) * rows];
+            // what the columns before take away from this one: in their own rows...
+            for k: in 0..j {
+                for i: in k + 1..j { column[i]* -= room[k * rows + i]* * column[k]* }
+            }
+            // ... and below those
+            k: usize = 0;
+            below := column[j..];
+            while k < j {
+                from := room[k * rows + j..].ptr;
+                if k + 4 <= j {
+                    _ = runs.four_rows(.add, from, down, below.len, [-column[k]*, -column[k + 1]*, -column[k + 2]*, -column[k + 3]*], from, below.ptr, same_everywhere);
+                    k += 4;
+                } else {
+                    runs.add_scaled_run(below, -column[k]*, from[0..below.len]);
+                    k += 1;
+                }
+            }
+            best := j + runs.farthest_run(below);
+            swaps[j]* = best;
+            if best != j {
+                for c: in 0..columns {
+                    (x:, y:) = (room[c * rows + j..].ptr, room[c * rows + best..].ptr);
+                    (x[0]*, y[0]*) = (y[0]*, x[0]*);
+                }
+            }
+            // (else there is nothing below it either)
+            if column[j]* != 0.0 { runs.divide_run(column[j + 1..], column[j]*, same_everywhere) }
+        }
+        for j: in 0..columns / 4 { turn_four(m.data + isize.from(4 * j), usize.from(m.strides[0]), room[4 * j * rows..].ptr, down, rows) }
+        for j: in columns / 4 * 4..columns {
+            for i: in 0..rows { row_of(m, i)[j]* = room[j * rows + i]* }
+        }
+    };
+
+    // The same where they are, for so few rows that copies take longer than they save.
+    factor_low := proc(m: Matrix(T), swaps: *mut []usize) {
+        (rows:, columns:) = (m.shape[0], m.shape[1]);
+        for j: in 0..columns {
+            best := j;
+            for i: in j + 1..rows {
+                if math.abs(row_of(m, i)[j]*) > math.abs(row_of(m, best)[j]*) { best = i }
+            }
+            swaps[j]* = best;
+            if best != j { swap_rows(m, j, best) }
+            top := row_of(m, j);
+            pivot := top[j]*;
+            if pivot == 0.0 { continue }         // (there is nothing below it either)
+            for i: in j + 1..rows {
+                row := row_of(m, i);
+                times := row[j]* / pivot;
+                row[j]* = times;
+                for x: in row[j + 1..], y: in top[j + 1..] { x* -= times * y* }
+            }
+        }
+    };
+
+    factor_in := proc(a: Allocator, m: Matrix(T), swaps: *mut []usize, room: *mut []T, options: Options) -> Result(Error) {
         rows := m.shape[0];
         columns := m.shape[1];
         if columns <= NARROW {
-            best := 0;                           // where the pivot of column j is
-            for i: in 1..rows {
-                if math.abs(m.at([i, 0])) > math.abs(m.at([best, 0])) { best = i }
-            }
-            for j: in 0..columns {
-                swaps[j]* = best;
-                if best != j {
-                    swap_rows(m, j, best);
-                }
-                top := row_of(m, j);
-                pivot := top[j]*;
-                best = j + 1;
-                right: [NARROW]T = [0].repeat(NARROW);
-                for x: in right mut&[j + 1..columns], y: in top[j + 1..] { x* = y* }
-                V := Vec(NARROW, T);
-                beside := V.from(right);
-                size: T = -1.0;                  // of the largest in the next column
-                for i: in j + 1..rows {
-                    row := row_of(m, i);
-                    if pivot != 0.0 { // (else there is nothing below it either)
-                        times := row[j]* / pivot;
-                        if columns == NARROW {
-                            (V.from(row) - beside * times).store(row);
-                        } else {
-                            for x: in row[j + 1..], y: in top[j + 1..] { x* -= times * y* }
-                        }
-                        row[j]* = times;
-                    }
-                    if j + 1 < columns and math.abs(row[j + 1]*) > size {
-                        best = i;
-                        size = math.abs(row[j + 1]*);
-                    }
-                }
-            }
+            if rows <= LOW { factor_low(m, swaps) } else { factor_few(m, swaps, room, options.same_everywhere) }
             return .ok;
         }
         half := (columns / 2 + NARROW - 1) / NARROW * NARROW;
         left := m.part(1, 0, half);
         right := m.part(1, half, columns);
-        try factor(a, left, swaps[..half], options);
+        try factor_in(a, left, swaps[..half], room, options);
         try exchange(right, swaps[..half], options);
         top := right.part(0, 0, half);
         try triangular.solve_lower(a, left.part(0, 0, half), true, top, options);
         try add_product(a, right.part(0, half, rows), -1.0, left.part(0, half, rows), top, options);
-        try factor(a, right.part(0, half, rows), swaps[half..], options);
+        try factor_in(a, right.part(0, half, rows), swaps[half..], room, options);
         try exchange(left.part(0, half, rows), swaps[half..], options);
         for s: in swaps[half..] { s* += half }
         return .ok;
