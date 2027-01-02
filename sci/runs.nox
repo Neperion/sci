@@ -304,11 +304,11 @@ with T: type {
     };
 
     // x /= k
-    divide_run := proc(x: *mut []T, k: T, same_everywhere: bool) {
+    divide_run := proc(x: *mut []T, k: T) {
         switch cpu.best() {
-            .common => on: do { divide_on(on, x, k, arch == .aarch64 and !same_everywhere) }
-            .avx2 => on: do { divide_on(on, x, k, !same_everywhere) }
-            .avx512 => on: do { divide_on(on, x, k, !same_everywhere) }
+            .common => on: do { divide_on(on, x, k) }
+            .avx2 => on: do { divide_on(on, x, k) }
+            .avx512 => on: do { divide_on(on, x, k) }
         }
     };
 
@@ -414,25 +414,39 @@ with T: type, L: compl cpu.Level {
     // A division takes the processor as long as sixteen multiplications. With the one over
     // `k`, and what is missing after a first try (which only the instruction that multiplies
     // and adds in one step can tell), three of those give the same digits.
-    divide_on := proc(_on: cpu.On(L), x: *mut []T, k: T, fused: bool) {
+    divide_on := proc(_on: cpu.On(L), x: *mut []T, k: T) {
         W := cpu.On(L).lanes(T);
         V := Vec(W, T);
-        far: T = 0x1p900 if T == f64 else 0x1p100;
+        far: T = 0x1p400 if T == f64 else 0x1p30;
+        (small: T, large: T) = (0x1p-900 if T == f64 else 0x1p-100, 0x1p900 if T == f64 else 0x1p100);
+        (whole:, less:, one_over:) = (V.splat(k), V.splat(-k), V.splat(1.0 / k));
+        quick := builtin.has_fma() and math.abs(k) < far and math.abs(k) > 1.0 / far;
         at: usize = 0;
-        if builtin.has_fma() and fused and math.abs(k) < far and math.abs(k) > 1.0 / far {
-            (less:, one_over:) = (V.splat(-k), V.splat(1.0 / k));
-            while at + W <= x.len {
-                from := V.from(x[at..at + W]);
-                first := from * one_over;
-                builtin.fma(builtin.fma(first, less, from), one_over, first).store(x[at..at + W]);
-                at += W;
+        while at + W <= x.len {
+            to := math.min(at + 32 * W, x.len / W * W);
+            good := quick;
+            if quick {
+                // (not where what is left would be too near to 0 to have all of its digits,
+                // nor where an infinity is: looked at as squares)
+                (low:, high:) = (V.splat(large), V.splat(small));
+                for j: in at..to by W {
+                    first := V.from(x[j..j + W]) * one_over;
+                    square := first * first;
+                    low = (square < low).select(square, low);
+                    high = (square > high).select(square, high);
+                }
+                good = low.min() > small and high.max() < large;
             }
-        } else {
-            whole := V.splat(k);
-            while at + W <= x.len {
-                (V.from(x[at..at + W]) / whole).store(x[at..at + W]);
-                at += W;
+            if good {
+                for j: in at..to by W {
+                    from := V.from(x[j..j + W]);
+                    first := from * one_over;
+                    builtin.fma(builtin.fma(first, less, from), one_over, first).store(x[j..j + W]);
+                }
+            } else {
+                for j: in at..to by W { (V.from(x[j..j + W]) / whole).store(x[j..j + W]) }
             }
+            at = to;
         }
         for item: in x[at..] { item* /= k }
     };

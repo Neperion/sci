@@ -1,7 +1,7 @@
 // The Cholesky factorization of a symmetric matrix that is positive definite,
 // such as a covariance or aᵀ·a: half the work of LU, and no rows exchanged.
 
-export { Cholesky, factor, measure, is_symmetric }
+export { Cholesky }
 
 std := import("std.nox");
 builtin := import("builtin");

@@ -216,6 +216,73 @@ test_four_rows := proc() -> Result(std.Error) {
     return four_rows(f32, .both, 1e-4);
 };
 
+// What is done to one run alone, against a plain loop.
+single_runs := proc(T: type) -> Result(std.Error) {
+    r := std.random.Xoshiro256.new(15);
+    g := r mut&.random();
+    LENGTH: usize = 300;
+    x: [LENGTH]T = undefined;
+    for item: in x mut& { item* = g.float(T) - 0.5 }
+    for n: usize in [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 33, 64, 65, 100, 255, 300] {
+        // a division: the same bits as item by item, whatever it is made of
+        least: T = 0x1p-1040 if T == f64 else 0x1p-135;
+        most: T = 0x1p1010 if T == f64 else 0x1p125;
+        for k: T in [3.0, -0.7, 1e-3, 0x1p-20, 1e30, least, most, T.inf, 0.0] {
+            for odd: T in [0.25, 0.0, least, 3.0 * least, most, T.inf] {
+                from := x;
+                from[n / 2] = odd;
+                made := from;
+                runs.divide_run(made mut&[..n], k);
+                for i: in 0..LENGTH {
+                    right := from[i] / k if i < n else from[i];
+                    try expect(made[i] == right or made[i] != made[i] and right != right);
+                }
+            }
+        }
+        if n == 0 { continue }
+        // the first of the largest ones
+        for at: in 0..n {
+            far := x;
+            far[at] = -0.75;
+            far[n - 1] = 0.75;
+            try expect(runs.farthest_run(far&[..n]) == at);
+        }
+    }
+    return .ok;
+};
+
+test_single_runs := proc() -> Result(std.Error) {
+    try single_runs(f64);
+    return single_runs(f32);
+};
+
+// A matrix and the same turned, of every shape and from any layout.
+test_turn := proc() -> Result(sci.Error) {
+    a := std.testing.allocator;
+    for rows: usize in [1, 3, 4, 5, 8, 17, 33] {
+        for columns: usize in [1, 2, 4, 7, 8, 9, 31] {
+            m := try sci.Matrix(f64).build(a, [rows, columns], proc(at:) -> { return f64.from(at[0] * 100 + at[1]) });
+            defer m mut&.drop(a);
+            room := try sci.Matrix(f64).full(a, [columns, rows + 2], -1.0);
+            defer room mut&.drop(a);
+            turned := try m.transpose().copy(a);
+            defer turned mut&.drop(a);
+            for from: in [m, turned.transpose()] {
+                room.fill(-1.0);
+                // (rows of `m` as columns)
+                multiply.turn(room.part(1, 1, rows + 1), from.transpose());
+                for j: in 0..columns {
+                    for i: in 0..rows + 2 {
+                        right := f64.from((i - 1) * 100 + j) if i >= 1 and i <= rows else -1.0;
+                        if room.at([j, i]) != right { return .no_convergence }
+                    }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
 // So does what finds spreads and sums that grow.
 same_statistics := proc(T: type) -> Result(std.Error) {
     r := std.random.Xoshiro256.new(14);

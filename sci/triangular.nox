@@ -104,7 +104,7 @@ with T: type {
                             j += 1;
                         }
                     }
-                    if !ones { runs.divide_run(row, l.at([i, i]), options.same_everywhere) }
+                    if !ones { runs.divide_run(row, l.at([i, i])) }
                 }
                 multiply.turn(some, x);
             }
