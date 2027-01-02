@@ -188,7 +188,22 @@ setting for everything. In Julia, products made inside a threaded loop took
 [19.4 ms, and 8.1 with that setting tuned](https://discourse.julialang.org/t/matrix-multiplication-is-slower-when-multithreading-in-julia/56227/12).
 Here nothing starts a thread. A program that wants more passes its pool, and the
 result is the same to the last bit with any number of threads
-(`test_factorizations_with_threads`).
+(`tests/threads_test.nox`).
+
+What the threads do is made of parts that depend on the matrix alone, never on how many
+threads there are. Who does a part is another matter, and decides how fast it goes:
+
+- **Nobody waits for a round to end.** LU and Cholesky cut the matrix in strips of columns
+  (`strips.nox`). Each strip hears of all strips before it, then it is factored. While one thread
+  factors the next strip, the others tell those further right about the last ones. (When
+  only the products inside LAPACK's way have threads, all but one wait while the next columns
+  are factored.)
+- **Everybody does the same parts each time.** The way to eigenvalues and singular values
+  needs a product of what is left of the matrix with a vector for each column: a thousand
+  rounds of 50 µs. To wake threads takes as long as that, and if each then takes the next
+  part that is free, it finds its rows in another processor's cache. So they stay awake
+  between rounds, and each has parts of its own (`team.nox`). Who finds nothing to do for a
+  millisecond leaves.
 
 ### The processor is asked, not the user
 

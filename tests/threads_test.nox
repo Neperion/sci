@@ -72,6 +72,19 @@ same_bits := proc(T: type, a: Allocator, n: usize, threads: usize, tolerance: T)
     defer sizes mut&.drop(a);
     try expect(sizes.near(s.values, 100.0 * tolerance));
 
+    for some: in [m, high, m.part(1, 0, 100)] {
+        (f:, f_too:) = (try some.qr(a), try some.qr(a, shared));
+        defer f mut&.drop(a);
+        defer f_too mut&.drop(a);
+        try expect(f.factors.eq(f_too.factors) and f.blocks.eq(f_too.blocks) and f.condition == f_too.condition);
+        (q:, r:) = (try f_too.q(a, shared), try f_too.r(a));
+        defer q mut&.drop(a);
+        defer r mut&.drop(a);
+        again := try q.mul(a, r, shared);
+        defer again mut&.drop(a);
+        try expect(again.near(some, 100.0 * tolerance));
+    }
+
     (v:, v_too:) = (try m.eigen(a), try m.eigen(a, shared));
     defer v mut&.drop(a);
     defer v_too mut&.drop(a);
@@ -102,7 +115,7 @@ test_memory_runs_out := proc() -> Result(Error) {
     square := try m.mul(a, m.transpose());
     defer square mut&.drop(a);
     for i: in 0..n { square.item([i, i])* += 1.0 }
-    for which: in 0..6 {
+    for which: in 0..7 {
         (room: usize, done:) = (0, false);
         while !done {
             failing := std.heap.FailingAllocator.new(a, room);
@@ -137,6 +150,10 @@ work := proc(a: Allocator, m: Matrix(f64), square: Matrix(f64), which: usize, sh
         4 do {
             e := try m.eigen(a, shared);
             e mut&.drop(a);
+        }
+        5 do {
+            f := try m.qr(a, shared);
+            f mut&.drop(a);
         }
         else {
             x := try m.inverse(a, shared);
