@@ -675,31 +675,31 @@ One thread:
 
 | | sci | NumPy | Julia | Fortran |
 |---|---|---|---|---|
-| a + 2b - c | 1.18 | 1.83 | 1.16 | 1.16 |
-| a + b | 0.86 | 0.87 | 0.87 | 0.86 |
-| a + b, b transposed | 1.28 | 1.72 | 1.14 | 1.19 |
-| sum | 0.32 | 0.28 | 0.19 | 0.69 |
-| sum of each column | 0.32 | 0.24 | 0.19 | 0.77 |
-| sum of each row | 0.34 | 0.27 | 0.20 | 0.64 |
-| largest | 0.19 | 0.19 | 0.34 | 1.40 |
-| dot | 0.47 | 0.42 | 0.38 | 0.69 |
-| norm | 0.36 | 0.25 | 0.42 | 1.41 |
-| matrix by vector | 0.36 | 0.19 | 0.17 | 0.23 |
-| matrix by matrix, 100 by 100 | 0.041 | 0.026 | 0.025 | 0.082 |
-| matrix by matrix | 31.4 | 29.2 | 28.3 | 58.5 |
-| matrix by matrix, f32 | 15.0 | 13.9 | 13.3 | 38.3 |
-| solve one system | 23.1 | 20.0 | 23.6 | |
-| inverse | 72 | 84 | 59 | |
-| Cholesky | 15.7 | 14.4 | 12.7 | |
-| QR | 39.0 | 39.4 | 35.9 | |
-| least squares, 1000 by 100 | 2.1 | 3.7 | 2.2 | |
-| eigenvalues and vectors, symmetric | 183 | 181 | 231 | |
-| eigenvalues alone, symmetric | 99 | 93 | 88 | |
-| eigenvalues and vectors, any matrix | 735 | 765 | 770 | |
-| eigenvalues alone, any matrix | 437 | 529 | 538 | |
-| singular values and vectors | 439 | 479 | 467 | |
-| singular values alone | 291 | 285 | 287 | |
-| singular values and vectors, 1000 by 100 | 5.2 | 5.7 | 5.4 | |
+| a + 2b - c | 1.03 | 1.70 | 1.06 | 1.04 |
+| a + b | 0.79 | 0.81 | 0.75 | 0.78 |
+| a + b, b transposed | 1.13 | 1.40 | 1.07 | 1.05 |
+| sum | 0.24 | 0.27 | 0.25 | 0.59 |
+| sum of each column | 0.26 | 0.26 | 0.24 | 0.73 |
+| sum of each row | 0.21 | 0.27 | 0.25 | 0.55 |
+| largest | 0.20 | 0.25 | 0.31 | 1.21 |
+| dot | 0.46 | 0.49 | 0.49 | 0.65 |
+| norm | 0.20 | 0.24 | 0.39 | 1.32 |
+| matrix by vector | 0.20 | 0.23 | 0.21 | 0.23 |
+| matrix by matrix, 100 by 100 | 0.025 | 0.024 | 0.023 | 0.070 |
+| matrix by matrix | 26.8 | 25.6 | 25.7 | 37.4 |
+| matrix by matrix, f32 | 12.9 | 12.2 | 12.2 | 26.9 |
+| solve one system | 15.0 | 17.5 | 21.2 | |
+| inverse | 46 | 77 | 53 | |
+| Cholesky | 9.6 | 12.7 | 11.3 | |
+| QR | 29.5 | 35.0 | 29.6 | |
+| least squares, 1000 by 100 | 1.29 | 3.4 | 2.0 | |
+| eigenvalues and vectors, symmetric | 149 | 168 | 217 | |
+| eigenvalues alone, symmetric | 86 | 86 | 81 | |
+| eigenvalues and vectors, any matrix | 664 | 727 | 755 | |
+| eigenvalues alone, any matrix | 408 | 495 | 529 | |
+| singular values and vectors | 372 | 422 | 424 | |
+| singular values alone | 258 | 257 | 258 | |
+| singular values and vectors, 1000 by 100 | 3.7 | 5.0 | 5.1 | |
 
 Fourier transforms and convolution, one thread. (Julia uses FFTW 3.3.11 and DSP.jl.
 Fortran programs use FFTW too. Each call makes its own plan, in Julia and in sci.)
@@ -725,41 +725,41 @@ StatsBase.jl for the histogram. Fortran has loops written by the definitions.)
 
 | | sci | NumPy | Julia | Fortran |
 |---|---|---|---|---|
-| variance | 0.52 | 1.55 | 0.56 | 1.41 |
-| variance of each column | 0.88 | 1.80 | 0.52 | 1.15 |
-| variance of each row | 0.51 | 1.88 | 0.55 | 1.37 |
-| median | 2.5 | 11.2 | 5.1 | |
-| three quantiles | 7.3 | 20.3 | 114 | |
-| median of each column | 5.3 | 16.7 | 7.7 | |
-| median of each row | 4.9 | 14.2 | 6.8 | |
-| correlation of two | 1.57 | 5.6 | 1.09 | 3.6 |
-| covariance of 1000 columns | 18.6 | 17.7 | 19.1 | 285 |
-| correlation of 1000 columns | 19.5 | 20.9 | 20.1 | |
-| histogram of 100 bins | 5.8 | 7.8 | 14.6 | |
-| running sum | 1.54 | 3.18 | 0.67 | 0.69 |
-| running sum of each column | 2.28 | 0.55 | 0.70 | |
-| sorted | 32 | 7.5 | 33 | |
-| the order to sort by, stable | 53 | 11.3 | 78 | |
+| variance | 0.48 | 1.35 | 0.52 | 1.22 |
+| variance of each column | 0.78 | 1.49 | 0.50 | 1.04 |
+| variance of each row | 0.47 | 1.64 | 0.48 | 1.28 |
+| median | 2.2 | 10.1 | 3.8 | |
+| three quantiles | 6.4 | 18.0 | 106 | |
+| median of each column | 4.6 | 14.8 | 7.2 | |
+| median of each row | 4.2 | 13.2 | 6.5 | |
+| correlation of two | 1.50 | 5.3 | 1.04 | 3.3 |
+| covariance of 1000 columns | 16.0 | 16.8 | 17.3 | 268 |
+| correlation of 1000 columns | 16.2 | 19.5 | 17.3 | |
+| histogram of 100 bins | 5.4 | 7.1 | 13.5 | |
+| running sum | 1.40 | 2.9 | 0.62 | 0.64 |
+| running sum of each column | 1.54 | 0.56 | 0.56 | |
+| sorted | 11.4 | 6.9 | 29.8 | |
+| the order to sort by, stable | 50 | 10.5 | 72 | |
 
 Four threads:
 
 | | sci | NumPy | Julia |
 |---|---|---|---|
-| matrix by matrix | 8.7 | 7.4 | 7.3 |
-| matrix by matrix, f32 | 4.6 | 3.6 | 3.6 |
-| solve one system | 18.2 | 9.1 | 11.1 |
-| inverse | 38 | 28 | 24 |
-| Cholesky | 10.7 | 7.9 | 4.8 |
-| QR | 27 | 27 | 16 |
-| least squares, 1000 by 100 | 2.1 | 6.4 | 4.6 |
-| eigenvalues and vectors, symmetric | 122 | 87 | 162 |
-| eigenvalues alone, symmetric | 79 | 50 | 44 |
-| eigenvalues and vectors, any matrix | 486 | 605 | 596 |
-| eigenvalues alone, any matrix | 314 | 441 | 447 |
-| singular values and vectors | 298 | 300 | 270 |
-| singular values alone | 222 | 191 | 185 |
-| singular values and vectors, 1000 by 100 | 5.1 | 12.7 | 11.3 |
-| correlation of 1000 columns | 10.4 | 12.5 | 10.0 |
+| matrix by matrix | 7.7 | 6.9 | 7.0 |
+| matrix by matrix, f32 | 3.7 | 3.4 | 3.4 |
+| solve one system | 8.5 | 8.5 | 11.4 |
+| inverse | 20.8 | 26.0 | 22.6 |
+| Cholesky | 6.7 | 7.1 | 4.4 |
+| QR | 12.4 | 24.8 | 14.3 |
+| least squares, 1000 by 100 | 1.26 | 5.7 | 3.8 |
+| eigenvalues and vectors, symmetric | 55 | 73 | 150 |
+| eigenvalues alone, symmetric | 42 | 43 | 39.7 |
+| eigenvalues and vectors, any matrix | 414 | 588 | 586 |
+| eigenvalues alone, any matrix | 258 | 426 | 434 |
+| singular values and vectors | 141 | 255 | 237 |
+| singular values alone | 115 | 151 | 143 |
+| singular values and vectors, 1000 by 100 | 3.6 | 10.4 | 9.5 |
+| correlation of 1000 columns | 8.2 | 10.1 | 6.7 |
 | Fourier transform, 1048576 complex numbers | 4.7 | | 10.2 |
 | Fourier transform, 1000 by 1000, complex | 3.8 | | 16.9 |
 
@@ -842,7 +842,7 @@ Products, one thread: with a vector / with itself. MUMPS has none, Fortran's col
 
 | | sci | SciPy | Julia | Fortran |
 |---|---|---|---|---|
-| a grid of 1000 x 1000 points | 8.9 / 184 | 8.02 / 182 | 5.1 / 131 | 4.3 |
+| a grid of 1000 x 1000 points | 3.0 / 158 | 8.02 / 182 | 5.1 / 131 | 4.3 |
 | of 50 x 50 x 50 | 0.55 / 33 | 0.58 / 33 | 0.75 / 28 | 0.56 |
 | an elastic cube | 2.25 / 381 | 2.88 / 822 | 2.97 / 542 | 2.91 |
 | a grid of 700 x 700 with a wind | 1.60 / 77 | 1.73 / 86 | 2.09 / 57 | 2.10 |
@@ -871,25 +871,17 @@ All answers are right to nine digits or more. hypre, SciPy and Julia are on one 
 
 What is slower than it should be:
 
-- **Solving with threads** gains little below 2000 equations: the columns that
-  are being worked on are done by one thread.
-- **Symmetric eigenvalues with threads**: half of the way to three diagonals goes
-  over the whole matrix once for each column, and waits for the memory.
-- **A matrix by a vector, sums and dots** take up to twice as long as the best:
-  they do the same operations in the same order on every processor.
+- **Cholesky with threads**: whether the matrix is symmetric, and its condition, are found out by
+  one thread.
+- **Symmetric eigenvalues alone, with threads**: the last step is done by one thread, which is
+  two fifths of the time then.
 - **Sorting** compares two numbers at a time. NumPy sorts with AVX-512, eight at a
   time, which belongs in Nox's `std.sort`, for everybody.
 - **Running sums** cost up to four times a plain one: that is the price of their
   digits.
-- **A large sparse matrix by a vector** takes twice as long once it is larger than the
-  processor's cache: Nox's heap lets all large blocks begin at the same place of a page, so that
-  they get in each other's way. 64 bytes between them would do (measured: 3.2 ms for 8.9).
 - **The circuit's solution** is corrected once, which MUMPS doesn't do by itself.
-- **Small products** (24 to 100 rows) take up to 1.6 times as long.
 - **Stiff equations to a few digits** take up to twice as long as with RADAU, which goes
   down to an order of 5 for them.
-- **On Arm** the 16 byte registers are used without FMA, which its processors
-  have.
 
 ## What isn't there
 
