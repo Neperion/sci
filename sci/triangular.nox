@@ -6,6 +6,7 @@ export { as_columns, solve_lower, solve_upper }
 std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 multiply := import("multiply.nox");
 runs := import("runs.nox");
 dot_run := runs.dot_run;
@@ -56,7 +57,10 @@ with T: type {
             share := b.shape[1] / math.max(some, 1);
             if some > 1 and f64.from(n) * f64.from(n) * f64.from(b.shape[1]) >= 2.0 * multiply.SHARED {
                 failed: std.atomic.Value(bool) = .{ .raw = false };
-                work := Sides(T){ .a = a, .l = l, .ones = ones, .b = b, .options = options, .share = share, .count = some, .failed = failed mut& };
+                // (any of them may need memory)
+                safe := guarded.Guarded.new(a);
+                defer safe mut&.drop();
+                work := Sides(T){ .a = safe mut&.allocator(), .l = l, .ones = ones, .b = b, .options = options, .share = share, .count = some, .failed = failed mut& };
                 work.options.pool = null;
                 try pool.each(some, 1, proc(from: usize, to: usize, w: Sides(T)) {
                     for k: in from..to {

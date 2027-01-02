@@ -41,7 +41,7 @@ NARROW := 16;
 width := proc(columns: usize) -> usize { return 64 if columns < 2000 else 128 };
 
 Work := proc(T: type) -> type {
-    return struct { a: Allocator, m: Matrix(T), options: Options, wide: usize, strips: usize };
+    return struct { m: Matrix(T), options: Options, wide: usize, strips: usize };
 };
 
 with T: type {
@@ -107,27 +107,27 @@ with T: type {
     factor := proc(a: Allocator, m: Matrix(T), options: Options) -> Result(Error) {
         n := m.shape[0];
         // (the last strip is up to twice as wide)
-        w: Work(T) = .{ .a = a, .m = m, .options = options, .wide = width(n), .strips = 1 };
+        w: Work(T) = .{ .m = m, .options = options, .wide = width(n), .strips = 1 };
         w.strips = math.max(n / w.wide, 1);
         w.options.pool = null;
         pool := options.pool if n * n >= multiply.SHARED / 4 else null;
-        return strips.run(a, pool, w.strips, proc(w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) { return step(w, strip, from, to) }, w);
+        return strips.run(a, pool, w.strips, proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) { return step(a, w, strip, from, to) }, w);
     };
 
     // Takes from a strip of columns what those of the strips `from` to `to` have to do with
     // it, and factors it when there are no others before it.
-    step := proc(w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) {
+    step := proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) {
         (left:, n:) = (strip * w.wide, w.m.shape[0]);
         right := left + w.wide if strip + 1 < w.strips else n;
         some := w.m.slice([.{ .from = left }, .{ .from = left, .to = right }]);
         for k: in from..to {
             done := w.m.slice([.{ .from = left }, .{ .from = k * w.wide, .to = (k + 1) * w.wide }]);
-            try add_below(w.a, some, -1.0, done, done.part(0, 0, right - left).transpose(), w.options);
+            try add_below(a, some, -1.0, done, done.part(0, 0, right - left).transpose(), w.options);
         }
         if to < strip { return .ok }
         corner := some.part(0, 0, right - left);
-        try factor_few(w.a, corner, w.options);
-        return triangular.solve_lower(w.a, corner, false, some.part(0, right - left, n - left).transpose(), w.options);
+        try factor_few(a, corner, w.options);
+        return triangular.solve_lower(a, corner, false, some.part(0, right - left, n - left).transpose(), w.options);
     };
 
     factor_few := proc(a: Allocator, m: Matrix(T), options: Options) -> Result(Error) {

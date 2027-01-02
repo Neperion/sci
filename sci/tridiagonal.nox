@@ -10,6 +10,7 @@ std := import("std.nox");
 builtin := import("builtin");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 joining := import("secular.nox");
 multiply := import("multiply.nox");
 epsilon := import("condition.nox").epsilon;
@@ -106,8 +107,11 @@ with T: type {
         defer a.free(places);
         kinds := try a.alloc(Kind, n);
         defer a.free(kinds);
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
         work: Work(T) = .{
-            .a = a,
+            .a = safe mut&.allocator(),
             .options = options,
             .d = d,
             .e = e,

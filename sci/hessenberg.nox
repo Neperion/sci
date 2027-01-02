@@ -11,9 +11,12 @@ export { to_hessenberg, turns_of }
 std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 multiply := import("multiply.nox");
 reflections := import("reflections.nox");
 runs := import("runs.nox");
+team := import("team.nox");
+atomic := std.atomic;
 math := std.math;
 Allocator := std.mem.Allocator;
 Matrix := array.Matrix;
@@ -21,14 +24,29 @@ row_of := array.row_of;
 Result := std.Result;
 Error := errors.Error;
 Options := multiply.Options;
+Team := team.Team;
 
 // How many columns are worked on before the rest of the matrix is.
 PANEL := 32;
 // How many are done to Q at once.
 WIDE := 64;
 
+// From so many rows on, several threads are worth it.
+LARGE := 200;
+// How many columns of the rest one of them does at a time.
+SOME := 64;
+
+Reduction := proc(T: type) -> type {
+    return struct { a: Allocator, m: Matrix(T), low: usize, high: usize, v: Matrix(T), sizes: *mut []T, products: Matrix(T), room: Matrix(T), column: *mut []T, options: Options };
+};
+
 By := proc(T: type) -> type {
-    return struct { m: Matrix(T), v: *[]T, out: *mut []T, options: Options };
+    return struct { m: Matrix(T), v: *[]T, out: *mut []T, same_everywhere: bool };
+};
+
+// The columns from `from` on, after the reflections from row `start` of v.
+Rest := proc(T: type) -> type {
+    return struct { w: Reduction(T), start: usize, from: usize, block: Matrix(T), failed: *mut atomic.Value(bool) };
 };
 
 with T: type {
@@ -47,10 +65,22 @@ with T: type {
         defer products mut&.drop(a);
         column := try a.alloc(T, n);
         defer a.free(column);
-        room := try Matrix(T).new(a, [PANEL, n]);
+        room := try Matrix(T).new(a, [2 * PANEL, n]);
         defer room mut&.drop(a);
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
+        alone := options;
+        alone.pool = null;
+        work: Reduction(T) = .{ .a = safe mut&.allocator(), .m = m, .low = low, .high = high, .v = v, .sizes = sizes, .products = products, .room = room, .column = column, .options = alone };
+        return team.lead(options.pool if high - low >= LARGE else null, proc(t: *mut Team, w: Reduction(T)) -> Result(Error) { return reduce(t, w) }, work);
+    };
+
+    reduce := proc(t: *mut Team, w: Reduction(T)) -> Result(Error) {
+        (m:, v:, products:, column:) = (w.m, w.v, w.products, w.column);
+        (n:, high:) = (m.shape[0], w.high);
         block: [PANEL * PANEL]T = undefined;     // all of them as one: I − vᵀ·block·v
-        start := low;
+        start := w.low;
         while start < high - 2 {
             wide := math.min(PANEL, high - 2 - start);
             for x: in block mut& { x* = 0.0 }
@@ -63,47 +93,66 @@ with T: type {
                 turn_column(v, start, k, block&, column, high);
                 x := row_of(v, j);
                 x[j + 1..high] = column[j + 1..high];
-                t := reflections.reflection(x[j + 1], x[j + 2..high]);
-                sizes[j]* = t;
+                size := reflections.reflection(x[j + 1], x[j + 2..high]);
+                w.sizes[j]* = size;
                 column[j + 1]* = x[j + 1]*;
                 for i: in 0..j + 2 { m.set([i, j], column[i]*) }
                 for i: in j + 2..high { m.set([i, j], 0.0) }
                 x[j + 1]* = 1.0;
                 // the matrix as it would be by now, times the vector
                 y := row_of(products, k)[..high];
-                try by_vector(m.slice([.{ .to = high }, .{ .from = j + 1, .to = high }]), x[j + 1..high], y, options);
+                by_vector(t, m.slice([.{ .to = high }, .{ .from = j + 1, .to = high }]), x[j + 1..high], y, w.options);
                 along: [PANEL]T = undefined;
                 for p: in 0..k {
                     along[p] = runs.dot_run(row_of(v, start + p)[j + 1..].ptr, 1, x[j + 1..].ptr, 1, high - j - 1);
                     runs.add_scaled_run(y, -along[p], row_of(products, p)[..high]);
                 }
-                for z: in y { z* *= t }
+                for z: in y { z* *= size }
                 for p: in 0..k {
                     sum: T = 0.0;
                     for q: in p..k { sum += block[p * PANEL + q] * along[q] }
-                    block[p * PANEL + k] = -t * sum;
+                    block[p * PANEL + k] = -size * sum;
                 }
-                block[k * PANEL + k] = t;
+                block[k * PANEL + k] = size;
             }
-            // the columns right of these
+            // the columns right of these, each thread some of them
             from := start + wide;
-            vectors := v.slice([.{ .from = start, .to = from }, .{ .from = from, .to = high }]);
-            made := products.slice([.{ .to = wide }, .{ .to = high }]);
-            try multiply.add_product(a, m.slice([.{ .to = high }, .{ .from = from, .to = high }]), -1.0, made.transpose(), vectors, options);
-            // (and of these, the rows that the left side leaves alone, were done above)
-            here := m.slice([.{ .from = start + 1, .to = high }, .{ .from = from }]);
-            all := v.slice([.{ .from = start, .to = from }, .{ .from = start + 1, .to = high }]);
-            along := room.slice([.{ .to = wide }, .{ .to = n - from }]);
-            turned := products.slice([.{ .to = wide }, .{ .to = n - from }]);
-            along.fill(0.0);
-            turned.fill(0.0);
-            square := Matrix(T).over(block mut&[..], [PANEL, PANEL]).slice([.{ .to = wide }, .{ .to = wide }]);
-            try multiply.add_product(a, along, 1.0, all, here, options);
-            try multiply.add_product(a, turned, 1.0, square.transpose(), along, options);
-            try multiply.add_product(a, here, -1.0, all.transpose(), turned, options);
+            failed: atomic.Value(bool) = .{ .raw = false };
+            rest: Rest(T) = .{ .w = w, .start = start, .from = from, .failed = failed mut&, .block = Matrix(T).over(block mut&[..], [PANEL, PANEL]).slice([.{ .to = wide }, .{ .to = wide }]) };
+            t.share((n - from + SOME - 1) / SOME, 3 * wide * high * (n - from), proc(one: usize, to: usize, r: Rest(T)) {
+                for some: in one..to {
+                    if take_from(r, r.from + some * SOME) != .ok { r.failed.store(true, .relaxed) }
+                }
+            }, rest);
+            if failed&.load(.relaxed) {
+                return .out_of_memory;
+            }
             start = from;
         }
         return .ok;
+    };
+
+    // Does the reflections to some columns, from `left` on: first from the right, then from
+    // the left.
+    take_from := proc(r: Rest(T), left: usize) -> Result(Error) {
+        (w:, wide:) = (r.w, r.from - r.start);
+        (a:, options:, high:) = (w.a, w.options, w.high);
+        right := math.min(left + SOME, w.m.shape[1]);
+        if left < high {
+            most := math.min(right, high);
+            vectors := w.v.slice([.{ .from = r.start, .to = r.from }, .{ .from = left, .to = most }]);
+            made := w.products.slice([.{ .to = wide }, .{ .to = high }]);
+            try multiply.add_product(a, w.m.slice([.{ .to = high }, .{ .from = left, .to = most }]), -1.0, made.transpose(), vectors, options);
+        }
+        here := w.m.slice([.{ .from = r.start + 1, .to = high }, .{ .from = left, .to = right }]);
+        all := w.v.slice([.{ .from = r.start, .to = r.from }, .{ .from = r.start + 1, .to = high }]);
+        along := w.room.slice([.{ .to = wide }, .{ .from = left, .to = right }]);
+        turned := w.room.slice([.{ .from = PANEL, .to = PANEL + wide }, .{ .from = left, .to = right }]);
+        along.fill(0.0);
+        turned.fill(0.0);
+        try multiply.add_product(a, along, 1.0, all, here, options);
+        try multiply.add_product(a, turned, 1.0, r.block.transpose(), along, options);
+        return multiply.add_product(a, here, -1.0, all.transpose(), turned, options);
     };
 
     // column −= vᵀ·blockᵀ·v·column, with the `count` reflections from row `start` of `v`.
@@ -122,19 +171,18 @@ with T: type {
     };
 
     // out = m · v
-    by_vector := proc(m: Matrix(T), v: *[]T, out: *mut []T, options: Options) -> Result(Error) {
-        rows := m.shape[0];
-        return multiply.share((rows + 3) / 4, rows * v.len, options, proc(from: usize, to: usize, w: By(T)) {
+    by_vector := proc(t: *mut Team, m: Matrix(T), v: *[]T, out: *mut []T, options: Options) {
+        t.share((out.len + 3) / 4, out.len * v.len, proc(from: usize, to: usize, w: By(T)) {
             for part: in from..to {
                 i := 4 * part;
                 if i + 4 <= w.out.len {
-                    along := runs.four_rows(.dot, row_of(w.m, i).ptr, w.m.strides[0], w.v.len, [0.0, 0.0, 0.0, 0.0], w.v.ptr, w.out.ptr, w.options.same_everywhere);
+                    along := runs.four_rows(.dot, row_of(w.m, i).ptr, w.m.strides[0], w.v.len, [0.0, 0.0, 0.0, 0.0], w.v.ptr, w.out.ptr, w.same_everywhere);
                     w.out[i..i + 4] = along&;
                 } else {
                     for k: in i..w.out.len { w.out[k]* = runs.dot_run(row_of(w.m, k).ptr, 1, w.v.ptr, 1, w.v.len) }
                 }
             }
-        }, By(T){ .m = m, .v = v, .out = out, .options = options });
+        }, By(T){ .m = m, .v = v, .out = out, .same_everywhere = options.same_everywhere });
     };
 
     // Qᵀ: a row for each column of Q.

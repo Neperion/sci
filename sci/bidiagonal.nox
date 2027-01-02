@@ -9,6 +9,7 @@ export { solve, values_only }
 std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 joining := import("secular.nox");
 multiply := import("multiply.nox");
 tridiagonal := import("tridiagonal.nox");
@@ -108,8 +109,11 @@ with T: type {
         kinds := try a.alloc(Kind, n);
         defer a.free(kinds);
         large := numbers[5 * n..];
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
         work: Work(T) = .{
-            .a = a,
+            .a = safe mut&.allocator(),
             .options = options,
             .d = d,
             .e = e,

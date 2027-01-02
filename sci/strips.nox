@@ -9,6 +9,7 @@ export { run }
 std := import("std.nox");
 builtin := import("builtin");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 atomic := std.atomic;
 thread := std.thread;
 math := std.math;
@@ -21,6 +22,8 @@ LOOKS := 20_000;
 
 Strips := proc(W: type) -> type {
     return struct {
+        // (any thread may need memory)
+        a: guarded.Guarded,
         w: W,
         count: usize,
         // (all below is changed with the lock only)
@@ -41,12 +44,12 @@ Strips := proc(W: type) -> type {
 };
 
 with W: type {
-    // Does `step(w, strip, from, to)` for each strip until all are factored: the strip hears
-    // of the strips `from` to `to`, and is factored if those are all before it.
+    // Does `step(a, w, strip, from, to)` for each strip until all are factored: the strip
+    // hears of the strips `from` to `to`, and is factored if those are all before it.
     run := proc(a: Allocator, pool: ?*mut std.jobs.Pool, count: usize, step: compl, w: W) -> Result(Error) {
         threads := math.min(pool?*&.thread_count() + 1, count) if pool != null else 1;
         if threads == 1 or !thread.has_threads {
-            for strip: in 0..count { try builtin.call(step, (w, strip, 0, strip)) }
+            for strip: in 0..count { try builtin.call(step, (a, w, strip, 0, strip)) }
             return .ok;
         }
         heard := try a.alloc(usize, count);
@@ -56,7 +59,8 @@ with W: type {
         by_whom := try a.alloc(usize, count);
         defer a.free(by_whom);
         for strip: in 0..count { (heard[strip]*, taken[strip]*, by_whom[strip]*) = (0, false, strip % threads) }
-        s: Strips(W) = .{ .w = w, .count = count, .lock = thread.Mutex.new(), .changed = thread.Condition.new(), .heard = heard, .taken = taken, .by_whom = by_whom };
+        s: Strips(W) = .{ .a = guarded.Guarded.new(a), .w = w, .count = count, .lock = thread.Mutex.new(), .changed = thread.Condition.new(), .heard = heard, .taken = taken, .by_whom = by_whom };
+        defer s.a mut&.drop();
         defer s.lock mut&.drop();
         defer s.changed mut&.drop();
         try pool?.each(threads, 1, proc(from: usize, to: usize, s: *mut Strips(W)) {
@@ -77,7 +81,7 @@ with W: type {
             (from:, to:) = (s*.heard[strip]*, math.min(strip, s*.done));
             (s*.taken[strip]*, s*.by_whom[strip]*) = (true, me);
             s*.lock mut&.unlock();
-            result := builtin.call(step, (s*.w, strip, from, to));
+            result := builtin.call(step, (s*.a mut&.allocator(), s*.w, strip, from, to));
             s*.lock mut&.lock();
             (s*.taken[strip]*, s*.heard[strip]*) = (false, to);
             if to == strip { s*.done += 1 }

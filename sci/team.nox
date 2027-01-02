@@ -132,8 +132,8 @@ Team.parts := proc(this: *mut Self, me: usize, round: u32) {
         for part: in 0..count {
             own := part * this*.threads / count == me;
             if own != (turn == 0) { continue }
-            before := this*.taken[part]&.load(.relaxed);
-            // (or in a later round, and this one is over)
+            before := this*.taken[part]&.load(.acquire);
+            // (or in a later round, and this one is over: who sees that sees the later one too)
             if before == round or this*.round&.load(.acquire) != round { continue }
             if this*.taken[part] mut&.cmpxchg(before, round, .acq_rel, .relaxed) != null { continue }
             this*.run?*(this*.w?, part);

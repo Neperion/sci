@@ -7,6 +7,7 @@ export { point_up, reflection, scale_of, turn_rows }
 std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 multiply := import("multiply.nox");
 runs := import("runs.nox");
 math := std.math;
@@ -148,7 +149,10 @@ with T: type {
         }
         wide := math.min(WIDE, count);
         none: [1]T = [0.0];
-        work: Turn(T) = .{ .wide = wide, .memory = none mut&[..0], .beside = none mut&[..0], .a = a, .rows = rows, .v = v, .sizes = sizes, .side = side, .blocks = (count + wide - 1) / wide, .options = options };
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
+        work: Turn(T) = .{ .wide = wide, .memory = none mut&[..0], .beside = none mut&[..0], .a = safe mut&.allocator(), .rows = rows, .v = v, .sizes = sizes, .side = side, .blocks = (count + wide - 1) / wide, .options = options };
         work.options.pool = null;
         // All reflections of a block as one: I − vᵀ·s·v.
         memory := try a.alloc(T, work.start(work.blocks) + 2 * n * wide);

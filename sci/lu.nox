@@ -66,7 +66,7 @@ width := proc(columns: usize) -> usize { return 64 if columns < 2000 else 128 };
 SHARE := 64;
 
 Work := proc(T: type) -> type {
-    return struct { a: Allocator, m: Matrix(T), swaps: *mut []usize, options: Options, wide: usize, strips: usize };
+    return struct { m: Matrix(T), swaps: *mut []usize, options: Options, wide: usize, strips: usize };
 };
 
 with T: type {
@@ -142,11 +142,11 @@ with T: type {
     // Factors `m` in place, at least as high as it is wide.
     factor := proc(a: Allocator, m: Matrix(T), swaps: *mut []usize, options: Options) -> Result(Error) {
         // (the last strip is up to twice as wide)
-        w: Work(T) = .{ .a = a, .m = m, .swaps = swaps, .options = options, .wide = width(m.shape[1]), .strips = 1 };
+        w: Work(T) = .{ .m = m, .swaps = swaps, .options = options, .wide = width(m.shape[1]), .strips = 1 };
         w.strips = math.max(m.shape[1] / w.wide, 1);
         w.options.pool = null;
         pool := options.pool if m.shape[0] * m.shape[1] >= multiply.SHARED / 4 else null;
-        try strips.run(a, pool, w.strips, proc(w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) { return step(w, strip, from, to) }, w);
+        try strips.run(a, pool, w.strips, proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) { return step(a, w, strip, from, to) }, w);
         // the rows that were exchanged later, in the columns before
         return multiply.share(w.strips - 1, m.shape[1] * m.shape[1], options, proc(from: usize, to: usize, w: Work(T)) {
             for k: in from..to {
@@ -160,7 +160,7 @@ with T: type {
 
     // Takes from a strip of columns what those of the strips `from` to `to` have to do with
     // it, and factors it when there are no others before it.
-    step := proc(w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) {
+    step := proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) {
         (left:, rows:) = (strip * w.wide, w.m.shape[0]);
         right := left + w.wide if strip + 1 < w.strips else w.m.shape[1];
         some := w.m.part(1, left, right);
@@ -170,15 +170,15 @@ with T: type {
             for i: in top..low {
                 if w.swaps[i]* != i { swap_rows(some, i, w.swaps[i]*) }
             }
-            try triangular.solve_lower(w.a, done.part(0, top, low), true, some.part(0, top, low), w.options);
-            try add_product(w.a, some.part(0, low, rows), -1.0, done.part(0, low, rows), some.part(0, top, low), w.options);
+            try triangular.solve_lower(a, done.part(0, top, low), true, some.part(0, top, low), w.options);
+            try add_product(a, some.part(0, low, rows), -1.0, done.part(0, low, rows), some.part(0, top, low), w.options);
         }
         if to == strip {
             few: [32 * NARROW]T = undefined;
             size := (rows - left) * math.min(NARROW, right - left);
-            room := few mut&[..] if size <= few.len else try w.a.alloc(T, size);
-            defer if size > few.len { w.a.free(room) };
-            try factor_in(w.a, some.part(0, left, rows), w.swaps[left..right], room, w.options);
+            room := few mut&[..] if size <= few.len else try a.alloc(T, size);
+            defer if size > few.len { a.free(room) };
+            try factor_in(a, some.part(0, left, rows), w.swaps[left..right], room, w.options);
             for s: in w.swaps[left..right] { s* += left }
         }
         return .ok;

@@ -20,6 +20,7 @@ builtin := import("builtin");
 array := import("array.nox");
 bidiagonal := import("bidiagonal.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 multiply := import("multiply.nox");
 qr := import("qr.nox");
 reflections := import("reflections.nox");
@@ -232,7 +233,10 @@ with T: type {
         defer made mut&.drop(a);
         alone := options;
         alone.pool = null;
-        work: Reduction(T) = .{ .a = a, .m = m, .d = d, .e = e, .left_sizes = left_sizes, .right_sizes = right_sizes, .tall = tall, .flat = flat, .made = made, .options = alone };
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
+        work: Reduction(T) = .{ .a = safe mut&.allocator(), .m = m, .d = d, .e = e, .left_sizes = left_sizes, .right_sizes = right_sizes, .tall = tall, .flat = flat, .made = made, .options = alone };
         return team.lead(options.pool if rows * columns >= LARGE * LARGE else null, proc(t: *mut Team, w: Reduction(T)) -> Result(Error) { return reduce(t, w) }, work);
     };
 

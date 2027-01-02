@@ -17,6 +17,7 @@ team := import("team.nox");
 builtin := import("builtin");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 multiply := import("multiply.nox");
 reflections := import("reflections.nox");
 runs := import("runs.nox");
@@ -154,7 +155,10 @@ with T: type {
         defer a.free(room);
         alone := options;
         alone.pool = null;
-        work: Reduction(T) = .{ .a = a, .m = m, .d = d, .e = e, .sizes = sizes, .both = both, .turned = turned, .room = room, .options = alone };
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
+        work: Reduction(T) = .{ .a = safe mut&.allocator(), .m = m, .d = d, .e = e, .sizes = sizes, .both = both, .turned = turned, .room = room, .options = alone };
         return team.lead(options.pool if n >= LARGE else null, proc(t: *mut Team, w: Reduction(T)) -> Result(Error) { return reduce(t, w) }, work);
     };
 
