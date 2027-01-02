@@ -23,27 +23,49 @@ expect := std.testing.expect;
 against_a_loop := proc(T: type, tolerance: T) -> Result(std.Error) {
     r := std.random.Xoshiro256.new(11);
     g := r mut&.random();
-    room: [3]kernels.Kernel(T) = undefined;
-    DEPTH := 37;
-    for kernel: in kernels.all(T, room mut&) {
-        (rows:, lane:, registers:) = (kernel*.rows, kernel*.lane, kernel*.registers);
+    room: [4]*kernels.Kernel(T) = undefined;
+    DEPTH := 67;
+    for one: in kernels.all(T, room mut&) {
+        kernel := one**;
         for depth: usize in [1, 2, DEPTH] {
-            for wide: in 1..registers + 1 {
-                columns := wide * lane;
-                x: [DEPTH * 8]T = undefined;
-                y: [DEPTH * 48]T = undefined;
-                for item: in x mut& { item* = g.float(T) - 0.5 }
-                for item: in y mut& { item* = g.float(T) - 0.5 }
-                // rows of 50 items, of which the kernel may write the first
-                out: [8 * 50]T = [1.0].repeat(8 * 50);
-                kernel*.run[wide - 1]*(depth, -2.0, x&[..].ptr, y&[..].ptr, out mut&[..].ptr, 50);
-                for i: in 0..8 {
-                    for j: in 0..50 {
-                        right: T = 0.0;
-                        if i < rows and j < columns {
-                            for d: in 0..depth { right += x[d * rows + i] * y[d * columns + j] }
+            for rows: in 1..kernel.rows + 1 {
+                for wide: in 1..kernel.registers + 1 {
+                    for fresh: usize in 0..2 {
+                        columns := wide * kernel.lane;
+                        x: [DEPTH * 9]T = undefined;
+                        y: [DEPTH * 49]T = undefined;
+                        for item: in x mut& { item* = g.float(T) - 0.5 }
+                        for item: in y mut& { item* = g.float(T) - 0.5 }
+                        // `x` packed, or read where it is; `y` with something after each row
+                        x_row: usize = 1 if fresh == 0 else DEPTH;
+                        x_step: usize = rows if fresh == 0 else 1;
+                        y_row := columns + 1;
+                        // rows of 50 items, of which the kernel may write the first
+                        out: [9 * 50]T = [1.0].repeat(9 * 50);
+                        tile: kernels.Tile(T) = .{
+                            .k = -2.0,
+                            .depth = depth,
+                            .x = x&[..].ptr,
+                            .x_row = isize.from(x_row),
+                            .x_step = isize.from(x_step),
+                            .y = y&[..].ptr,
+                            .y_row = isize.from(y_row),
+                            .out = out mut&[..].ptr,
+                            .out_row = 50,
+                            .fresh = fresh,
+                        };
+                        kernel.run*(rows, wide, tile&);
+                        for i: in 0..9 {
+                            for j: in 0..50 {
+                                right: T = 1.0;
+                                if i < rows and j < columns {
+                                    sum: T = 0.0;
+                                    for d: in 0..depth { sum += x[d * x_step + i * x_row] * y[d * y_row + j] }
+                                    right = -2.0 * sum + (0.0 if fresh == 1 else 1.0);
+                                }
+                                try expect(std.math.abs(out[i * 50 + j] - right) <= tolerance);
+                            }
                         }
-                        try expect(std.math.abs(out[i * 50 + j] - (1.0 - 2.0 * right)) <= tolerance);
                     }
                 }
             }
