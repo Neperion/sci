@@ -12,6 +12,7 @@ array := import("array.nox");
 errors := import("errors.nox");
 measuring := import("condition.nox");
 multiply := import("multiply.nox");
+strips := import("strips.nox");
 triangular := import("triangular.nox");
 math := std.math;
 require := builtin.require;
@@ -50,6 +51,12 @@ WIDTH := 64;
 // Of those, how many before they are done to the rest of the WIDTH.
 NARROW := 8;
 
+// A factorization on its way: for each WIDTH columns that are done, the vectors of their
+// reflections, written out.
+Work := proc(T: type) -> type {
+    return struct { factors: Matrix(T), blocks: Matrix(T), vectors: *mut []Matrix(T), options: Options };
+};
+
 with T: type {
     require(T == f64 or T == f32, "factorizations are for f32 and f64");
 
@@ -64,18 +71,40 @@ with T: type {
         @undo defer factors mut&.drop(a);
         blocks := try Matrix(T).full(a, [math.min(WIDTH, columns), columns], 0.0);
         @undo_blocks defer blocks mut&.drop(a);
-        for left: in 0..columns by WIDTH {
-            wide := math.min(WIDTH, columns - left);
-            panel := factors.slice([.{ .from = left }, .{ .from = left, .to = left + wide }]);
-            block := blocks.slice([.{ .to = wide }, .{ .from = left, .to = left + wide }]);
-            try reflect(a, panel, block, options);
-            try turn(a, panel, block, true, factors.slice([.{ .from = left }, .{ .from = left + wide }]), options);
+        vectors := try a.alloc(Matrix(T), (columns + WIDTH - 1) / WIDTH);
+        for v: in vectors { v* = .{ .data = factors.data, .shape = [0, 0], .strides = [1, 1] } }
+        defer {
+            for v: in vectors { v.drop(a) }
+            a.free(vectors);
         }
+        w: Work(T) = .{ .factors = factors, .blocks = blocks, .vectors = vectors, .options = options };
+        w.options.pool = null;
+        pool := options.pool if rows * columns >= multiply.SHARED / 4 else null;
+        try strips.run(a, pool, vectors.len, proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) { return step(a, w, strip, from, to) }, w);
         out: Qr(T) = .{ .factors = factors, .blocks = blocks, .condition = 1.0 };
         out.condition = try measure(a, out, options);
         break @undo;
         break @undo_blocks;
         return out;
+    };
+
+    // Does the reflections of the strips `from` to `to` to a strip of WIDTH columns, and factors
+    // it when there are no others before it.
+    step := proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) {
+        left := strip * WIDTH;
+        wide := math.min(WIDTH, w.factors.shape[1] - left);
+        some := w.factors.part(1, left, left + wide);
+        for k: in from..to {
+            (top:, v:) = (k * WIDTH, w.vectors[k]*);
+            block := w.blocks.slice([.{ }, .{ .from = top, .to = top + WIDTH }]);
+            try turn_with(a, v, block, true, some.part(0, top, some.shape[0]), w.options);
+        }
+        if to < strip { return .ok }
+        panel := some.part(0, left, some.shape[0]);
+        try reflect(a, panel, w.blocks.slice([.{ .to = wide }, .{ .from = left, .to = left + wide }]), w.options);
+        // (nobody needs those of the last one)
+        if left + wide < w.factors.shape[1] { w.vectors[strip]* = try written_out(a, panel) }
+        return .ok;
     };
 
     // Factors a few columns, and makes the block that does their reflections at
@@ -195,13 +224,17 @@ with T: type {
     // Does the reflections of `block`, whose vectors are below the diagonal of
     // `v`, to `b`: b -= v · block · vᵀ · b, or the way back.
     turn := proc(a: Allocator, v: Matrix(T), block: Matrix(T), back: bool, b: Matrix(T), options: Options) -> Result(Error) {
-        n := v.shape[1];
-        columns := b.shape[1];
-        if columns == 0 or n == 0 {
+        if b.shape[1] == 0 or v.shape[1] == 0 {
             return .ok;
         }
         whole := try written_out(a, v);
         defer whole mut&.drop(a);
+        return turn_with(a, whole, block, back, b, options);
+    };
+
+    // The same with the vectors written out.
+    turn_with := proc(a: Allocator, whole: Matrix(T), block: Matrix(T), back: bool, b: Matrix(T), options: Options) -> Result(Error) {
+        (n:, columns:) = (whole.shape[1], b.shape[1]);
         room := try Matrix(T).full(a, [2 * n, columns], 0.0);
         defer room mut&.drop(a);
         along := room.part(0, 0, n);

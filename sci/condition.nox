@@ -2,13 +2,16 @@
 // few solutions rather than from its inverse (Hager 1984, Higham 1988: what
 // LAPACK's `lacn2` does). (Used inside sci only.)
 
-export { condition_of, epsilon, worse }
+export { add_scaled_sizes, add_sizes, condition_of, epsilon, worse }
 
 std := import("std.nox");
+builtin := import("builtin");
 array := import("array.nox");
 errors := import("errors.nox");
 multiply := import("multiply.nox");
 math := std.math;
+cpu := std.cpu;
+Vec := builtin.Vec;
 Allocator := std.mem.Allocator;
 Array := array.Array;
 Matrix := array.Matrix;
@@ -25,6 +28,84 @@ ROUNDS := 5;
 with T: type {
     // The larger of two numbers, or the NaN among them.
     worse := proc(x: T, y: T) -> T { return y if y > x or y != y else x };
+}
+
+with T: type {
+    // The size of the largest item of a row. The sizes of all, divided by it, are added to
+    // `sums`, and each is put in `most` where it is larger than what is there.
+    add_sizes := proc(row: *[]T, most: *mut []T, sums: *mut []T) -> T {
+        switch cpu.best() {
+            .common => on: do { return add_sizes_on(on, row, most, sums) }
+            .avx2 => on: do { return add_sizes_on(on, row, most, sums) }
+            .avx512 => on: do { return add_sizes_on(on, row, most, sums) }
+        }
+    };
+
+    // Adds the sizes of the items of a row, times `k` and each times its own of `scales`, to
+    // `sums`: the answer is the sum of what was added.
+    add_scaled_sizes := proc(row: *[]T, k: T, scales: *[]T, sums: *mut []T) -> T {
+        switch cpu.best() {
+            .common => on: do { return add_scaled_sizes_on(on, row, k, scales, sums) }
+            .avx2 => on: do { return add_scaled_sizes_on(on, row, k, scales, sums) }
+            .avx512 => on: do { return add_scaled_sizes_on(on, row, k, scales, sums) }
+        }
+    };
+}
+
+with T: type, L: compl cpu.Level {
+    add_scaled_sizes_on := proc(_on: cpu.On(L), row: *[]T, k: T, scales: *[]T, sums: *mut []T) -> T {
+        N := 64 / T.size;
+        V := Vec(N, T);
+        (zero:, all:) = (V.splat(0.0), V.splat(0.0));
+        whole := row.len / N * N;
+        for at: in 0..whole by N {
+            x := V.from(row[at..at + N]) * k * V.from(scales[at..at + N]);
+            x = (x < zero).select(-x, x);
+            (V.from(sums[at..at + N]) + x).store(sums[at..at + N]);
+            all += x;
+        }
+        out := all.sum();
+        for x: in row[whole..], scale: in scales[whole..], sum: in sums[whole..] {
+            size := math.abs(x* * k * scale*);
+            sum* += size;
+            out += size;
+        }
+        return out;
+    };
+
+    add_sizes_on := proc(_on: cpu.On(L), row: *[]T, most: *mut []T, sums: *mut []T) -> T {
+        W := cpu.On(L).lanes(T);
+        V := Vec(W, T);
+        (low:, high:) = (V.splat(0.0), V.splat(0.0));
+        whole := row.len / W * W;
+        for at: in 0..whole by W {
+            x := V.from(row[at..at + W]);
+            low = (x < low).select(x, low);
+            high = (x > high).select(x, high);
+        }
+        size := math.max(high.max(), -low.min());
+        for x: in row[whole..] { size = math.max(size, math.abs(x*)) }
+        one_over := 1.0 / size;
+        at: usize = 0;
+        // (not that of a number so small that it is infinite)
+        if one_over < T.inf {
+            (zero:, k:) = (V.splat(0.0), V.splat(one_over));
+            while at < whole {
+                x := V.from(row[at..at + W]) * k;
+                x = (x < zero).select(-x, x);
+                before := V.from(most[at..at + W]);
+                (x > before).select(x, before).store(most[at..at + W]);
+                (V.from(sums[at..at + W]) + x).store(sums[at..at + W]);
+                at += W;
+            }
+        }
+        for x: in row[at..], top: in most[at..], sum: in sums[at..] {
+            part := math.abs(x*) / size;
+            top* = part if part > top* else top*;
+            sum* += part;
+        }
+        return size;
+    };
 }
 
 with T: type, F: type {

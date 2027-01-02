@@ -1,0 +1,291 @@
+// Work that several threads share: the same bits as from one, every part of it done once,
+// and an error in any of them is the answer.
+std := import("std.nox");
+using std.prelude;
+multiply := import("../sci/multiply.nox");
+sci := import("../sci.nox");
+strips := import("../sci/strips.nox");
+team := import("../sci/team.nox");
+atomic := std.atomic;
+testing := std.testing;
+expect := testing.expect;
+Allocator := std.mem.Allocator;
+Random := std.random.Random;
+Matrix := sci.Matrix;
+Error := union { std: std.Error, sci: sci.Error };
+
+noise := proc(T: type, a: Allocator, g: Random, rows: usize, columns: usize) -> Result(sci.Error, Matrix(T)) {
+    return Matrix(T).build(a, [rows, columns], proc(_at:) -> { return g.float(T) - 0.5 });
+};
+
+same_bits := proc(T: type, a: Allocator, n: usize, threads: usize, tolerance: T) -> Result(Error) {
+    r := std.random.Xoshiro256.new(41);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = threads });
+    defer pool.stop();
+    shared: sci.Options = .{ .pool = pool };
+    m := try noise(T, a, g, n, n);
+    defer m mut&.drop(a);
+    b := try noise(T, a, g, n, 70);
+    defer b mut&.drop(a);
+
+    (one:, two:) = (try m.lu(a), try m.lu(a, shared));
+    defer one mut&.drop(a);
+    defer two mut&.drop(a);
+    try expect(one.factors.eq(two.factors) and one.condition == two.condition);
+    for columns: usize in [1, 3, 70] {
+        (x:, y:) = (try one.solve(a, b.part(1, 0, columns)), try two.solve(a, b.part(1, 0, columns), shared));
+        defer x mut&.drop(a);
+        defer y mut&.drop(a);
+        try expect(x.eq(y));
+        back := try m.mul(a, x, shared);
+        defer back mut&.drop(a);
+        try expect(back.near(b.part(1, 0, columns), tolerance * one.condition));
+    }
+
+    square := try m.mul(a, m.transpose(), shared);
+    defer square mut&.drop(a);
+    for i: in 0..n { square.item([i, i])* += 1.0 }
+    (low:, low_too:) = (try square.cholesky(a), try square.cholesky(a, shared));
+    defer low mut&.drop(a);
+    defer low_too mut&.drop(a);
+    try expect(low.lower.eq(low_too.lower) and low.condition == low_too.condition);
+
+    both := try m.add(a, m.transpose());
+    defer both mut&.drop(a);
+    (e:, e_too:) = (try both.eigen_symmetric(a), try both.eigen_symmetric(a, shared));
+    defer e mut&.drop(a);
+    defer e_too mut&.drop(a);
+    try expect(e.values.eq(e_too.values) and e.vectors.eq(e_too.vectors));
+    (alone:, alone_too:) = (try both.eigenvalues_symmetric(a), try both.eigenvalues_symmetric(a, shared));
+    defer alone mut&.drop(a);
+    defer alone_too mut&.drop(a);
+    try expect(alone.eq(alone_too) and alone.near(e.values, 100.0 * tolerance));
+
+    // (one that is higher than wide, but not by so much that its QR factorization is first)
+    high := m.part(1, 0, n - 30);
+    (s:, s_too:) = (try high.svd(a), try high.svd(a, shared));
+    defer s mut&.drop(a);
+    defer s_too mut&.drop(a);
+    try expect(s.values.eq(s_too.values) and s.left.eq(s_too.left) and s.right.eq(s_too.right));
+    sizes := try high.singular_values(a, shared);
+    defer sizes mut&.drop(a);
+    try expect(sizes.near(s.values, 100.0 * tolerance));
+
+    for some: in [m, high, m.part(1, 0, 100)] {
+        (f:, f_too:) = (try some.qr(a), try some.qr(a, shared));
+        defer f mut&.drop(a);
+        defer f_too mut&.drop(a);
+        try expect(f.factors.eq(f_too.factors) and f.blocks.eq(f_too.blocks) and f.condition == f_too.condition);
+        (q:, r:) = (try f_too.q(a, shared), try f_too.r(a));
+        defer q mut&.drop(a);
+        defer r mut&.drop(a);
+        again := try q.mul(a, r, shared);
+        defer again mut&.drop(a);
+        try expect(again.near(some, 100.0 * tolerance));
+    }
+
+    (v:, v_too:) = (try m.eigen(a), try m.eigen(a, shared));
+    defer v mut&.drop(a);
+    defer v_too mut&.drop(a);
+    try expect(v.values.eq(v_too.values) and v.vectors.eq(v_too.vectors));
+    return .ok;
+};
+
+// At sizes at which every one of them gives the other threads something to do.
+test_same_bits := proc() -> Result(Error) {
+    a := testing.allocator;
+    try same_bits(f64, a, 300, 3, 1e-13);
+    try same_bits(f64, a, 265, 1, 1e-13);
+    return same_bits(f32, a, 300, 2, 1e-4);
+};
+
+// Memory that runs out in one thread while the others are at work is an error, and all that
+// any of them took is given back.
+test_memory_runs_out := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(42);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    shared: sci.Options = .{ .pool = pool };
+    n: usize = 260;
+    m := try noise(f64, a, g, n, n);
+    defer m mut&.drop(a);
+    square := try m.mul(a, m.transpose());
+    defer square mut&.drop(a);
+    for i: in 0..n { square.item([i, i])* += 1.0 }
+    for which: in 0..7 {
+        (room: usize, done:) = (0, false);
+        while !done {
+            failing := std.heap.FailingAllocator.new(a, room);
+            switch work(failing mut&.allocator(), m, square, which, shared) {
+                .ok do { done = true }
+                .err => e: do { try expect(e == .out_of_memory) }
+            }
+            room += room / 8 + 1;
+        }
+    }
+    return .ok;
+};
+
+work := proc(a: Allocator, m: Matrix(f64), square: Matrix(f64), which: usize, shared: sci.Options) -> Result(sci.Error) {
+    switch which {
+        0 do {
+            x := try m.solve(a, square, shared);
+            x mut&.drop(a);
+        }
+        1 do {
+            f := try square.cholesky(a, shared);
+            f mut&.drop(a);
+        }
+        2 do {
+            e := try square.eigen_symmetric(a, shared);
+            e mut&.drop(a);
+        }
+        3 do {
+            s := try m.svd(a, shared);
+            s mut&.drop(a);
+        }
+        4 do {
+            e := try m.eigen(a, shared);
+            e mut&.drop(a);
+        }
+        5 do {
+            f := try m.qr(a, shared);
+            f mut&.drop(a);
+        }
+        else {
+            x := try m.inverse(a, shared);
+            x mut&.drop(a);
+        }
+    }
+    return .ok;
+};
+
+// What can't be factored is found wherever it is, and by any thread.
+test_not_to_be_factored := proc() -> Result(Error) {
+    a := testing.allocator;
+    r := std.random.Xoshiro256.new(43);
+    g := r mut&.random();
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    shared: sci.Options = .{ .pool = pool };
+    n: usize = 530;
+    m := try noise(f64, a, g, n, n);
+    defer m mut&.drop(a);
+    both := try m.add(a, m.transpose());
+    defer both mut&.drop(a);
+    for at: in [0, 70, 300, n - 1] {
+        for i: in 0..n { both.set([i, i], 400.0) }
+        both.set([at, at], -400.0);
+        try expect(both.cholesky(a, shared).err == .not_positive_definite);
+        // a column that is a sum of two others
+        kept := try m.column(at).copy(a);
+        defer kept mut&.drop(a);
+        for i: in 0..n { m.set([i, at], m.at([i, (at + 1) % n]) + m.at([i, (at + 2) % n])) }
+        try expect(m.solve(a, both, shared).err == .singular);
+        try m.column(at).assign(kept);
+    }
+    return .ok;
+};
+
+// In each round every part is done once, by whoever gets to it: also by a thread that leads
+// alone, after the others have left.
+Counted := struct { counts: *mut []atomic.Value(u32), round: u32, wrong: *mut atomic.Value(u32) };
+
+test_team := proc() -> Result(Error) {
+    a := testing.allocator;
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    counts: [200]atomic.Value(u32) = [.{ .raw = 0 }].repeat(200);
+    wrong: atomic.Value(u32) = .{ .raw = 0 };
+    w := Counted{ .counts = counts mut&, .round = 0, .wrong = wrong mut& };
+    for on: in [true, false] {
+        for count: in counts mut& { count.store(0, .relaxed) }
+        try team.lead(pool if on else null, proc(t: *mut team.Team, w: Counted) -> Result(sci.Error) { return many_rounds(t, w) }, w);
+        try expect(wrong&.load(.relaxed) == 0);
+    }
+    // what goes wrong in it is the answer
+    some: ?*mut std.jobs.Pool = pool;
+    failed := team.lead(some, proc(_t: *mut team.Team, _w: Counted) -> Result(sci.Error) { return .no_convergence }, w);
+    try expect(failed.err == .no_convergence);
+    return .ok;
+};
+
+many_rounds := proc(t: *mut team.Team, w: Counted) -> Result(sci.Error) {
+    for round: in 1..3001 {
+        // (from one part to more than there are lots of them)
+        count := round * 7 % 200 + 1;
+        here := w;
+        here.round = u32.from(round);
+        t.share(count, 1 << 20, proc(from: usize, to: usize, w: Counted) {
+            for part: in from..to {
+                before := w.counts[part].swap(w.round, .acq_rel);
+                if before >= w.round { _ = w.wrong.fetch_add(1, .relaxed) }
+            }
+        }, here);
+        for part: in 0..count {
+            if w.counts[part].load(.acquire) != here.round { _ = w.wrong.fetch_add(1, .relaxed) }
+        }
+        if round == 1500 { _ = std.Stream.blocking().sleep(30_000_000) }
+    }
+    return .ok;
+};
+
+// Each strip hears of every strip before it, once and in their order, when they are done.
+Heard := struct { heard: *mut []atomic.Value(usize), done: *mut []atomic.Value(bool), wrong: *mut atomic.Value(u32), fails_at: usize };
+
+test_strips := proc() -> Result(Error) {
+    a := testing.allocator;
+    pool := try std.jobs.Pool.start(a, .{ .threads = 3 });
+    defer pool.stop();
+    some: ?*mut std.jobs.Pool = pool;
+    step := proc(_a: Allocator, w: Heard, strip: usize, from: usize, to: usize) -> Result(sci.Error) {
+        if strip == w.fails_at { return .no_convergence }
+        fine := w.heard[strip].load(.acquire) == from and from <= to and to <= strip;
+        for before: in from..to { fine = fine and w.done[before].load(.acquire) }
+        w.heard[strip].store(to, .release);
+        if to == strip { fine = fine and !w.done[strip].swap(true, .acq_rel) }
+        if !fine { _ = w.wrong.fetch_add(1, .relaxed) }
+        return .ok;
+    };
+    for count: usize in [1, 2, 3, 5, 40] {
+        for again: in 0..40 {
+            heard: [40]atomic.Value(usize) = [.{ .raw = 0 }].repeat(40);
+            done: [40]atomic.Value(bool) = [.{ .raw = false }].repeat(40);
+            wrong: atomic.Value(u32) = .{ .raw = 0 };
+            w := Heard{ .heard = heard mut&, .done = done mut&, .wrong = wrong mut&, .fails_at = count };
+            try strips.run(a, pool if again % 4 != 0 else null, count, step, w);
+            for strip: in 0..count { try expect(done[strip]&.load(.acquire)) }
+            try expect(wrong&.load(.relaxed) == 0);
+            for strip: in done mut&, had: in heard mut& {
+                strip.store(false, .relaxed);
+                had.store(0, .relaxed);
+            }
+            w.fails_at = again % count;
+            try expect(strips.run(a, some, count, step, w).err == .no_convergence);
+        }
+    }
+    return .ok;
+};
+
+// Two halves at once: the first error is the answer.
+test_both := proc() -> Result(Error) {
+    a := testing.allocator;
+    pool := try std.jobs.Pool.start(a, .{ .threads = 1 });
+    defer pool.stop();
+    for on: in [true, false] {
+        options: sci.Options = .{ .pool = pool if on else null };
+        for fails: usize in 0..4 {
+            result := multiply.both(options, proc(which: usize, fails: usize) -> Result(sci.Error) {
+                if which == 0 and fails % 2 == 1 { return .singular }
+                if which == 1 and fails >= 2 { return .empty }
+                return .ok;
+            }, fails);
+            right: [4]Result(sci.Error) = [.ok, .{ .err = .singular }, .{ .err = .empty }, .{ .err = .singular }];
+            try expect(result == right[fails]);
+        }
+    }
+    return .ok;
+};

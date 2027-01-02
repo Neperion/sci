@@ -6,8 +6,10 @@ export { as_columns, solve_lower, solve_upper }
 std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 multiply := import("multiply.nox");
-dot_run := import("sums.nox").dot_run;
+runs := import("runs.nox");
+dot_run := runs.dot_run;
 math := std.math;
 Allocator := std.mem.Allocator;
 Array := array.Array;
@@ -21,8 +23,8 @@ add_scaled := multiply.add_scaled;
 // Up to this many unknowns are found one by one; more are split in two
 // halves, with a product of matrices between them. With only a FEW right sides
 // a product gains little, so that it is worth it later.
-SMALL := 24;
-LONG := 64;
+SMALL := 16;
+LONG := 512;
 FEW := 4;
 // How many right sides are solved at once.
 COLUMNS := 128;
@@ -55,7 +57,10 @@ with T: type {
             share := b.shape[1] / math.max(some, 1);
             if some > 1 and f64.from(n) * f64.from(n) * f64.from(b.shape[1]) >= 2.0 * multiply.SHARED {
                 failed: std.atomic.Value(bool) = .{ .raw = false };
-                work := Sides(T){ .a = a, .l = l, .ones = ones, .b = b, .options = options, .share = share, .count = some, .failed = failed mut& };
+                // (any of them may need memory)
+                safe := guarded.Guarded.new(a);
+                defer safe mut&.drop();
+                work := Sides(T){ .a = safe mut&.allocator(), .l = l, .ones = ones, .b = b, .options = options, .share = share, .count = some, .failed = failed mut& };
                 work.options.pool = null;
                 try pool.each(some, 1, proc(from: usize, to: usize, w: Sides(T)) {
                     for k: in from..to {
@@ -84,34 +89,73 @@ with T: type {
             for left: in 0..b.shape[1] by COLUMNS {
                 some := b.part(1, left, math.min(left + COLUMNS, b.shape[1]));
                 x := Matrix(T).over(room mut&[..n * some.shape[1]], some.shape);
-                _ = x.assign(some);
+                multiply.turn(x, some);
+                wide := x.shape[1];
                 for i: in 0..n {
-                    row := x.row(i);
-                    for j: in 0..i { add_scaled(row, -l.at([i, j]), x.row(j)) }
-                    if !ones {
-                        d := l.at([i, i]);
-                        row.update(proc(x:) -> { return x / d });
+                    row := room mut&[i * wide..(i + 1) * wide];
+                    j: usize = 0;
+                    while j < i {
+                        known := room&[j * wide..].ptr;
+                        if j + 4 <= i {
+                            _ = runs.four_rows(.add, known, isize.from(wide), wide, [-l.at([i, j]), -l.at([i, j + 1]), -l.at([i, j + 2]), -l.at([i, j + 3])], known, row.ptr, options.same_everywhere);
+                            j += 4;
+                        } else {
+                            runs.add_scaled_run(row, -l.at([i, j]), known[0..wide]);
+                            j += 1;
+                        }
                     }
+                    if !ones { runs.divide_run(row, l.at([i, i])) }
                 }
-                _ = some.assign(x);
+                multiply.turn(some, x);
             }
             return .ok;
         }
-        // one side after the other, along the rows of `l` or along its columns
-        by_rows := math.abs(l.strides[1]) <= math.abs(l.strides[0]);
-        for c: in 0..b.shape[1] {
-            x := b.column(c);
-            for i: in 0..n {
-                if by_rows {
-                    x.item([i])* -= dot_run(l.data + isize.from(i) * l.strides[0], l.strides[1], x.data, x.strides[0], i);
+        for c: in 0..b.shape[1] { solve_one(l, ones, b.column(c), options.same_everywhere) }
+        return .ok;
+    };
+
+    // One right side: four unknowns at a time, along the rows of `l` or along its columns.
+    solve_one := proc(l: Matrix(T), ones: bool, x: Array(T, 1), same_everywhere: bool) {
+        n := l.shape[0];
+        (down:, right:) = (l.strides[0], l.strides[1]);
+        by_rows := math.abs(right) <= math.abs(down);
+        // (the items of each side by side, from left to right or from right to left)
+        along := right if by_rows else down;
+        beside := math.abs(along) == 1 and x.strides[0] == along;
+        at := proc(i: usize, step: isize) -> isize { return isize.from(i) * step };
+        none: [1]T = [0.0];
+        for i: in 0..n by 4 {
+            high := math.min(n - i, 4);
+            if by_rows and i > 0 {
+                // what the unknowns before take away
+                (p:, q:) = (l.data + at(i, down), x.data);
+                if beside and along < 0 { (p, q) = (p - at(i - 1, 1), q - at(i - 1, 1)) }
+                if beside and high == 4 {
+                    sums := runs.four_rows(.dot, p, down, i, [0.0].repeat(4), q, none mut&[..].ptr, same_everywhere);
+                    for sum: in sums, r: in 0.. { x.item([i + r])* -= sum }
+                } else {
+                    for r: in 0..high {
+                        sum := runs.one_row(.dot, p + at(r, down), i, 0.0, q, none mut&[..].ptr, same_everywhere) if beside else dot_run(p + at(r, down), right, q, x.strides[0], i);
+                        x.item([i + r])* -= sum;
+                    }
                 }
-                if !ones { x.item([i])* /= l.at([i, i]) }
-                if !by_rows {
-                    add_scaled(x.part(0, i + 1, n), -x.at([i]), l.column(i).part(0, i + 1, n));
+            }
+            for r: in 0..high {
+                for c: in 0..r { x.item([i + r])* -= l.at([i + r, i + c]) * x.at([i + c]) }
+                if !ones { x.item([i + r])* /= l.at([i + r, i + r]) }
+            }
+            rest := n - i - high;
+            if !by_rows and rest > 0 {
+                // what these take away from those after them
+                (p:, q:) = (l.data + at(i + 4, down) + at(i, right), x.data + at(i + 4, x.strides[0]));
+                if beside {
+                    if along < 0 { (p, q) = (p - at(rest - 1, 1), q - at(rest - 1, 1)) }
+                    _ = runs.four_rows(.add, p, right, rest, [-x.at([i]), -x.at([i + 1]), -x.at([i + 2]), -x.at([i + 3])], q, q, same_everywhere);
+                } else {
+                    for r: in i..i + 4 { add_scaled(x.part(0, i + 4, n), -x.at([r]), l.column(r).part(0, i + 4, n)) }
                 }
             }
         }
-        return .ok;
     };
 
     // The same for u · X = b, `u` with its items on and above the diagonal:

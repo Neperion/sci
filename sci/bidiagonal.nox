@@ -9,6 +9,7 @@ export { solve, values_only }
 std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 joining := import("secular.nox");
 multiply := import("multiply.nox");
 tridiagonal := import("tridiagonal.nox");
@@ -22,11 +23,15 @@ Result := std.Result;
 Error := errors.Error;
 Options := multiply.Options;
 share := multiply.share;
+both := multiply.both;
 Kind := joining.Kind;
 Roots := joining.Roots;
 
 // Up to this many rows are done by turning two at a time.
 SMALL := 24;
+
+// From this many rows on, the halves are worth a thread each.
+LARGE := 200;
 // Rounds of that for one value at most; two are usual.
 ROUNDS := 60;
 
@@ -62,6 +67,10 @@ Work := proc(T: type) -> type {
         turned_left: *mut []T,
         turned_right: *mut []T,
     };
+};
+
+Halves := proc(T: type) -> type {
+    return struct { work: Work(T), at: usize, half: usize, n: usize, wider: bool };
 };
 
 Join := proc(T: type) -> type {
@@ -100,8 +109,11 @@ with T: type {
         kinds := try a.alloc(Kind, n);
         defer a.free(kinds);
         large := numbers[5 * n..];
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
         work: Work(T) = .{
-            .a = a,
+            .a = safe mut&.allocator(),
             .options = options,
             .d = d,
             .e = e,
@@ -125,9 +137,30 @@ with T: type {
         };
         try halves(work, 0, n, false);
         work.z[..] = d;
-        tridiagonal.put_in_order(work.z, left, work.order, work.packed);
-        tridiagonal.put_in_order(d, right, work.order, work.packed);
-        return .ok;
+        try tridiagonal.put_in_order(work.z, left, work.order, work.packed, options);
+        return tridiagonal.put_in_order(d, right, work.order, work.packed, options);
+    };
+
+    // With room of its own for the second of two halves, which begins at `at` of them, when
+    // another thread is at the first.
+    Work(T).from := proc(self: Self, at: usize) -> Self {
+        n := self.left.shape[0];
+        out := self;
+        if self.options.pool == null { return out }
+        out.z = self.z[at..];
+        out.d2 = self.d2[at..];
+        out.z2 = self.z2[at..];
+        out.roots = self.roots[at..];
+        out.products = self.products[at..];
+        out.kinds = self.kinds[at..];
+        out.kept = self.kept[at..];
+        out.done = self.done[at..];
+        out.moved = self.moved[at..];
+        out.sorted = self.sorted[at..];
+        out.packed = self.packed[at * n..];
+        out.turned_left = self.turned_left[at * n..];
+        out.turned_right = self.turned_right[at * n..];
+        return out;
     };
 
     // Solves the rows from `at` on, `n` of them, and as many columns, or with
@@ -147,8 +180,12 @@ with T: type {
         // without the row in the middle, the matrix is two that have nothing to
         // do with each other
         half := n / 2;
-        try halves(work, at, half, true);
-        try halves(work, at + half + 1, n - half - 1, wider);
+        sides := Halves(T){ .work = work, .at = at, .half = half, .n = n, .wider = wider };
+        alone := Options{ };
+        try both(work.options if n >= LARGE else alone, proc(which: usize, w: Halves(T)) -> Result(Error) {
+            if which == 0 { return halves(w.work, w.at, w.half, true) }
+            return halves(w.work.from(w.half + 1), w.at + w.half + 1, w.n - w.half - 1, w.wider);
+        }, sides);
         return join(work, at, half, n, wider);
     };
 
@@ -237,11 +274,11 @@ with T: type {
         roots: Roots(T) = .{ .d = work.d2[..k], .squares = true, .z = work.z2[..k], .weight = 1.0 };
         products := work.products[..k];
         job: Join(T) = .{ .roots = roots, .found = work.roots[..k], .left = turned_left, .right = turned_right, .z = products, .kept = kept, .kinds = kinds, .room = work.packed };
-        try share(k, k * k, work.options, proc(from: usize, to: usize, w: Join(T)) { find_roots(from, to, w) }, job);
+        try share(k, 8 * k * k, work.options, proc(from: usize, to: usize, w: Join(T)) { find_roots(from, to, w) }, job);
         for x: in products { x* = 1.0 }
         for j: in 0..k { roots.include(j, row_of(turned_right, j), products) }
         roots.exact(products);
-        try share(k, k * k, work.options, proc(from: usize, to: usize, w: Join(T)) { make_vectors(from, to, w) }, job);
+        try share(k, 8 * k * k, work.options, proc(from: usize, to: usize, w: Join(T)) { make_vectors(from, to, w) }, job);
 
         for i: in done, x: in z { x* = d[i*]* }
         moved := work.moved[..finished];

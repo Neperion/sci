@@ -38,3 +38,11 @@
   leaves next to nothing of came out at no right angle to the others.
 - A result and an operand of items of two sizes that lie next to each other in memory no
   longer count as overlapping, and a real overlap is always seen.
+- Several threads are worth two to three times as much as before for solving, Cholesky, QR, and
+  the eigenvalues and singular values of a matrix. On one thread, sums, products of a matrix and
+  a vector, products of small matrices, `inverse` and Cholesky take about two thirds of the
+  time.
+- `.same_everywhere` has other last digits than before for `solve`, `cholesky` and
+  `least_squares`: still the same on every processor.
+- With threads, a product or a solution asks the allocator for memory from one thread at a time,
+  so that an arena or a test's allocator will do.

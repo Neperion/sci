@@ -26,9 +26,9 @@ main := proc() -> Result(sci.Error) {
 };
 ```
 
-- **As fast as the usual C libraries, or close**, on one thread: a product of
-  two 1000 by 1000 matrices takes 31 ms, with NumPy 29; the Fourier transform of a
-  million numbers 14 ms, with NumPy 28. The program asks the
+- **As fast as the usual C libraries, or faster**, on one thread and on several: a product of
+  two 1000 by 1000 matrices takes 27 ms, with NumPy 26; 1000 equations 15 ms, with NumPy 18;
+  the eigenvalues of such a matrix 0.26 s on four threads, with NumPy 0.43. The program asks the
   processor for AVX2 and AVX-512 as it runs, so that it is fast on a new one and
   still runs on an old one. [Every timing](docs/design.md#speed), beside NumPy,
   Julia and Fortran, the slower ones too.

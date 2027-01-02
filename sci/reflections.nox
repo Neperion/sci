@@ -7,9 +7,11 @@ export { point_up, reflection, scale_of, turn_rows }
 std := import("std.nox");
 array := import("array.nox");
 errors := import("errors.nox");
+guarded := import("guarded.nox");
 multiply := import("multiply.nox");
-sums := import("sums.nox");
+runs := import("runs.nox");
 math := std.math;
+atomic := std.atomic;
 Allocator := std.mem.Allocator;
 Matrix := array.Matrix;
 row_of := array.row_of;
@@ -24,6 +26,28 @@ WIDE: usize = 64;
 // How a row holds the vector of a reflection: numbers up to the diagonal, or from
 // it on. The diagonal is 1.
 Side := union { lower:, upper: };
+
+// How many rows they are done to at a time.
+PIECE: usize = 128;
+
+// Which reflections a block has, and the columns that they work on.
+Part := struct { low: usize, high: usize, from: usize, to: usize };
+
+Turn := proc(T: type) -> type {
+    return struct {
+        a: Allocator,
+        rows: Matrix(T),
+        v: Matrix(T),
+        sizes: *[]T,
+        side: Side,
+        blocks: usize,
+        wide: usize,
+        memory: *mut []T,
+        beside: *mut []T,
+        options: Options,
+        failed: ?*mut atomic.Value(bool) = null,
+    };
+};
 
 with T: type {
     // What to multiply the items of a matrix by, so that their squares are neither
@@ -63,7 +87,7 @@ with T: type {
     // becomes that, and `rest` those items of v; its first is 1. The answer is t.
     reflection := proc(first: *mut T, rest: *mut []T) -> T {
         run := rest.ptr;
-        square := sums.dot_run(run, 1, run, 1, rest.len);
+        square := runs.dot_run(run, 1, run, 1, rest.len);
         few: T = 0x1p-900 if T == f64 else 0x1p-90;
         if square < few {
             // (the squares may have been too small for any digit)
@@ -78,7 +102,7 @@ with T: type {
             while largest * up < 0x1p-40 and up < (0x1p1000 if T == f64 else 0x1p100) { up *= 0x1p20 }
             for x: in rest { x* *= up }
             first* *= up;
-            square = sums.dot_run(run, 1, run, 1, rest.len);
+            square = runs.dot_run(run, 1, run, 1, rest.len);
             t := reflect_with(first, rest, math.sqrt(square));
             first* /= up;
             return t;
@@ -124,57 +148,107 @@ with T: type {
             return .ok;
         }
         wide := math.min(WIDE, count);
-        room := try Matrix(T).new(a, [wide, length]);
-        defer room mut&.drop(a);
-        beside := try Matrix(T).new(a, [2 * n, wide]);
-        defer beside mut&.drop(a);
-        parts := (count + wide - 1) / wide;
-        for part: in 0..parts {
-            low := (part if side == .lower else parts - 1 - part) * wide;
-            k := math.min(wide, count - low);
-            // the columns that these work on
-            (from:, to:) = (0 if side == .lower else low, low + k if side == .lower else length);
-            some := room.slice([.{ .to = k }, .{ .to = to - from }]);
-            if v.strides[1] == 1 {
-                for i: in 0..k { row_of(some, i)[..] = row_of(v, low + i)[from..to] }
-            } else {
-                // (the columns of a matrix, whose items are far apart: together)
-                for j: in from..to {
-                    for i: in 0..k { some.set([i, j - from], v.at([low + i, j])) }
+        none: [1]T = [0.0];
+        // (any thread may need memory)
+        safe := guarded.Guarded.new(a);
+        defer safe mut&.drop();
+        work: Turn(T) = .{ .wide = wide, .memory = none mut&[..0], .beside = none mut&[..0], .a = safe mut&.allocator(), .rows = rows, .v = v, .sizes = sizes, .side = side, .blocks = (count + wide - 1) / wide, .options = options };
+        work.options.pool = null;
+        // All reflections of a block as one: I − vᵀ·s·v.
+        memory := try a.alloc(T, work.start(work.blocks) + 2 * n * wide);
+        defer a.free(memory);
+        (work.memory, work.beside) = (memory, memory[work.start(work.blocks)..]);
+        try multiply.share(work.blocks, count * length * wide, options, proc(from: usize, to: usize, w: Turn(T)) {
+            for block: in from..to { join_block(w, block) }
+        }, work);
+        // Some rows at a time, which stay in the second cache while all blocks go by.
+        failed: atomic.Value(bool) = .{ .raw = false };
+        work.failed = failed mut&;
+        size := f64.from(n) * f64.from(length) * f64.from(count);
+        try multiply.share((n + PIECE - 1) / PIECE, usize.from(math.min(size, 1e15)), options, proc(from: usize, to: usize, w: Turn(T)) {
+            for piece: in from..to {
+                for block: in 0..w.blocks {
+                    if turn_piece(w, piece, block) != .ok { w.failed?.store(true, .relaxed) }
                 }
             }
-            for i: in 0..k {
-                row := row_of(some, i);
-                if side == .lower {
-                    for x: in row[i + low + 1..] { x* = 0.0 }
-                } else {
-                    for x: in row[..i] { x* = 0.0 }
-                }
-            }
-            // All of them as one, I − vᵀ·s·v, for the last times the one before...
-            // times the first: each new one gives s a new last row.
-            s: [WIDE * WIDE]T = [0].repeat(WIDE * WIDE);
-            for i: in 0..k {
-                t := sizes[low + i]*;
-                along: [WIDE]T = undefined;
-                for j: in 0..i { along[j] = sums.dot_run(row_of(some, i).ptr, 1, row_of(some, j).ptr, 1, to - from) }
-                for j: in 0..i {
-                    sum: T = 0.0;
-                    for p: in j..i { sum += along[p] * s[p * WIDE + j] }
-                    s[i * WIDE + j] = -t * sum;
-                }
-                s[i * WIDE + i] = t;
-            }
-            block := Matrix(T).over(s mut&[..], [WIDE, WIDE]).slice([.{ .to = k }, .{ .to = k }]);
-            here := rows.part(1, from, to);
-            along := beside.slice([.{ .to = n }, .{ .to = k }]);
-            turned := beside.slice([.{ .from = n }, .{ .to = k }]);
-            along.fill(0.0);
-            turned.fill(0.0);
-            try add_product(a, along, 1.0, here, some.transpose(), options);
-            try add_product(a, turned, 1.0, along, block.transpose() if side == .lower else block, options);
-            try add_product(a, here, -1.0, turned, some, options);
+        }, work);
+        return .ok if !failed&.load(.relaxed) else .out_of_memory;
+    };
+
+    // The rows of `v` that a block has, and the columns that they work on.
+    Turn(T).part := proc(self: Self, block: usize) -> Part {
+        (count:, length:) = (self.v.shape[0], self.v.shape[1]);
+        low := (block if self.side == .lower else self.blocks - 1 - block) * self.wide;
+        high := math.min(low + self.wide, count);
+        return .{ .low = low, .high = high, .from = 0 if self.side == .lower else low, .to = high if self.side == .lower else length };
+    };
+
+    // Where the numbers of a block begin: its v, the same turned, and s.
+    Turn(T).start := proc(self: Self, block: usize) -> usize {
+        out: usize = 0;
+        for b: in 0..block {
+            p := self.part(b);
+            out += (p.high - p.low) * (2 * (p.to - p.from) + p.high - p.low);
         }
-        return .ok;
+        return out;
+    };
+
+    Turn(T).joined := proc(self: Self, block: usize) -> (Matrix(T), Matrix(T), Matrix(T)) {
+        p := self.part(block);
+        (k:, n:) = (p.high - p.low, p.to - p.from);
+        memory := self.memory[self.start(block)..];
+        return (Matrix(T).over(memory[..k * n], [k, n]), Matrix(T).over(memory[k * n..][..k * n], [n, k]), Matrix(T).over(memory[2 * k * n..][..k * k], [k, k]));
+    };
+
+    join_block := proc(w: Turn(T), block: usize) {
+        p := w.part(block);
+        (some:, turned:, s:) = w.joined(block);
+        k := p.high - p.low;
+        if w.v.strides[1] == 1 {
+            for i: in 0..k { row_of(some, i)[..] = row_of(w.v, p.low + i)[p.from..p.to] }
+        } else {
+            // (the columns of a matrix, whose items are far apart: together)
+            for j: in p.from..p.to {
+                for i: in 0..k { some.set([i, j - p.from], w.v.at([p.low + i, j])) }
+            }
+        }
+        for i: in 0..k {
+            row := row_of(some, i);
+            if w.side == .lower {
+                for x: in row[i + p.low + 1..] { x* = 0.0 }
+            } else {
+                for x: in row[..i] { x* = 0.0 }
+            }
+        }
+        multiply.turn(turned, some.transpose());
+        // The last times the one before... times the first: each new one gives s a new last
+        // row.
+        s.fill(0.0);
+        for i: in 0..k {
+            size := w.sizes[p.low + i]*;
+            along: [WIDE]T = undefined;
+            for j: in 0..i { along[j] = runs.dot_run(row_of(some, i).ptr, 1, row_of(some, j).ptr, 1, p.to - p.from) }
+            for j: in 0..i {
+                sum: T = 0.0;
+                for q: in j..i { sum += along[q] * s.at([q, j]) }
+                s.set([i, j], -size * sum);
+            }
+            s.set([i, i], size);
+        }
+    };
+
+    // Does a block of reflections to some of the rows.
+    turn_piece := proc(w: Turn(T), piece: usize, block: usize) -> Result(Error) {
+        p := w.part(block);
+        (some:, turned:, s:) = w.joined(block);
+        (from:, to:) = (piece * PIECE, math.min((piece + 1) * PIECE, w.rows.shape[0]));
+        (high:, k:) = (to - from, p.high - p.low);
+        here := w.rows.slice([.{ .from = from, .to = to }, .{ .from = p.from, .to = p.to }]);
+        room := w.beside[2 * from * w.wide..][..2 * high * k];
+        (along:, back:) = (Matrix(T).over(room[..high * k], [high, k]), Matrix(T).over(room[high * k..], [high, k]));
+        for x: in room { x* = 0.0 }
+        try add_product(w.a, along, 1.0, here, turned, w.options);
+        try add_product(w.a, back, 1.0, along, s.transpose() if w.side == .lower else s, w.options);
+        return add_product(w.a, here, -1.0, back, some, w.options);
     };
 }

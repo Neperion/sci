@@ -1,0 +1,126 @@
+// A factorization whose matrix is done in strips of columns, from left to right, by several
+// threads: each strip hears of all strips before it, in their order, and is factored then.
+// No thread waits for all others to end a round: whoever is free takes the first strip that
+// can go on, so that the next strips are factored while those further right still hear of
+// the last ones. (Used inside sci only.)
+
+export { run }
+
+std := import("std.nox");
+builtin := import("builtin");
+errors := import("errors.nox");
+guarded := import("guarded.nox");
+atomic := std.atomic;
+thread := std.thread;
+math := std.math;
+Allocator := std.mem.Allocator;
+Result := std.Result;
+Error := errors.Error;
+
+// How often who finds nothing to do looks again before they sleep.
+LOOKS := 20_000;
+
+Strips := proc(W: type) -> type {
+    return struct {
+        // (any thread may need memory)
+        a: guarded.Guarded,
+        w: W,
+        count: usize,
+        // (all below is changed with the lock only)
+        lock: thread.Mutex,
+        changed: thread.Condition,
+        asleep: usize = 0,
+        // how many strips each has heard of, and whether a thread is at it
+        heard: *mut []usize,
+        taken: *mut []bool,
+        // who was at it last, and has it in their cache
+        by_whom: *mut []usize,
+        // so many are factored
+        done: usize = 0,
+        result: Result(Error) = .ok,
+        // how often something changed
+        news: atomic.Value(u32) = .{ .raw = 0 },
+    };
+};
+
+with W: type {
+    // Does `step(a, w, strip, from, to)` for each strip until all are factored: the strip
+    // hears of the strips `from` to `to`, and is factored if those are all before it.
+    run := proc(a: Allocator, pool: ?*mut std.jobs.Pool, count: usize, step: compl, w: W) -> Result(Error) {
+        threads := math.min(pool?*&.thread_count() + 1, count) if pool != null else 1;
+        if threads == 1 or !thread.has_threads {
+            for strip: in 0..count { try builtin.call(step, (a, w, strip, 0, strip)) }
+            return .ok;
+        }
+        heard := try a.alloc(usize, count);
+        defer a.free(heard);
+        taken := try a.alloc(bool, count);
+        defer a.free(taken);
+        by_whom := try a.alloc(usize, count);
+        defer a.free(by_whom);
+        for strip: in 0..count { (heard[strip]*, taken[strip]*, by_whom[strip]*) = (0, false, strip % threads) }
+        s: Strips(W) = .{ .a = guarded.Guarded.new(a), .w = w, .count = count, .lock = thread.Mutex.new(), .changed = thread.Condition.new(), .heard = heard, .taken = taken, .by_whom = by_whom };
+        defer s.a mut&.drop();
+        defer s.lock mut&.drop();
+        defer s.changed mut&.drop();
+        try pool?.each(threads, 1, proc(from: usize, to: usize, s: *mut Strips(W)) {
+            for me: in from..to { work(s, me, step) }
+        }, s mut&);
+        return s.result;
+    };
+
+    work := proc(s: *mut Strips(W), me: usize, step: compl) {
+        s*.lock mut&.lock();
+        while s*.done < s*.count and s*.result == .ok {
+            found := next(s, me);
+            if found == null {
+                wait(s);
+                continue;
+            }
+            strip := found?;
+            (from:, to:) = (s*.heard[strip]*, math.min(strip, s*.done));
+            (s*.taken[strip]*, s*.by_whom[strip]*) = (true, me);
+            s*.lock mut&.unlock();
+            result := builtin.call(step, (s*.a mut&.allocator(), s*.w, strip, from, to));
+            s*.lock mut&.lock();
+            (s*.taken[strip]*, s*.heard[strip]*) = (false, to);
+            if to == strip { s*.done += 1 }
+            if result != .ok and s*.result == .ok { s*.result = result }
+            _ = s*.news mut&.fetch_add(1, .release);
+            if s*.asleep > 0 { s*.changed mut&.broadcast() }
+        }
+        s*.lock mut&.unlock();
+    };
+
+    // (locked) What to do next: the first of one's own strips that can go on, else the one
+    // that all wait for, else the one that has most to hear of. (To move a strip from one
+    // cache to another takes about as long as a round of work on it.)
+    next := proc(s: *mut Strips(W), me: usize) -> ?usize {
+        out: ?usize = null;
+        most: usize = 0;
+        for strip: in s*.done..s*.count {
+            news := s*.done - s*.heard[strip]* + (s*.count if strip == s*.done else 0);
+            if s*.taken[strip]* or news == 0 { continue }
+            if s*.by_whom[strip]* == me { return strip }
+            if news > most { (out, most) = (strip, news) }
+        }
+        return out;
+    };
+
+    // (locked) Until something has changed: awake for a while, which is shorter than what
+    // it takes to wake someone, then asleep.
+    wait := proc(s: *mut Strips(W)) {
+        seen := s*.news&.load(.relaxed);
+        s*.lock mut&.unlock();
+        for _ in 0..LOOKS {
+            if s*.news&.load(.acquire) != seen { break }
+            atomic.spin_hint();
+        }
+        s*.lock mut&.lock();
+        if s*.news&.load(.relaxed) == seen {
+            s*.asleep += 1;
+            s*.changed mut&.wait(s*.lock mut&);
+            s*.asleep -= 1;
+        }
+    };
+}

@@ -10,6 +10,7 @@ errors := import("errors.nox");
 measuring := import("condition.nox");
 multiply := import("multiply.nox");
 is_symmetric := import("symmetric.nox").is_symmetric;
+strips := import("strips.nox");
 triangular := import("triangular.nox");
 math := std.math;
 require := builtin.require;
@@ -34,6 +35,14 @@ Cholesky := proc(T: type) -> type {
 
 // Up to this many columns are worked on one by one; more are split in halves.
 NARROW := 16;
+
+// How many columns a strip has: more make the products faster, and more work that one thread
+// does while others wait for it.
+width := proc(columns: usize) -> usize { return 64 if columns < 2000 else 128 };
+
+Work := proc(T: type) -> type {
+    return struct { m: Matrix(T), options: Options, wide: usize, strips: usize };
+};
 
 with T: type {
     require(T == f64 or T == f32, "factorizations are for f32 and f64");
@@ -65,17 +74,21 @@ with T: type {
     // The condition number of `m`, whose factors are `f`.
     measure := proc(a: Allocator, m: Matrix(T), f: Cholesky(T), options: Options) -> Result(Error, T) {
         n := m.shape[0];
-        room := try Matrix(T).full(a, [2, n], 0.0);
+        room := try Matrix(T).full(a, [4, n], 0.0);
         defer room mut&.drop(a);
         sizes := room.row(0);
         sums := room.row(1);
-        for i: in 0..n { sizes.set([i], math.sqrt(m.at([i, i]))) }
+        scales := room.row(2);
         for i: in 0..n {
-            for j: in 0..i + 1 {
-                x := math.abs(m.at([i, j])) / sizes.at([i]) / sizes.at([j]);
-                sums.item([j])* += x;
-                if i != j { sums.item([i])* += x }
-            }
+            size := math.sqrt(m.at([i, i]));
+            sizes.set([i], size);
+            scales.set([i], 1.0 / size);
+        }
+        for i: in 0..n {
+            // the items before the one of the diagonal, and that
+            row := array.row_of(room, 3)[..i + 1];
+            if m.strides[1] == 1 { row = array.row_of(m, i)[..i + 1] } else { try room.row(3).part(0, 0, i + 1).assign(m.row(i).part(0, 0, i + 1)) }
+            sums.item([i])* += measuring.add_scaled_sizes(row[..i], scales.at([i]), array.row_of(room, 2)[..i], array.row_of(room, 1)[..i]) + 1.0;
         }
         return measuring.condition_of(a, f, sums.max()? orelse 0.0, sizes, sizes, options);
     };
@@ -89,8 +102,35 @@ with T: type {
         return triangular.solve_upper(a, self.lower.transpose(), false, b, options);
     };
 
-    // Factors `m` in place, without a look at the items above its diagonal.
+    // Factors `m` in place, without a look at the items above its diagonal, where it leaves
+    // something.
     factor := proc(a: Allocator, m: Matrix(T), options: Options) -> Result(Error) {
+        n := m.shape[0];
+        // (the last strip is up to twice as wide)
+        w: Work(T) = .{ .m = m, .options = options, .wide = width(n), .strips = 1 };
+        w.strips = math.max(n / w.wide, 1);
+        w.options.pool = null;
+        pool := options.pool if n * n >= multiply.SHARED / 4 else null;
+        return strips.run(a, pool, w.strips, proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) { return step(a, w, strip, from, to) }, w);
+    };
+
+    // Takes from a strip of columns what those of the strips `from` to `to` have to do with
+    // it, and factors it when there are no others before it.
+    step := proc(a: Allocator, w: Work(T), strip: usize, from: usize, to: usize) -> Result(Error) {
+        (left:, n:) = (strip * w.wide, w.m.shape[0]);
+        right := left + w.wide if strip + 1 < w.strips else n;
+        some := w.m.slice([.{ .from = left }, .{ .from = left, .to = right }]);
+        for k: in from..to {
+            done := w.m.slice([.{ .from = left }, .{ .from = k * w.wide, .to = (k + 1) * w.wide }]);
+            try add_below(a, some, -1.0, done, done.part(0, 0, right - left).transpose(), w.options);
+        }
+        if to < strip { return .ok }
+        corner := some.part(0, 0, right - left);
+        try factor_few(a, corner, w.options);
+        return triangular.solve_lower(a, corner, false, some.part(0, right - left, n - left).transpose(), w.options);
+    };
+
+    factor_few := proc(a: Allocator, m: Matrix(T), options: Options) -> Result(Error) {
         n := m.shape[0];
         if n <= NARROW {
             for i: in 0..n {
@@ -113,10 +153,10 @@ with T: type {
         corner := m.slice([.{ .to = half }, .{ .to = half }]);
         below := m.slice([.{ .from = half }, .{ .to = half }]);
         rest := m.slice([.{ .from = half }, .{ .from = half }]);
-        try factor(a, corner, options);
+        try factor_few(a, corner, options);
         try triangular.solve_lower(a, corner, false, below.transpose(), options);
         try add_below(a, rest, -1.0, below, below.transpose(), options);
-        return factor(a, rest, options);
+        return factor_few(a, rest, options);
     };
 
     // Frees the factor, which is undefined afterwards.
