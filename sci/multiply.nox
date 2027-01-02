@@ -10,7 +10,7 @@
 // they are read, and a small *kernel* multiplies two strips with every number
 // it works on kept in registers. The kernel is chosen in `kernels.nox`.
 
-export { Options, SHARED, add_product, add_above, add_below, add_scaled, share, replace_by_product, turn, turn_four }
+export { Options, SHARED, add_product, add_above, add_below, add_scaled, both, share, replace_by_product, turn, turn_four }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -73,6 +73,23 @@ with W: type {
             f(0, count, w);
         }
         return .ok;
+    };
+}
+
+with W: type {
+    // What goes wrong in `f(0, w)` or else in `f(1, w)`, both done at the same time on the
+    // threads of `options`. Each must leave alone what the other writes.
+    both := proc(options: Options, f: compl, w: W) -> Result(Error) {
+        if options.pool? => pool: {
+            results: [2]Result(Error) = [.ok, .ok];
+            try pool.each(2, 1, proc(from: usize, to: usize, job: (W, *mut []Result(Error))) {
+                for which: in from..to { job.1[which]* = builtin.call(f, (which, job.0)) }
+            }, (w, results mut&[..]));
+            try results[0];
+            return results[1];
+        }
+        try builtin.call(f, (0, w));
+        return builtin.call(f, (1, w));
     };
 }
 

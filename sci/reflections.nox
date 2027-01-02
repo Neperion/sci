@@ -27,7 +27,7 @@ WIDE: usize = 64;
 Side := union { lower:, upper: };
 
 // How many rows they are done to at a time.
-PIECE: usize = 64;
+PIECE: usize = 128;
 
 // Which reflections a block has, and the columns that they work on.
 Part := struct { low: usize, high: usize, from: usize, to: usize };
